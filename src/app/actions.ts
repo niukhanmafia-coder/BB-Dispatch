@@ -1,0 +1,380 @@
+"use server";
+/**
+ * Server actions: authenticate, then delegate to the service layer, which enforces role
+ * permissions and store scope itself. Errors are returned as messages, never stack traces.
+ */
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { revalidatePath } from "next/cache";
+import { getDb } from "@/db/client";
+import { login, logout } from "@/auth/session";
+import { requireActor } from "@/auth/actor";
+import { ForbiddenError } from "@/auth/rbac";
+import { ValidationError } from "@/services/actor";
+import * as A from "@/services/actions";
+import { importLedger, importManifest, importShopifyOrdersCsv, manifestRowsFromCsv } from "@/services/imports";
+import { retrySource } from "@/services/sync";
+import { askAlex, generateBrief } from "@/alex/alex";
+import { log } from "@/lib/log";
+import type { ActionResult } from "@/components/action-form";
+
+const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
+const num = (fd: FormData, k: string) => Number(fd.get(k));
+
+async function run(fn: () => Promise<string | void>, paths: string[] = ["/"]): Promise<ActionResult> {
+  try {
+    const msg = await fn();
+    for (const p of paths) revalidatePath(p, "layout");
+    return { ok: true, message: msg || "Saved" };
+  } catch (e) {
+    if (e instanceof ValidationError) return { ok: false, message: e.message };
+    if (e instanceof ForbiddenError) return { ok: false, message: "You do not have permission for this action." };
+    if (e && typeof e === "object" && "digest" in e) throw e; // redirect()
+    log.error("action failed", { error: e instanceof Error ? e.message : String(e) });
+    return { ok: false, message: "Something went wrong. The error was logged." };
+  }
+}
+
+// ---------------------------------------------------------------- auth & prefs
+
+export async function loginAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
+  const email = str(fd, "email");
+  const password = String(fd.get("password") ?? "");
+  if (!email || !password) return { ok: false, message: "Enter your email and password." };
+  const r = await login(email, password);
+  if (!r.ok) return { ok: false, message: r.error };
+  const next = str(fd, "next");
+  redirect(next.startsWith("/") && !next.startsWith("//") ? next : "/");
+}
+
+export async function logoutAction() {
+  await logout();
+  redirect("/login");
+}
+
+export async function setStoreAction(fd: FormData) {
+  const v = str(fd, "store");
+  const jar = await cookies();
+  jar.set("bbd_store", ["me", "ksa"].includes(v) ? v : "all", { path: "/", sameSite: "lax", httpOnly: true, maxAge: 60 * 60 * 24 * 180 });
+  revalidatePath("/", "layout");
+}
+
+// ---------------------------------------------------------------- ownership & cases
+
+export async function assignAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const ids = fd.getAll("obligationId").map(String).filter(Boolean);
+    const owner = str(fd, "ownerUserId");
+    const due = str(fd, "nextActionDueAt");
+    await A.assignObligations(getDb(), actor, { obligationIds: ids, ownerUserId: owner || null, nextAction: fd.has("nextAction") ? str(fd, "nextAction") : undefined, nextActionDueAt: due ? new Date(due) : undefined });
+    return `Updated ${ids.length} item(s)`;
+  });
+}
+
+export async function assignCaseAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.assignCase(getDb(), actor, { caseId: str(fd, "caseId"), ownerUserId: str(fd, "ownerUserId") || null, nextAction: str(fd, "nextAction") || undefined });
+  });
+}
+
+export async function resolveCaseAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.resolveCase(getDb(), actor, { caseId: str(fd, "caseId"), resolution: str(fd, "resolution"), dismiss: str(fd, "dismiss") === "1" });
+    return "Case closed";
+  });
+}
+
+// ---------------------------------------------------------------- evidence
+
+export async function recordPackingAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.recordPacking(getDb(), actor, { obligationId: str(fd, "obligationId"), carrierAccountId: str(fd, "carrierAccountId"), awb: str(fd, "awb"), pieceId: str(fd, "pieceId"), qty: num(fd, "qty"), note: str(fd, "note") });
+    return "Packing recorded";
+  });
+}
+
+export async function voidAllocationAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.voidAllocation(getDb(), actor, { allocationId: str(fd, "allocationId"), reason: str(fd, "reason") });
+  });
+}
+
+export async function handoverProofAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.submitHandoverProof(getDb(), actor, { parcelId: str(fd, "parcelId"), handoverAt: new Date(str(fd, "handoverAt")), summary: str(fd, "summary"), externalUrl: str(fd, "externalUrl") || undefined });
+    return "Submitted for Lead review";
+  });
+}
+
+export async function closureAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.submitClosure(getDb(), actor, { obligationId: str(fd, "obligationId"), units: num(fd, "units"), kind: str(fd, "kind") === "cancellation_confirmation" ? "cancellation_confirmation" : "refund_confirmation", summary: str(fd, "summary"), externalUrl: str(fd, "externalUrl") || undefined });
+    return "Submitted for Lead review";
+  });
+}
+
+export async function reviewEvidenceAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.reviewEvidence(getDb(), actor, { evidenceId: str(fd, "evidenceId"), decision: str(fd, "decision") === "accepted" ? "accepted" : "rejected", note: str(fd, "note") });
+  });
+}
+
+// ---------------------------------------------------------------- holds, stock, preorders
+
+export async function placeHoldAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.placeHold(getDb(), actor, { obligationId: str(fd, "obligationId") || undefined, orderId: str(fd, "orderId") || undefined, reasonCode: str(fd, "reasonCode"), reason: str(fd, "reason") });
+    return "Hold placed";
+  });
+}
+export async function confirmHoldAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.confirmHold(getDb(), actor, { holdId: str(fd, "holdId") });
+    return "Hold confirmed";
+  });
+}
+export async function releaseHoldAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.releaseHold(getDb(), actor, { holdId: str(fd, "holdId"), note: str(fd, "note") });
+    return "Hold released";
+  });
+}
+
+export async function stockNoticeAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const kind = str(fd, "kind") === "restock" ? "restock" : "out_of_stock";
+    await A.createStockNotice(getDb(), actor, { sku: str(fd, "sku"), warehouseId: str(fd, "warehouseId"), kind, qty: kind === "restock" ? num(fd, "qty") : 0, notes: str(fd, "notes") });
+    return "Stock notice recorded";
+  });
+}
+export async function closeNoticeAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.closeStockNotice(getDb(), actor, { noticeId: str(fd, "noticeId") });
+  });
+}
+export async function proposeRestockAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const p = await A.generateRestockProposals(getDb(), actor, { noticeId: str(fd, "noticeId") });
+    return `${p.filter((x) => x.outcome === "propose_release").length} proposed, ${p.filter((x) => x.outcome === "skip").length} skipped`;
+  });
+}
+export async function decideRestockAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.decideRestockProposal(getDb(), actor, { proposalId: str(fd, "proposalId"), decision: str(fd, "decision") === "approved" ? "approved" : "rejected" });
+  });
+}
+
+export async function preorderEtaAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const review = str(fd, "nextReviewAt");
+    await A.updatePreorderEta(getDb(), actor, { obligationId: str(fd, "obligationId"), currentPromisedDate: str(fd, "currentPromisedDate") || null, reason: str(fd, "reason"), nextReviewAt: review ? new Date(review) : undefined });
+    return "ETA updated";
+  });
+}
+export async function releasePreorderAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.releasePreorder(getDb(), actor, { obligationId: str(fd, "obligationId") });
+    return "Released to the dispatch queue";
+  });
+}
+
+// ---------------------------------------------------------------- splits & parcels
+
+export async function recordSplitAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const shipNow = fd
+      .getAll("componentSku")
+      .map(String)
+      .map((sku) => ({ componentSku: sku, qty: Number(fd.get(`qty:${sku}`) ?? 0) }));
+    const r = await A.recordSplit(getDb(), actor, { lineId: str(fd, "lineId"), shipNow, reason: str(fd, "reason"), shipNowAwb: str(fd, "shipNowAwb") || null });
+    return r.plan.needsApproval ? "Split recorded — awaiting Logistics Lead approval" : `Split recorded. ${r.plan.shopifyInstruction}`;
+  });
+}
+export async function approveSplitAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.approveSplit(getDb(), actor, { splitId: str(fd, "splitId") });
+    return "Split approved";
+  });
+}
+export async function voidSplitAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.voidSplit(getDb(), actor, { splitId: str(fd, "splitId"), reason: str(fd, "reason") });
+    return "Split voided";
+  });
+}
+export async function manualMatchAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.manualMatchParcel(getDb(), actor, { parcelId: str(fd, "parcelId"), orderId: str(fd, "orderId") || null, referenceOnly: str(fd, "referenceOnly") === "1", reason: str(fd, "reason") });
+    return "Parcel matched";
+  });
+}
+export async function trackAwbsAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const n = await A.addAwbsToTracking(getDb(), actor, { carrierAccountId: str(fd, "carrierAccountId"), awbs: str(fd, "awbs").split(/[\s,;]+/) });
+    return `${n} AWB(s) added — they are fetched on the next carrier sync`;
+  });
+}
+
+// ---------------------------------------------------------------- imports & sync
+
+async function fileText(fd: FormData, key: string) {
+  const f = fd.get(key);
+  if (!(f instanceof File) || f.size === 0) throw new ValidationError("Choose a CSV file");
+  if (f.size > 10 * 1024 * 1024) throw new ValidationError("File too large (max 10 MB)");
+  if (!/\.csv$/i.test(f.name)) throw new ValidationError("Upload a .csv file");
+  return { name: f.name.slice(0, 200), text: await f.text() };
+}
+
+export async function importManifestAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const f = await fileText(fd, "file");
+    const parsed = manifestRowsFromCsv(f.text);
+    const r = await importManifest(getDb(), actor, { filename: f.name, rows: parsed.rows, parseErrors: parsed.errors });
+    const { reconcile } = await import("@/reconcile/engine");
+    await reconcile(getDb());
+    return `Manifest ${r.status}: ${r.rowsAccepted} accepted, ${r.rowsRejected} rejected${r.errors[0] ? ` (first error row ${r.errors[0].row}: ${r.errors[0].message})` : ""}`;
+  });
+}
+export async function importLedgerAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const f = await fileText(fd, "file");
+    const r = await importLedger(getDb(), actor, { filename: f.name, csv: f.text });
+    return `Ledger ${r.status}: ${r.rowsAccepted} matched, ${r.rowsRejected} not matched (reference only)`;
+  });
+}
+export async function importOrdersCsvAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const f = await fileText(fd, "file");
+    const r = await importShopifyOrdersCsv(getDb(), actor, { storeId: str(fd, "storeId"), filename: f.name, csv: f.text });
+    const { reconcile } = await import("@/reconcile/engine");
+    await reconcile(getDb());
+    return `Orders CSV ${r.status}: ${r.rowsAccepted} order(s) imported, ${r.rowsRejected} skipped/rejected. ${r.limitsNote ?? ""}`;
+  });
+}
+export async function retrySourceAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const r = await retrySource(getDb(), actor, str(fd, "connectionId"));
+    return r ? `Run ${r.status}: ${r.recordsSeen} seen, ${r.recordsUpserted} updated${r.error ? ` — ${r.error}` : ""}` : "Nothing to sync for this source";
+  });
+}
+
+// ---------------------------------------------------------------- admin
+
+export async function statusMappingAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.setStatusMapping(getDb(), actor, { carrier: str(fd, "carrier") === "geohaul" ? "geohaul" : "smsa", rawCode: str(fd, "rawCode"), mappedStatus: str(fd, "mappedStatus") as never, verified: str(fd, "verified") === "1", source: str(fd, "source") });
+    return "Mapping saved and events re-mapped";
+  });
+}
+export async function calendarAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    let config;
+    try {
+      config = JSON.parse(str(fd, "config"));
+    } catch {
+      throw new ValidationError("Calendar config must be valid JSON");
+    }
+    const r = await A.addCalendarVersion(getDb(), actor, { carrierAccountId: str(fd, "carrierAccountId"), warehouseId: str(fd, "warehouseId"), laneId: str(fd, "laneId") || null, effectiveFrom: str(fd, "effectiveFrom"), config, verified: str(fd, "verified") === "1", notes: str(fd, "notes") });
+    return `Calendar version ${r.version} saved`;
+  });
+}
+export async function bundleAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const comps = str(fd, "components")
+      .split(/[\n,]+/)
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .map((x) => {
+        const [sku, qty] = x.split(/[:x×*\s]+/);
+        return { componentSku: sku, qtyPerUnit: Number(qty || 1) };
+      });
+    await A.setBundleComponents(getDb(), actor, { parentSku: str(fd, "parentSku"), policy: str(fd, "policy") as never, components: comps });
+    return "Component map saved (applies to orders as they sync)";
+  });
+}
+export async function createUserAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.createUser(getDb(), actor, { email: str(fd, "email"), name: str(fd, "name"), role: str(fd, "role") as never, storeIds: fd.getAll("storeIds").map(String), password: String(fd.get("password") ?? "") });
+    return "User created";
+  });
+}
+export async function updateUserAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.updateUser(getDb(), actor, { userId: str(fd, "userId"), role: (str(fd, "role") || undefined) as never, storeIds: fd.has("storeScope") ? fd.getAll("storeIds").map(String) : undefined, active: fd.has("active") ? str(fd, "active") === "1" : undefined });
+  });
+}
+export async function createTokenAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const t = await A.createApiToken(getDb(), actor, { label: str(fd, "label"), userId: str(fd, "userId") });
+    return `Token (shown once — store it in the agent's secret store): ${t.token}`;
+  });
+}
+export async function revokeTokenAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.revokeApiToken(getDb(), actor, { tokenId: str(fd, "tokenId") });
+    return "Token revoked";
+  });
+}
+export async function sopDecisionAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await A.decideSopExperiment(getDb(), actor, { experimentId: str(fd, "experimentId"), decision: str(fd, "decision") === "approved" ? "approved" : "rejected" });
+  });
+}
+
+// ---------------------------------------------------------------- Alex
+
+export async function briefAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const b = await generateBrief(getDb(), actor, { slot: "adhoc", store: (str(fd, "store") || "all") as never });
+    return b.mode === "ai" ? "Brief generated" : `Brief generated without AI (${b.error ?? "AI disabled"}) — queues are unaffected`;
+  });
+}
+
+export async function askAlexAction(_: unknown, fd: FormData): Promise<{ ok: boolean; answer?: string; error?: string; question?: string }> {
+  try {
+    const { actor } = await requireActor();
+    const q = str(fd, "question");
+    if (!q) return { ok: false, error: "Ask a question" };
+    const r = await askAlex(getDb(), actor, q.slice(0, 1000), { store: (str(fd, "store") || "all") as never });
+    return { ok: true, answer: r.answer, question: q };
+  } catch (e) {
+    if (e instanceof ForbiddenError) return { ok: false, error: "You do not have permission to use Alex." };
+    log.error("alex failed", { error: e instanceof Error ? e.message : String(e) });
+    return { ok: false, error: "Alex is unavailable right now. All queues work without AI." };
+  }
+}
