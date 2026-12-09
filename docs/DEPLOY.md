@@ -35,6 +35,31 @@ Then **Deployments → … → Redeploy**. The build (`npm run vercel-build`) ap
 migrations and, because the database is empty and demo mode is allowed, loads the demo
 data once. Later builds never reload or wipe data.
 
+## Preview without a database
+
+To browse the demo before `DATABASE_URL` exists, set `DEMO_EMBEDDED_DB=true` (together with
+`DEMO_MODE=true` and `ALLOW_DEMO_IN_PRODUCTION=true`). Each server instance then starts an
+in-memory PGlite database, applies the migrations and loads the synthetic demo data. The
+first request on a cold instance waits a few seconds for this.
+
+- Every instance has its own copy: data and login sessions reset on a cold start and can
+  differ between instances (you may be asked to sign in again).
+- Vercel also splits the app into separate functions, each with its own copy: the pages and
+  form actions in one, the route handlers (`/api/*`: agent API, `/api/ready`,
+  `/api/health`, `/api/docs/orders`) in another, and the cron tick in a third. So agent API
+  tokens created in Admin do not work, `/api/ready` reports the API function's copy, and
+  `/api/*` never sees a browser session. The Orders CSV on Runs & documents downloads
+  through the page in this mode, so it still works.
+- Alex runs rule-based only (no Anthropic calls, even with `ANTHROPIC_API_KEY` set): spend
+  records would live in the per-instance copy, so the budget caps could not hold.
+- Demo accounts use `DEMO_PASSWORD`. If it is unset they use the password published in the
+  README, so anyone with the URL who has read the README can sign in (a warning is logged).
+  Set `DEMO_PASSWORD` to keep the preview private.
+- It only applies inside the web server and only while none of `DATABASE_URL`,
+  `POSTGRES_URL`, `DIRECT_URL` or `POSTGRES_URL_NON_POOLING` is set; a real database always
+  wins (a warning is logged). The build and the worker never create the embedded database.
+- Remove `DEMO_EMBEDDED_DB` once `DATABASE_URL` is set.
+
 ## 3. Scheduled work
 
 `vercel.json` runs `/api/cron/tick?daily=1` once a day (06:00 UTC, 10:00 GST): source

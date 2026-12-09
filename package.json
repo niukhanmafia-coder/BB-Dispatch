@@ -5,7 +5,7 @@
   "description": "Baby Brezza Dispatch Control — private dispatch reconciliation app for the ME and KSA logistics teams",
   "type": "module",
   "engines": {
-    "node": ">=20.11"
+    "node": "22.x"
   },
   "scripts": {
     "dev": "next dev -p 3000",
@@ -26,6 +26,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
+    "@electric-sql/pglite": "^0.6.3",
     "@fontsource/barlow-condensed": "^5.3.1",
     "bcryptjs": "^3.0.3",
     "drizzle-orm": "^0.45.4",
@@ -40,7 +41,6 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.3",
     "@tailwindcss/postcss": "^4.3.5",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^26.6.11",

@@ -3,6 +3,7 @@
  * on the server and are never logged or sent to the client.
  */
 import { z } from "zod";
+import { isEmbeddedDemoDb } from "./demo";
 
 const bool = z
   .string()
@@ -53,6 +54,8 @@ export function env(): Env {
   const raw: Record<string, string | undefined> = Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined && v !== ""));
   // Vercel's Supabase integration provides POSTGRES_URL (pooled) instead of DATABASE_URL.
   raw.DATABASE_URL ??= raw.POSTGRES_URL;
+  // Embedded demo database (DEMO_EMBEDDED_DB=true, no URL): there is no URL to require.
+  if (isEmbeddedDemoDb()) raw.DATABASE_URL ??= "pglite://memory";
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");

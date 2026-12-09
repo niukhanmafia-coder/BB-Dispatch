@@ -3,6 +3,8 @@ import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import { getDb } from "@/db/client";
 import { currentStore } from "@/lib/view";
+import { isEmbeddedDemoDb } from "@/lib/demo";
+import { CsvExportButton } from "@/components/csv-export-button";
 import { queueLines, todaysRuns } from "@/services/queries";
 import { localDate } from "@/domain/time";
 import { Badge, Card, Empty, PageHeader, StoreTag, btn, link } from "@/components/ui";
@@ -20,6 +22,11 @@ export default async function BatchesPage({ searchParams }: { searchParams: Prom
   const kw = [...new Map(lines.filter((l) => l.country === "KW").map((l) => [l.orderId, l])).values()];
   const docs = can(user.role, "docs.download");
   const accounts = [...new Set(runs.map((r) => r.account))];
+  // Embedded demo database: /api/* runs in a separate Vercel function with its own in-memory
+  // data (and no record of this session), so download through a server action instead.
+  const embedded = isEmbeddedDemoDb();
+  const csv = (bucket: string, label: React.ReactNode) =>
+    embedded ? <CsvExportButton className={link} store={store} bucket={bucket}>{label}</CsvExportButton> : <a className={link} href={`/api/docs/orders?store=${store}&bucket=${bucket}`}>{label}</a>;
 
   return (
     <div className="space-y-6">
@@ -49,9 +56,9 @@ export default async function BatchesPage({ searchParams }: { searchParams: Prom
         <div className="grid gap-4 lg:grid-cols-2">
           <Card title="Exports">
             <ul className="divide-y divide-line-2 text-sm">
-              <li className="pb-2"><a className={link} href={`/api/docs/orders?store=${store}&bucket=open`}>Orders CSV — everything still owed ({store === "all" ? "ME + KSA" : store.toUpperCase()})</a></li>
-              <li className="py-2"><a className={link} href={`/api/docs/orders?store=${store}&bucket=due_today`}>Orders CSV — due today</a></li>
-              <li className="py-2"><a className={link} href={`/api/docs/orders?store=${store}&bucket=overdue`}>Orders CSV — overdue</a></li>
+              <li className="pb-2">{csv("open", <>Orders CSV — everything still owed ({store === "all" ? "ME + KSA" : store.toUpperCase()})</>)}</li>
+              <li className="py-2">{csv("due_today", "Orders CSV — due today")}</li>
+              <li className="py-2">{csv("overdue", "Orders CSV — overdue")}</li>
               {(accounts.length ? accounts : ["smsa-uae", "smsa-ksa", "geohaul-ksa"]).map((a) => (
                 <li key={a} className="py-2 last:pb-0"><Link className={link} href={`/docs/packing-list?account=${a}`}>Packing list — all open <span className="font-mono text-[13px]">{a}</span> units</Link></li>
               ))}

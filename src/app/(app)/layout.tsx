@@ -9,7 +9,7 @@ import { age } from "@/components/ui";
 import { alexStatus } from "@/alex/alex";
 import { modelLabel } from "@/alex/config";
 import { formatInZone } from "@/domain/time";
-import { isDemoMode } from "@/lib/demo";
+import { isDemoMode, isEmbeddedDemoDb } from "@/lib/demo";
 import { appVersion } from "@/lib/version";
 import { currentStore } from "@/lib/view";
 import { queueCount, sourcesStatus } from "@/services/queries";
@@ -48,6 +48,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       user={user}
       store={store}
       demo={isDemoMode()}
+      embeddedDb={isEmbeddedDemoDb()}
       counts={{ review: review.n, overdue: overdue.lines }}
       chats={convs ? convs.map((c) => ({ id: c.id, title: c.title, age: age(c.at, now) })) : null}
       status={{

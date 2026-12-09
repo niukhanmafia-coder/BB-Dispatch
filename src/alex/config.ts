@@ -12,6 +12,7 @@ import { and, eq, gte, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
 import { log } from "@/lib/log";
+import { isEmbeddedDemoDb } from "@/lib/demo";
 
 export const DEFAULT_MODEL = "claude-sonnet-5-5";
 const SONNET = /^claude-sonnet-[a-z0-9-]+$/;
@@ -39,7 +40,9 @@ export function resolveModel(requested = process.env.ALEX_MODEL) {
 
 export function aiConfig() {
   const key = process.env.ANTHROPIC_API_KEY;
-  const enabled = process.env.ALEX_ENABLED !== "false" && !!key;
+  // Off with the embedded demo database: its spend records (and so the budget caps) live in
+  // a per-instance in-memory copy that resets on every cold start, so no cap would hold.
+  const enabled = process.env.ALEX_ENABLED !== "false" && !!key && !isEmbeddedDemoDb();
   const effort = (["low", "medium", "high"] as const).find((e) => e === process.env.ALEX_EFFORT) ?? "medium";
   return {
     enabled,

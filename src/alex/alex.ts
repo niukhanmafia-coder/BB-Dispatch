@@ -53,7 +53,7 @@ Safety
 
 export function alexStatus() {
   const c = aiConfig();
-  return { aiEnabled: c.enabled, model: c.enabled ? c.model : null, reason: c.enabled ? null : process.env.ALEX_ENABLED === "false" ? "Disabled by ALEX_ENABLED=false" : "No ANTHROPIC_API_KEY configured" };
+  return { aiEnabled: c.enabled, model: c.enabled ? c.model : null, reason: c.enabled ? null : process.env.ALEX_ENABLED === "false" ? "Disabled by ALEX_ENABLED=false" : !c.key ? "No ANTHROPIC_API_KEY configured" : "AI is off with the embedded demo database (DEMO_EMBEDDED_DB)" };
 }
 
 function client(key: string) {

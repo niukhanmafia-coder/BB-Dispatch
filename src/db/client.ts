@@ -2,12 +2,19 @@ import { drizzle as drizzlePg } from "drizzle-orm/postgres-js";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import postgres from "postgres";
 import * as schema from "./schema";
+import { isEmbeddedDemoDb } from "../lib/demo";
 
 export type Schema = typeof schema;
 export type DB = PgDatabase<PgQueryResultHKT, Schema>;
 /** A transaction handle has the same query surface as the DB. */
 export type Tx = Parameters<Parameters<DB["transaction"]>[0]>[0];
 export type Executor = DB | Tx;
+
+/**
+ * Embedded demo database (see ./embedded): loaded only when DEMO_EMBEDDED_DB=true,
+ * DEMO_MODE=true and no database URL is set, so normal deployments never load PGlite.
+ */
+const embedded = isEmbeddedDemoDb() ? await import("./embedded") : null;
 
 let _db: DB | null = null;
 let _override: DB | null = null;
@@ -20,6 +27,8 @@ export function setDb(db: DB | null) {
 export function getDb(): DB {
   if (_override) return _override;
   if (_db) return _db;
+  // Queries on the embedded database wait until it is migrated and seeded.
+  if (embedded) return (_db = embedded.embeddedDb());
   const url = databaseUrl();
   if (!url) throw new Error("DATABASE_URL is not set. Copy .env.example to .env and configure PostgreSQL.");
   const globalForDb = globalThis as unknown as { __bbdSql?: ReturnType<typeof postgres> };
@@ -27,6 +36,14 @@ export function getDb(): DB {
   if (process.env.NODE_ENV !== "production") globalForDb.__bbdSql = client;
   _db = drizzlePg(client, { schema }) as unknown as DB;
   return _db;
+}
+
+/**
+ * Resolves once the database is usable. A no-op for PostgreSQL; with the embedded demo
+ * database it starts it (once per process) and waits for migrations and the demo load.
+ */
+export async function ensureDb(): Promise<void> {
+  if (!_override && embedded) await embedded.embeddedReady();
 }
 
 /** DATABASE_URL, or the pooled POSTGRES_URL that Vercel's Supabase integration sets. */

@@ -7,8 +7,8 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { getDb } from "@/db/client";
-import { login, logout } from "@/auth/session";
-import { requireActor } from "@/auth/actor";
+import { getCurrentUser, login, logout } from "@/auth/session";
+import { requireActor, toActor } from "@/auth/actor";
 import { ForbiddenError } from "@/auth/rbac";
 import { ValidationError } from "@/services/actor";
 import * as A from "@/services/actions";
@@ -19,6 +19,7 @@ import { chatWithAlex, deleteConversation, generateBrief, type ChatReply } from 
 import { cancelAction, executeAction } from "@/alex/actions";
 import { forgetNote } from "@/alex/memory";
 import { log } from "@/lib/log";
+import { exportOrdersCsv, ordersCsvParams } from "@/exports/orders-export";
 import type { ActionResult } from "@/components/action-form";
 
 const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
@@ -356,6 +357,30 @@ export async function sopDecisionAction(_: ActionResult, fd: FormData) {
     const { actor } = await requireActor();
     await A.decideSopExperiment(getDb(), actor, { experimentId: str(fd, "experimentId"), decision: str(fd, "decision") === "approved" ? "approved" : "rejected" });
   });
+}
+
+// ---------------------------------------------------------------- exports
+
+export type OrdersCsvResult = { ok: true; filename: string; csv: string } | { ok: false; message: string };
+
+/**
+ * Orders CSV through a server action. Used on /batches with the embedded demo database:
+ * there, route handlers (/api/docs/orders) run in a separate Vercel function with their own
+ * in-memory data, so they cannot see this session. Same checks and audit as the route.
+ */
+export async function ordersCsvAction(input: { store?: string; bucket?: string }): Promise<OrdersCsvResult> {
+  try {
+    const user = await getCurrentUser();
+    if (!user) return { ok: false, message: "Your session has ended. Sign in again." };
+    const p = ordersCsvParams(input.store, input.bucket);
+    if (!p) return { ok: false, message: "Unknown export." };
+    const r = await exportOrdersCsv(getDb(), user, toActor(user), p);
+    return { ok: true, filename: r.filename, csv: r.csv };
+  } catch (e) {
+    if (e instanceof ForbiddenError) return { ok: false, message: "You do not have permission for this action." };
+    log.error("orders csv failed", { error: e instanceof Error ? e.message : String(e) });
+    return { ok: false, message: "Something went wrong. The error was logged." };
+  }
 }
 
 // ---------------------------------------------------------------- Alex

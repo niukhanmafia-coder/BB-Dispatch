@@ -29,6 +29,7 @@ export function Shell({
   user,
   store,
   demo,
+  embeddedDb = false,
   counts,
   chats,
   status,
@@ -37,6 +38,8 @@ export function Shell({
   user: CurrentUser;
   store: string;
   demo: boolean;
+  /** Demo running on the embedded in-memory database (resets on server restart). */
+  embeddedDb?: boolean;
   counts: { review: number; overdue: number };
   chats: ChatListItem[] | null;
   status: ShellStatus;
@@ -175,7 +178,9 @@ export function Shell({
           {demo && (
             <div role="note" className="no-print flex items-center justify-center gap-2 bg-[#fdf3dc] px-4 py-1.5 text-center text-xs text-[#6b4100] lg:rounded-t-2xl">
               <span className="rounded-full bg-[#f8d98f] px-1.5 font-mono text-[10.5px] font-semibold uppercase tracking-wide">Demo</span>
-              Synthetic data and simulated sources. No live credentials; nothing is sent to Shopify, SMSA or GeoHaul.
+              {embeddedDb
+                ? "Synthetic data in an in-memory demo database that resets when the server restarts. Nothing is sent to Shopify, SMSA or GeoHaul."
+                : "Synthetic data and simulated sources. No live credentials; nothing is sent to Shopify, SMSA or GeoHaul."}
             </div>
           )}
           <div className="no-print sticky top-0 z-20 hidden bg-pane/95 backdrop-blur lg:block">
