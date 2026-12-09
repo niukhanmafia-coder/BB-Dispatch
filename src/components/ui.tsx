@@ -214,7 +214,7 @@ export function Avatar({ text, size = 36, tone = "violet" }: { text: string; siz
 
 /** Table styling shared by every list (wrap the <table> in tbl.wrap for small screens). */
 export const tbl = {
-  wrap: "overflow-x-auto rounded-xl border border-line bg-surface",
+  wrap: "relative overflow-x-auto rounded-xl border border-line bg-surface",
   table: "w-full text-sm",
   th: "whitespace-nowrap border-b border-line px-4 py-2.5 text-left text-xs font-medium text-muted",
   td: "border-t border-line-2 px-4 py-3 align-top",

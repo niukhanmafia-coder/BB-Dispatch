@@ -90,6 +90,8 @@ export async function runJob(db: DB, job: { type: JobType; payload: Record<strin
       // Keep the queue table small; audit, evidence and runs are never pruned.
       await db.delete(s.jobs).where(and(eq(s.jobs.status, "done"), lt(s.jobs.finishedAt, new Date(Date.now() - 14 * 86400000))));
       await db.delete(s.sessions).where(lt(s.sessions.expiresAt, new Date()));
+      await db.delete(s.apiRateLimits).where(lt(s.apiRateLimits.windowStart, new Date(Date.now() - 86400000)));
+      await db.update(s.alexActions).set({ status: "expired" }).where(and(eq(s.alexActions.status, "pending"), lt(s.alexActions.createdAt, new Date(Date.now() - 86400000))));
       return { pruned: true };
     }
     default:

@@ -7,7 +7,7 @@
  * same minimised payloads Alex uses: no customer contact data, addresses, payment details
  * or consignee ID values. Requests are rate-limited per token and logged without secrets.
  */
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
 import { hashToken, loadUserScope } from "@/auth/session";
@@ -20,7 +20,20 @@ import * as T from "@/alex/tools";
 const BUCKETS = new Set(["open", "overdue", "due_today", "due_later", "booked_no_pickup", "blocked", "on_hold", "needs_review", "carrier_exception", "preorder", "handed_over_today"]);
 const WINDOW_MS = 60_000;
 const LIMIT = Number(process.env.AGENT_RATE_LIMIT_PER_MINUTE ?? 60);
-const hits = new Map<string, number[]>();
+
+/**
+ * Fixed one-minute window per token, counted in Postgres so the limit holds across
+ * serverless instances.
+ */
+async function hit(db: DB, tokenId: string, now: number) {
+  const windowStart = new Date(Math.floor(now / WINDOW_MS) * WINDOW_MS);
+  const [r] = await db
+    .insert(s.apiRateLimits)
+    .values({ tokenId, windowStart, hits: 1 })
+    .onConflictDoUpdate({ target: [s.apiRateLimits.tokenId, s.apiRateLimits.windowStart], set: { hits: sql`${s.apiRateLimits.hits} + 1` } })
+    .returning({ hits: s.apiRateLimits.hits });
+  return r.hits;
+}
 
 export class AgentError extends Error {
   constructor(public status: number, message: string) {
@@ -36,10 +49,7 @@ export async function authenticate(db: DB, header: string | null): Promise<{ act
   const user = await loadUserScope(t.userId);
   if (!user) throw new AgentError(401, "Token user is inactive");
   const now = Date.now();
-  const recent = (hits.get(t.id) ?? []).filter((x) => now - x < WINDOW_MS);
-  if (recent.length >= LIMIT) throw new AgentError(429, "Rate limit exceeded");
-  recent.push(now);
-  hits.set(t.id, recent);
+  if ((await hit(db, t.id, now)) > LIMIT) throw new AgentError(429, "Rate limit exceeded");
   if (!t.lastUsedAt || now - t.lastUsedAt.getTime() > 60_000) await db.update(s.apiTokens).set({ lastUsedAt: new Date() }).where(eq(s.apiTokens.id, t.id));
   const actor = toActor(user);
   if (!can(actor.role, "queue.view")) throw new AgentError(403, "Token user cannot view the queue");

@@ -5,7 +5,7 @@ import { NextResponse, type NextRequest } from "next/server";
  * redirect to /login when there is no session cookie. The session itself is validated on
  * the server for every page, action and API call — this is only a fast path.
  */
-const PUBLIC = [/^\/login$/, /^\/api\/health$/, /^\/api\/ready$/, /^\/api\/agent\//, /^\/_next\//, /^\/favicon/, /^\/babybrezza-/, /^\/robots\.txt$/];
+const PUBLIC = [/^\/login$/, /^\/api\/health$/, /^\/api\/ready$/, /^\/api\/agent\//, /^\/api\/cron\//, /^\/_next\//, /^\/favicon/, /^\/babybrezza-/, /^\/robots\.txt$/];
 
 export function middleware(req: NextRequest) {
   const nonce = btoa(crypto.randomUUID());

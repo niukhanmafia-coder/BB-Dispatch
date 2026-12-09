@@ -38,7 +38,7 @@ const schema = z.object({
     .string()
     .optional()
     .transform((v) => v !== "false"),
-  ALEX_MODEL: z.string().default("claude-opus-5-5"),
+  ALEX_MODEL: z.string().default("claude-sonnet-5-5"),
 
   SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(1440).default(30),
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
@@ -50,7 +50,9 @@ let cached: Env | null = null;
 export function env(): Env {
   if (cached) return cached;
   // Treat blank values from a copied .env template as unset.
-  const raw = Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined && v !== ""));
+  const raw: Record<string, string | undefined> = Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined && v !== ""));
+  // Vercel's Supabase integration provides POSTGRES_URL (pooled) instead of DATABASE_URL.
+  raw.DATABASE_URL ??= raw.POSTGRES_URL;
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");

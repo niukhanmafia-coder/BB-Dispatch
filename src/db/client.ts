@@ -20,13 +20,41 @@ export function setDb(db: DB | null) {
 export function getDb(): DB {
   if (_override) return _override;
   if (_db) return _db;
-  const url = process.env.DATABASE_URL;
+  const url = databaseUrl();
   if (!url) throw new Error("DATABASE_URL is not set. Copy .env.example to .env and configure PostgreSQL.");
   const globalForDb = globalThis as unknown as { __bbdSql?: ReturnType<typeof postgres> };
-  const client = globalForDb.__bbdSql ?? postgres(url, { max: Number(process.env.DB_POOL_MAX ?? 10), prepare: false });
+  const client = globalForDb.__bbdSql ?? postgres(url, connectionOptions(url));
   if (process.env.NODE_ENV !== "production") globalForDb.__bbdSql = client;
   _db = drizzlePg(client, { schema }) as unknown as DB;
   return _db;
+}
+
+/** DATABASE_URL, or the pooled POSTGRES_URL that Vercel's Supabase integration sets. */
+export function databaseUrl(kind: "pooled" | "direct" = "pooled") {
+  if (kind === "direct") return process.env.DIRECT_URL || process.env.POSTGRES_URL_NON_POOLING || process.env.DATABASE_URL || process.env.POSTGRES_URL;
+  return process.env.DATABASE_URL || process.env.POSTGRES_URL;
+}
+
+/**
+ * Serverless-friendly settings: a small pool per function instance (the Supabase pooler
+ * multiplexes), no prepared statements (transaction pooling), TLS for non-local hosts.
+ */
+export function connectionOptions(url: string): postgres.Options<Record<string, never>> {
+  let local = false;
+  try {
+    local = ["localhost", "127.0.0.1", "::1", "postgres", "db"].includes(new URL(url).hostname);
+  } catch {
+    local = false;
+  }
+  const serverless = !!process.env.VERCEL;
+  return {
+    max: Number(process.env.DB_POOL_MAX ?? (serverless ? 3 : 10)),
+    prepare: false,
+    idle_timeout: serverless ? 20 : undefined,
+    connect_timeout: 15,
+    ssl: local || /sslmode=disable/.test(url) ? undefined : "require",
+    onnotice: () => {},
+  };
 }
 
 export { schema };
