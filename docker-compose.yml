@@ -1,0 +1,33 @@
+# Local / pilot stack: Postgres + web + worker. Secrets come from .env (never committed).
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: bbd
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bbd}
+      POSTGRES_DB: bb_dispatch
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bbd -d bb_dispatch"]
+      interval: 5s
+      retries: 20
+  web:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://bbd:${POSTGRES_PASSWORD:-bbd}@db:5432/bb_dispatch
+    ports: ["3000:3000"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  worker:
+    build: .
+    command: ["node_modules/.bin/tsx", "src/worker/index.ts"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://bbd:${POSTGRES_PASSWORD:-bbd}@db:5432/bb_dispatch
+    depends_on:
+      web: { condition: service_healthy }
+    restart: unless-stopped
+volumes:
+  pgdata:

@@ -2,7 +2,7 @@
   "name": "bb-dispatch",
   "version": "0.1.0",
   "private": true,
-  "description": "Baby Brezza Dispatch Control — private dispatch reconciliation app for the ME and KSA logistics teams",
+  "description": "Baby Brezza Dispatch Control \u2014 private dispatch reconciliation app for the ME and KSA logistics teams",
   "type": "module",
   "engines": {
     "node": ">=20.11"
@@ -20,7 +20,8 @@
     "lint": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "screenshots": "tsx scripts/screenshots.ts"
+    "screenshots": "tsx scripts/screenshots.ts",
+    "start:prod": "node scripts/start.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
@@ -31,6 +32,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1",
+    "tsx": "^4.23.15",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -43,9 +45,7 @@
     "drizzle-kit": "^0.31.11",
     "postcss": "^8.5.34",
     "tailwindcss": "^4.3.5",
-    "tsx": "^4.23.15",
     "typescript": "^5.9.3",
-    "vite-tsconfig-paths": "^6.1.1",
     "vitest": "^5.1.2"
   }
 }
