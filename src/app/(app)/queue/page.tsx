@@ -6,7 +6,7 @@ import { currentStore } from "@/lib/view";
 import { BUCKET_LABEL, assignableUsers, queueByOrder, queueBySku, queueCount, queueLines, type Bucket, type QueueFilters } from "@/services/queries";
 import { assignAction } from "@/app/actions";
 import { ActionForm } from "@/components/action-form";
-import { Badge, Card, DueBadge, Empty, PageHeader, StatusBadge, StoreTag, btn, cx, input, label } from "@/components/ui";
+import { Badge, Card, DueBadge, Empty, PageHeader, StatusBadge, StoreTag, btn, cx, input, label, link, tbl } from "@/components/ui";
 
 export const metadata = { title: "Dispatch queue" };
 
@@ -42,41 +42,41 @@ export default async function QueuePage({ searchParams }: { searchParams: Promis
         }
       />
 
-      <nav aria-label="Queue buckets" className="mb-3 flex flex-wrap gap-1.5">
+      <nav aria-label="Queue buckets" className="mb-4 flex flex-wrap gap-1.5">
         {BUCKETS.map((b) => (
-          <Link key={b} href={keep({ bucket: b })} aria-current={b === bucket ? "page" : undefined} className={cx("rounded-full px-3 py-1 text-xs font-medium ring-1", b === bucket ? "bg-ink text-white ring-ink" : "bg-white text-ink ring-slate-300 hover:ring-teal")}>
+          <Link key={b} href={keep({ bucket: b })} aria-current={b === bucket ? "page" : undefined} className={cx("rounded-full border px-3 py-1 text-xs font-medium transition-colors", b === bucket ? "border-accent-line bg-accent-soft text-accent-dark" : "border-line bg-surface text-ink-3 hover:bg-hover hover:text-ink")}>
             {BUCKET_LABEL[b]}
           </Link>
         ))}
       </nav>
 
-      <div className="mb-4 flex flex-wrap items-end gap-3">
-        <div role="group" aria-label="Reconciliation basis" className="flex rounded-lg border border-slate-300 bg-white p-0.5">
+      <div className="mb-6 flex flex-col gap-3 lg:flex-row lg:items-end">
+        <div role="group" aria-label="Reconciliation basis" className="flex max-w-full self-start overflow-x-auto rounded-lg bg-chip p-0.5 lg:self-auto">
           {(["line", "sku", "order"] as Basis[]).map((b) => (
-            <Link key={b} href={keep({ basis: b })} aria-current={basis === b ? "true" : undefined} className={cx("rounded-md px-3 py-1.5 text-xs font-semibold", basis === b ? "bg-teal text-white" : "text-ink hover:text-teal")}>
+            <Link key={b} href={keep({ basis: b })} aria-current={basis === b ? "true" : undefined} className={cx("whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors", basis === b ? "bg-surface text-ink shadow-sm" : "text-muted hover:text-ink")}>
               {b === "line" ? "By line (SKU × order)" : b === "sku" ? "By SKU" : "By order"}
             </Link>
           ))}
         </div>
-        <form className="flex flex-1 flex-wrap items-end gap-2" role="search">
+        <form className="flex min-w-0 flex-1 flex-wrap items-end gap-2" role="search">
           <input type="hidden" name="bucket" value={bucket} />
           <input type="hidden" name="basis" value={basis} />
-          <div className="min-w-[10rem] flex-1">
+          <div className="min-w-0 basis-full sm:min-w-[12rem] sm:basis-auto sm:flex-1">
             <label htmlFor="q" className={label}>Order #, AWB or SKU</label>
-            <input id="q" name="q" defaultValue={sp.q ?? ""} className={input} placeholder="e.g. 1001 or 2901001000" />
+            <input id="q" name="q" defaultValue={sp.q ?? ""} className={cx(input, "mt-1")} placeholder="e.g. 1001 or 2901001000" />
           </div>
-          <div>
+          <div className="min-w-[8rem] flex-1 sm:flex-none">
             <label htmlFor="carrier" className={label}>Carrier account</label>
-            <select id="carrier" name="carrier" defaultValue={sp.carrier ?? ""} className={input}>
+            <select id="carrier" name="carrier" defaultValue={sp.carrier ?? ""} className={cx(input, "mt-1")}>
               <option value="">Any</option>
               <option value="smsa-uae">SMSA UAE</option>
               <option value="smsa-ksa">SMSA KSA</option>
               <option value="geohaul-ksa">GeoHaul KSA</option>
             </select>
           </div>
-          <div>
+          <div className="min-w-[8rem] flex-1 sm:flex-none">
             <label htmlFor="owner" className={label}>Owner</label>
-            <select id="owner" name="owner" defaultValue={sp.owner ?? ""} className={input}>
+            <select id="owner" name="owner" defaultValue={sp.owner ?? ""} className={cx(input, "mt-1")}>
               <option value="">Anyone</option>
               <option value="none">Unassigned</option>
               {users.map((u) => (
@@ -85,7 +85,7 @@ export default async function QueuePage({ searchParams }: { searchParams: Promis
             </select>
           </div>
           <button className={btn.secondary}>Filter</button>
-          {(sp.q || sp.carrier || sp.owner || sp.sku) && <Link href={keep({ q: undefined, carrier: undefined, owner: undefined, sku: undefined })} className="py-2 text-xs text-teal underline">Clear</Link>}
+          {(sp.q || sp.carrier || sp.owner || sp.sku) && <Link href={keep({ q: undefined, carrier: undefined, owner: undefined, sku: undefined })} className={cx(link, "py-2 text-sm")}>Clear</Link>}
         </form>
       </div>
 
@@ -98,61 +98,61 @@ function LineView({ rows, now, users, canAssign, total }: { rows: Awaited<Return
   if (!rows.length) return <Empty>Nothing in this queue. 🎉</Empty>;
   const body = (
     <>
-      {total > rows.length && <p className="mb-2 text-xs text-amber-900">Showing first {rows.length} of {total} lines — narrow with filters.</p>}
+      {total > rows.length && <p className="mb-3 text-xs text-[#8a5300]">Showing first {rows.length} of {total} lines — narrow with filters.</p>}
       {/* Desktop table */}
-      <div className="hidden overflow-hidden rounded-xl border border-slate-200 bg-white lg:block">
-        <table className="w-full text-sm">
+      <div className={cx(tbl.wrap, "hidden lg:block")}>
+        <table className={tbl.table}>
           <caption className="sr-only">Dispatch queue lines</caption>
-          <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate">
+          <thead>
             <tr>
-              {canAssign && <th scope="col" className="w-8 px-3 py-2"><span className="sr-only">Select</span></th>}
-              <th scope="col" className="px-3 py-2">Order</th>
-              <th scope="col" className="px-3 py-2">SKU</th>
-              <th scope="col" className="px-3 py-2 text-right">Owed</th>
-              <th scope="col" className="px-3 py-2">Status</th>
-              <th scope="col" className="px-3 py-2">Due by</th>
-              <th scope="col" className="px-3 py-2">Lane / AWB</th>
-              <th scope="col" className="px-3 py-2">Owner · next action</th>
+              {canAssign && <th scope="col" className={cx(tbl.th, "w-8")}><span className="sr-only">Select</span></th>}
+              <th scope="col" className={tbl.th}>Order</th>
+              <th scope="col" className={tbl.th}>SKU</th>
+              <th scope="col" className={cx(tbl.th, "text-right")}>Owed</th>
+              <th scope="col" className={tbl.th}>Status</th>
+              <th scope="col" className={tbl.th}>Due by</th>
+              <th scope="col" className={tbl.th}>Lane / AWB</th>
+              <th scope="col" className={tbl.th}>Owner · next action</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-100">
+          <tbody>
             {rows.map((r) => (
-              <tr key={r.id} className="align-top hover:bg-slate-50">
+              <tr key={r.id} className="hover:bg-pane">
                 {canAssign && (
-                  <td className="px-3 py-2">
-                    <input type="checkbox" name="obligationId" value={r.id} aria-label={`Select ${r.storeId.toUpperCase()} ${r.orderNumber} ${r.sku}`} className="h-4 w-4" />
+                  <td className={tbl.td}>
+                    <input type="checkbox" name="obligationId" value={r.id} aria-label={`Select ${r.storeId.toUpperCase()} ${r.orderNumber} ${r.sku}`} className="size-4 accent-accent" />
                   </td>
                 )}
-                <td className="px-3 py-2">
+                <td className={tbl.td}>
                   <div className="flex items-center gap-1.5">
                     <StoreTag storeId={r.storeId} />
-                    <Link href={`/orders/${r.orderId}`} className="font-semibold text-teal hover:underline">{r.orderNumber}</Link>
+                    <Link href={`/orders/${r.orderId}`} className={cx(link, "font-mono font-semibold")}>{r.orderNumber}</Link>
                   </div>
-                  <div className="text-xs text-slate">→ {r.country ?? "?"}</div>
+                  <div className="mt-0.5 text-xs text-muted">→ {r.country ?? "?"}</div>
                 </td>
-                <td className="px-3 py-2">
-                  <div className="font-mono text-xs font-semibold">{r.sku}</div>
-                  <div className="max-w-[16rem] truncate text-xs text-slate" title={r.title}>{r.title}</div>
-                  {r.isBundleComponent && <div className="text-[11px] text-slate">from bundle {r.lineSku}</div>}
+                <td className={tbl.td}>
+                  <div className="font-mono text-xs font-semibold text-ink">{r.sku}</div>
+                  <div className="max-w-[12rem] truncate text-xs text-muted" title={r.title}>{r.title}</div>
+                  {r.isBundleComponent && <div className="text-[11px] text-subtle">from bundle <span className="font-mono">{r.lineSku}</span></div>}
                 </td>
-                <td className="tabular px-3 py-2 text-right">
-                  <div className="font-semibold">{r.stillOwed}</div>
-                  <div className="text-[11px] text-slate">of {r.ordered - r.canceled}</div>
+                <td className={cx(tbl.td, "tabular text-right")}>
+                  <div className="font-mono font-semibold text-ink">{r.stillOwed}</div>
+                  <div className="text-[11px] text-subtle">of {r.ordered - r.canceled}</div>
                 </td>
-                <td className="px-3 py-2">
+                <td className={tbl.td}>
                   <StatusBadge status={r.status} />
-                  {r.reasons.length > 0 && <div className="mt-1 max-w-[14rem] text-xs text-slate">{r.reasons.join("; ")}</div>}
+                  {r.reasons.length > 0 && <div className="mt-1 max-w-[12rem] text-xs text-muted">{r.reasons.join("; ")}</div>}
                 </td>
-                <td className="px-3 py-2"><DueBadge dueBy={r.dueBy} now={now} />{r.runSlot && <div className="text-[11px] text-slate">run {r.runDate?.slice(5)} {r.runSlot}</div>}</td>
-                <td className="px-3 py-2 text-xs">
-                  <div>{r.laneId ?? <span className="text-red-800">No lane</span>}</div>
+                <td className={cx(tbl.td, "text-xs")}><DueBadge dueBy={r.dueBy} now={now} />{r.runSlot && <div className="text-[11px] text-subtle">run {r.runDate?.slice(5)} {r.runSlot}</div>}</td>
+                <td className={cx(tbl.td, "text-xs")}>
+                  <div className="whitespace-nowrap font-mono">{r.laneId ?? <span className="font-sans text-[#a1231f]">No lane</span>}</div>
                   {r.awbs.map((a) => (
-                    <div key={a.awb} className="font-mono text-slate">{a.awb} · {a.state.replace(/_/g, " ")}</div>
+                    <div key={a.awb} className="font-mono text-muted"><span className="whitespace-nowrap">{a.awb}</span> · {a.state.replace(/_/g, " ")}</div>
                   ))}
                 </td>
-                <td className="px-3 py-2 text-xs">
-                  <div className={r.ownerName ? "font-medium" : "text-amber-900"}>{r.ownerName ?? "Unassigned"}</div>
-                  <div className="text-slate">{r.nextAction}</div>
+                <td className={cx(tbl.td, "text-xs")}>
+                  <div className={r.ownerName ? "font-medium text-ink" : "text-[#8a5300]"}>{r.ownerName ?? "Unassigned"}</div>
+                  <div className="text-muted">{r.nextAction}</div>
                 </td>
               </tr>
             ))}
@@ -162,22 +162,22 @@ function LineView({ rows, now, users, canAssign, total }: { rows: Awaited<Return
       {/* Mobile cards */}
       <ul className="space-y-2 lg:hidden">
         {rows.map((r) => (
-          <li key={r.id} className="rounded-xl border border-slate-200 bg-white p-3">
+          <li key={r.id} className="rounded-xl border border-line bg-surface p-4">
             <div className="flex items-start justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
-                {canAssign && <input type="checkbox" name="obligationId" value={r.id} aria-label={`Select ${r.storeId.toUpperCase()} ${r.orderNumber} ${r.sku}`} className="h-4 w-4" />}
+                {canAssign && <input type="checkbox" name="obligationId" value={r.id} aria-label={`Select ${r.storeId.toUpperCase()} ${r.orderNumber} ${r.sku}`} className="size-4 shrink-0 accent-accent" />}
                 <StoreTag storeId={r.storeId} />
-                <Link href={`/orders/${r.orderId}`} className="font-semibold text-teal">{r.orderNumber}</Link>
-                <span className="truncate font-mono text-xs">{r.sku}</span>
+                <Link href={`/orders/${r.orderId}`} className={cx(link, "font-mono font-semibold")}>{r.orderNumber}</Link>
+                <span className="truncate font-mono text-xs text-ink-3">{r.sku}</span>
               </div>
-              <span className="tabular text-sm font-semibold">×{r.stillOwed}</span>
+              <span className="tabular shrink-0 font-mono text-sm font-semibold text-ink">×{r.stillOwed}</span>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
               <StatusBadge status={r.status} />
               <DueBadge dueBy={r.dueBy} now={now} />
             </div>
-            <div className="mt-1 text-xs text-slate">{r.ownerName ?? "Unassigned"} · {r.nextAction}</div>
-            {r.reasons.length > 0 && <div className="mt-1 text-xs text-slate">{r.reasons.join("; ")}</div>}
+            <div className="mt-2 text-xs text-muted">{r.ownerName ?? "Unassigned"} · {r.nextAction}</div>
+            {r.reasons.length > 0 && <div className="mt-1 text-xs text-muted">{r.reasons.join("; ")}</div>}
           </li>
         ))}
       </ul>
@@ -185,12 +185,12 @@ function LineView({ rows, now, users, canAssign, total }: { rows: Awaited<Return
   );
   if (!canAssign) return body;
   return (
-    <ActionForm action={assignAction} submit="Assign selected" className="space-y-3">
+    <ActionForm action={assignAction} submit="Assign selected" submitClassName={btn.primary} className="space-y-4">
       <Card title="Bulk assign">
-        <div className="grid gap-2 sm:grid-cols-3">
+        <div className="grid gap-4 sm:grid-cols-3">
           <div>
             <label htmlFor="ownerUserId" className={label}>Owner</label>
-            <select id="ownerUserId" name="ownerUserId" className={input}>
+            <select id="ownerUserId" name="ownerUserId" className={cx(input, "mt-1")}>
               <option value="">Unassigned</option>
               {users.map((u) => (
                 <option key={u.id} value={u.id}>{u.name}</option>
@@ -199,14 +199,14 @@ function LineView({ rows, now, users, canAssign, total }: { rows: Awaited<Return
           </div>
           <div>
             <label htmlFor="nextAction" className={label}>Next action (optional)</label>
-            <input id="nextAction" name="nextAction" className={input} placeholder="e.g. Pack for 15:00 run" />
+            <input id="nextAction" name="nextAction" className={cx(input, "mt-1")} placeholder="e.g. Pack for 15:00 run" />
           </div>
           <div>
             <label htmlFor="nextActionDueAt" className={label}>Next action due (optional)</label>
-            <input id="nextActionDueAt" name="nextActionDueAt" type="datetime-local" className={input} />
+            <input id="nextActionDueAt" name="nextActionDueAt" type="datetime-local" className={cx(input, "mt-1")} />
           </div>
         </div>
-        <p className="mt-2 text-xs text-slate">Select rows below, then use “Assign selected”. Owners must have access to the item’s store.</p>
+        <p className="mt-3 text-xs text-muted">Select rows below, then use “Assign selected”. Owners must have access to the item’s store.</p>
       </Card>
       {body}
     </ActionForm>
@@ -216,36 +216,36 @@ function LineView({ rows, now, users, canAssign, total }: { rows: Awaited<Return
 function SkuView({ rows, keep }: { rows: Awaited<ReturnType<typeof queueBySku>>; keep: (o: Record<string, string | undefined>) => string }) {
   if (!rows.length) return <Empty>Nothing in this queue.</Empty>;
   return (
-    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-      <table className="w-full text-sm">
+    <div className={tbl.wrap}>
+      <table className={tbl.table}>
         <caption className="sr-only">Owed units by physical SKU</caption>
-        <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate">
+        <thead>
           <tr>
-            <th scope="col" className="px-3 py-2">SKU</th>
-            <th scope="col" className="px-3 py-2 text-right">Still owed</th>
-            <th scope="col" className="hidden px-3 py-2 text-right sm:table-cell">Overdue</th>
-            <th scope="col" className="hidden px-3 py-2 text-right md:table-cell">Booked</th>
-            <th scope="col" className="hidden px-3 py-2 text-right md:table-cell">Via bundles</th>
-            <th scope="col" className="px-3 py-2 text-right">Orders</th>
+            <th scope="col" className={tbl.th}>SKU</th>
+            <th scope="col" className={cx(tbl.th, "text-right")}>Still owed</th>
+            <th scope="col" className={cx(tbl.th, "hidden text-right sm:table-cell")}>Overdue</th>
+            <th scope="col" className={cx(tbl.th, "hidden text-right md:table-cell")}>Booked</th>
+            <th scope="col" className={cx(tbl.th, "hidden text-right md:table-cell")}>Via bundles</th>
+            <th scope="col" className={cx(tbl.th, "text-right")}>Orders</th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-slate-100">
+        <tbody>
           {rows.map((r) => (
-            <tr key={r.sku}>
-              <td className="px-3 py-2">
-                <Link href={keep({ basis: "line", sku: r.sku })} className="font-mono text-xs font-semibold text-teal hover:underline">{r.sku}</Link>
-                <div className="text-xs text-slate">{r.title}</div>
+            <tr key={r.sku} className="hover:bg-pane">
+              <td className={tbl.td}>
+                <Link href={keep({ basis: "line", sku: r.sku })} className={cx(link, "font-mono text-xs font-semibold")}>{r.sku}</Link>
+                <div className="text-xs text-muted">{r.title}</div>
               </td>
-              <td className="tabular px-3 py-2 text-right font-semibold">{r.stillOwed}</td>
-              <td className="tabular hidden px-3 py-2 text-right sm:table-cell">{r.overdueUnits ? <Badge tone="red">{r.overdueUnits}</Badge> : 0}</td>
-              <td className="tabular hidden px-3 py-2 text-right md:table-cell">{r.booked}</td>
-              <td className="tabular hidden px-3 py-2 text-right md:table-cell">{r.viaBundle}</td>
-              <td className="tabular px-3 py-2 text-right">{r.orders}</td>
+              <td className={cx(tbl.td, "tabular text-right font-mono font-semibold text-ink")}>{r.stillOwed}</td>
+              <td className={cx(tbl.td, "tabular hidden text-right font-mono sm:table-cell")}>{r.overdueUnits ? <Badge tone="red">{r.overdueUnits}</Badge> : 0}</td>
+              <td className={cx(tbl.td, "tabular hidden text-right font-mono md:table-cell")}>{r.booked}</td>
+              <td className={cx(tbl.td, "tabular hidden text-right font-mono md:table-cell")}>{r.viaBundle}</td>
+              <td className={cx(tbl.td, "tabular text-right font-mono")}>{r.orders}</td>
             </tr>
           ))}
         </tbody>
       </table>
-      <p className="border-t border-slate-100 px-3 py-2 text-xs text-slate">SKU basis: bundle units are counted per physical component (e.g. one FPA + washer bundle = 1 FPA + 1 washer). Refunds/cancellations are subtracted once.</p>
+      <p className="border-t border-line-2 px-4 py-3 text-xs text-muted">SKU basis: bundle units are counted per physical component (e.g. one FPA + washer bundle = 1 FPA + 1 washer). Refunds/cancellations are subtracted once.</p>
     </div>
   );
 }
@@ -254,30 +254,30 @@ function OrderView({ rows, now }: { rows: Awaited<ReturnType<typeof queueByOrder
   if (!rows.length) return <Empty>Nothing in this queue.</Empty>;
   const tone = { complete: "green", partial: "amber", open: "teal", closed: "neutral", review: "red" } as const;
   return (
-    <ul className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+    <ul className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
       {rows.map((r) => (
-        <li key={r.orderId} className="rounded-xl border border-slate-200 bg-white p-3">
-          <div className="flex items-center justify-between gap-2">
+        <li key={r.orderId} className="min-w-0 rounded-xl border border-line bg-surface p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <StoreTag storeId={r.storeId} />
-              <Link href={`/orders/${r.orderId}`} className="font-semibold text-teal hover:underline">{r.orderNumber}</Link>
-              <span className="text-xs text-slate">→ {r.country}</span>
+              <Link href={`/orders/${r.orderId}`} className={cx(link, "font-mono font-semibold")}>{r.orderNumber}</Link>
+              <span className="text-xs text-muted">→ {r.country}</span>
             </div>
             <Badge tone={tone[r.state]}>{r.state === "partial" ? "Partially shipped" : r.state === "complete" ? "Complete" : r.state === "review" ? "Needs review" : r.state === "closed" ? "Closed" : "Open"}</Badge>
           </div>
-          <div className="tabular mt-1 text-xs text-slate">
+          <div className="tabular mt-2 text-xs text-muted">
             {r.owed} of {r.units} unit(s) owed · {r.openComponents}/{r.components} components open
           </div>
-          <ul className="mt-2 flex flex-wrap gap-1">
+          <ul className="mt-3 flex flex-wrap gap-1">
             {r.componentList.map((c) => (
               <li key={c.sku}>
-                <Badge tone={c.owed ? "amber" : "green"}>{c.sku} {c.owed ? `×${c.owed} owed` : "✓"}</Badge>
+                <Badge tone={c.owed ? "amber" : "green"}><span className="font-mono">{c.sku}</span> {c.owed ? `×${c.owed} owed` : "✓"}</Badge>
               </li>
             ))}
           </ul>
-          <div className="mt-2 flex items-center justify-between text-xs">
+          <div className="mt-3 flex items-center justify-between gap-2 border-t border-line-2 pt-3 text-xs">
             <DueBadge dueBy={r.dueBy} now={now} />
-            <span className="text-slate">{r.owner ?? "Unassigned"}</span>
+            <span className="text-muted">{r.owner ?? "Unassigned"}</span>
           </div>
         </li>
       ))}

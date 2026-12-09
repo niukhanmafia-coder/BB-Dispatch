@@ -14,7 +14,10 @@ import { ValidationError } from "@/services/actor";
 import * as A from "@/services/actions";
 import { importLedger, importManifest, importShopifyOrdersCsv, manifestRowsFromCsv } from "@/services/imports";
 import { retrySource } from "@/services/sync";
-import { askAlex, generateBrief } from "@/alex/alex";
+import { after } from "next/server";
+import { chatWithAlex, deleteConversation, generateBrief, type ChatReply } from "@/alex/alex";
+import { cancelAction, executeAction } from "@/alex/actions";
+import { forgetNote } from "@/alex/memory";
 import { log } from "@/lib/log";
 import type { ActionResult } from "@/components/action-form";
 
@@ -365,16 +368,57 @@ export async function briefAction(_: ActionResult, fd: FormData) {
   });
 }
 
-export async function askAlexAction(_: unknown, fd: FormData): Promise<{ ok: boolean; answer?: string; error?: string; question?: string }> {
+export type AlexChatResult = { ok: true; reply: ChatReply } | { ok: false; error: string };
+
+export async function alexChatAction(input: { question: string; conversationId?: string | null; store?: string }): Promise<AlexChatResult> {
   try {
     const { actor } = await requireActor();
-    const q = str(fd, "question");
+    const q = String(input.question ?? "").trim();
     if (!q) return { ok: false, error: "Ask a question" };
-    const r = await askAlex(getDb(), actor, q.slice(0, 1000), { store: (str(fd, "store") || "all") as never });
-    return { ok: true, answer: r.answer, question: q };
+    const store = (["all", "me", "ksa"].includes(String(input.store)) ? input.store : "all") as "all" | "me" | "ksa";
+    const reply = await chatWithAlex(getDb(), actor, { question: q.slice(0, 2000), conversationId: input.conversationId || null, store }, { defer: (fn) => after(fn) });
+    revalidatePath("/alex", "layout");
+    return { ok: true, reply };
   } catch (e) {
     if (e instanceof ForbiddenError) return { ok: false, error: "You do not have permission to use Alex." };
+    if (e instanceof ValidationError) return { ok: false, error: e.message };
     log.error("alex failed", { error: e instanceof Error ? e.message : String(e) });
     return { ok: false, error: "Alex is unavailable right now. All queues work without AI." };
   }
+}
+
+export async function alexDecideAction(input: { actionId: string; decision: "confirm" | "cancel" }): Promise<{ ok: boolean; status?: string; message: string }> {
+  try {
+    const { actor } = await requireActor();
+    const db = getDb();
+    if (input.decision === "cancel") {
+      const ok = await cancelAction(db, actor, String(input.actionId));
+      return ok ? { ok: true, status: "canceled", message: "Canceled — nothing was changed." } : { ok: false, message: "This proposal was already handled." };
+    }
+    const r = await executeAction(db, actor, String(input.actionId));
+    revalidatePath("/", "layout");
+    return { ok: r.status === "done", status: r.status, message: r.result };
+  } catch (e) {
+    if (e instanceof ValidationError) return { ok: false, message: e.message };
+    if (e instanceof ForbiddenError) return { ok: false, message: "You do not have permission for this action." };
+    log.error("alex action failed", { error: e instanceof Error ? e.message : String(e) });
+    return { ok: false, message: "Something went wrong. The error was logged." };
+  }
+}
+
+export async function deleteConversationAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
+  const { actor } = await requireActor();
+  const ok = await deleteConversation(getDb(), actor, str(fd, "id"));
+  if (!ok) return { ok: false, message: "Conversation not found" };
+  revalidatePath("/alex", "layout");
+  redirect("/alex");
+}
+
+export async function forgetNoteAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const ok = await forgetNote(getDb(), actor, str(fd, "id"));
+    if (!ok) throw new ValidationError("Note not found");
+    return "Forgotten";
+  }, ["/alex"]);
 }

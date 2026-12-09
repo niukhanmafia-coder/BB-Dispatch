@@ -18,7 +18,7 @@ export function ActionForm({
   action,
   children,
   submit,
-  submitClassName = "inline-flex items-center justify-center rounded-lg bg-teal px-3 py-2 text-sm font-medium text-white hover:bg-teal-dark disabled:opacity-50",
+  submitClassName = "inline-flex items-center justify-center gap-1.5 rounded-lg bg-ink px-3.5 py-2 text-sm font-medium text-white hover:bg-ink-3 disabled:opacity-50",
   className,
   confirm,
 }: {

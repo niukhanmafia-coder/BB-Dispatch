@@ -7,6 +7,7 @@ import * as s from "@/db/schema";
 import { Shell } from "@/components/shell";
 import { age } from "@/components/ui";
 import { alexStatus } from "@/alex/alex";
+import { modelLabel } from "@/alex/config";
 import { formatInZone } from "@/domain/time";
 import { isDemoMode } from "@/lib/demo";
 import { appVersion } from "@/lib/version";
@@ -54,7 +55,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         sourcesTotal: external.length,
         problems,
         lastSync: last ? formatInZone(last, "Asia/Dubai", { withDate: false }) : null,
-        ai: ai.aiEnabled ? (ai.model ?? "ai") : "rule-based",
+        ai: ai.aiEnabled ? modelLabel(ai.model) : "rule-based",
         version: appVersion(),
       }}
     >

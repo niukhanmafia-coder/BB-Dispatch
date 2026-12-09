@@ -26,6 +26,8 @@ import {
   index,
   serial,
   bigserial,
+  bigint,
+  doublePrecision,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
@@ -855,7 +857,7 @@ export const alexActivity = pgTable("alex_activity", {
   id: bigserial("id", { mode: "number" }).primaryKey(),
   at: ts("at").notNull().defaultNow(),
   userId: uuid("user_id").references(() => users.id),
-  kind: text("kind").$type<"question" | "tool_call" | "brief" | "sop_insight" | "error">().notNull(),
+  kind: text("kind").$type<"question" | "tool_call" | "brief" | "sop_insight" | "error" | "action" | "memory">().notNull(),
   summary: text("summary").notNull(),
   detail: jsonb("detail").$type<Record<string, unknown>>().notNull().default({}),
 });
@@ -891,6 +893,66 @@ export const alexMessages = pgTable(
 );
 
 /** Fixed-window request counter for the agent API (shared across serverless instances). */
+/**
+ * Changes Alex proposed in a chat. Nothing runs until the user who asked clicks Confirm;
+ * the change then runs through the same service (permission, store scope, audit) as the
+ * screens. Internal records only — never Shopify, carriers, inventory, refunds or messages.
+ */
+export const alexActions = pgTable(
+  "alex_actions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    conversationId: uuid("conversation_id").notNull().references(() => alexConversations.id, { onDelete: "cascade" }),
+    messageId: bigint("message_id", { mode: "number" }).references(() => alexMessages.id, { onDelete: "set null" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    params: jsonb("params").$type<Record<string, unknown>>().notNull(),
+    summary: text("summary").notNull(),
+    status: text("status").$type<"pending" | "done" | "canceled" | "failed" | "expired">().notNull().default("pending"),
+    result: text("result"),
+    createdAt: createdAt(),
+    decidedAt: ts("decided_at"),
+  },
+  (t) => [index("alex_actions_conversation_idx").on(t.conversationId)],
+);
+
+/** Every model call Alex makes, with tokens and cost, for the monthly budget cap. */
+export const alexUsage = pgTable(
+  "alex_usage",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    at: ts("at").notNull().defaultNow(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+    conversationId: uuid("conversation_id").references(() => alexConversations.id, { onDelete: "set null" }),
+    kind: text("kind").$type<"chat" | "brief">().notNull(),
+    model: text("model").notNull(),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    cacheReadTokens: integer("cache_read_tokens").notNull().default(0),
+    cacheWriteTokens: integer("cache_write_tokens").notNull().default(0),
+    costUsd: doublePrecision("cost_usd").notNull().default(0),
+  },
+  (t) => [index("alex_usage_at_idx").on(t.at)],
+);
+
+/**
+ * Alex's long-term memory (built in). Durable notes Alex saved (team preferences, SOP
+ * decisions, recurring issues). Searched with Postgres full-text search together with
+ * past chat messages. Operational facts only — no customer personal data.
+ */
+export const alexMemories = pgTable(
+  "alex_memories",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+    scope: text("scope").$type<"user" | "team">().notNull().default("user"),
+    content: text("content").notNull(),
+    conversationId: uuid("conversation_id").references(() => alexConversations.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [index("alex_memories_user_idx").on(t.userId, t.createdAt)],
+);
+
 export const apiRateLimits = pgTable(
   "api_rate_limits",
   {
