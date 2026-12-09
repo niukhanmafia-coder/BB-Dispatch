@@ -1,0 +1,326 @@
+/**
+ * THE single writer for Shopify demand and carrier shipments. Every path that brings
+ * orders or parcels into the database (live sync, demo fixtures, CSV import) goes
+ * through these functions. Upserts are idempotent and keyed on external identity:
+ *   orders  (store_id, shopify_order_id)      lines (store_id, shopify_line_id)
+ *   parcels (carrier_account_id, awb, piece)  events (carrier_account_id, dedupe_key)
+ * Older snapshots never overwrite newer ones (sourceUpdatedAt guard).
+ */
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import type { Executor } from "@/db/client";
+import * as s from "@/db/schema";
+import type { NormalizedOrder, NormalizedShipment } from "@/adapters/types";
+import { mapCarrierStatus } from "@/domain/handover";
+import { isWasherSku } from "@/domain/washers";
+
+export interface RoutingContext {
+  lanes: { id: string; carrierAccountId: string; warehouseId: string; destinationCountry: string; active: boolean }[];
+  accounts: { id: string; carrier: s.Carrier; storeIds: string[] }[];
+  components: { parentSku: string; componentSku: string; qtyPerUnit: number; policy: s.BundlePolicy; active: boolean }[];
+  skus: Map<string, { title: string; category: string }>;
+}
+
+export async function loadRoutingContext(db: Executor): Promise<RoutingContext> {
+  const [lanes, accounts, components, skus] = await Promise.all([
+    db.select().from(s.lanes),
+    db.select().from(s.carrierAccounts),
+    db.select().from(s.bundleComponents).where(eq(s.bundleComponents.active, true)),
+    db.select().from(s.skus),
+  ]);
+  return {
+    lanes,
+    accounts: accounts.map((a) => ({ id: a.id, carrier: a.carrier, storeIds: a.storeIds })),
+    components,
+    skus: new Map(skus.map((k) => [k.sku, { title: k.title, category: k.category }])),
+  };
+}
+
+/** Store + destination country → lane. Store, country, warehouse and carrier are separate facts. */
+export function resolveLane(ctx: RoutingContext, storeId: string, country: string | null, preferredCarrier?: string | null) {
+  if (!country) return null;
+  const accountIds = ctx.accounts.filter((a) => a.storeIds.includes(storeId)).map((a) => a.id);
+  const candidates = ctx.lanes.filter((l) => l.active && l.destinationCountry === country && accountIds.includes(l.carrierAccountId));
+  const carrierOf = (l: { carrierAccountId: string }) => ctx.accounts.find((a) => a.id === l.carrierAccountId)?.carrier;
+  if (preferredCarrier) {
+    const pref = candidates.find((l) => carrierOf(l) === preferredCarrier);
+    if (pref) return pref;
+  }
+  // Default lane: SMSA (the established SOP) before other carriers; then by id for stability.
+  candidates.sort((a, b) => (carrierOf(a) === "smsa" ? 0 : 1) - (carrierOf(b) === "smsa" ? 0 : 1) || a.id.localeCompare(b.id));
+  return candidates[0] ?? null;
+}
+
+export function componentsFor(ctx: RoutingContext, sku: string | null, title: string) {
+  if (!sku) return [{ componentSku: `NOSKU`, componentTitle: title, qtyPerUnit: 1, isBundle: false, policy: "none" as s.BundlePolicy }];
+  const comps = ctx.components.filter((c) => c.parentSku === sku);
+  if (!comps.length) return [{ componentSku: sku, componentTitle: ctx.skus.get(sku)?.title ?? title, qtyPerUnit: 1, isBundle: false, policy: "none" as s.BundlePolicy }];
+  return comps.map((c) => ({
+    componentSku: c.componentSku,
+    componentTitle: ctx.skus.get(c.componentSku)?.title ?? c.componentSku,
+    qtyPerUnit: c.qtyPerUnit,
+    isBundle: true,
+    policy: c.policy,
+  }));
+}
+
+function carrierFromCompany(company: string | null): s.Carrier | null {
+  if (!company) return null;
+  if (/smsa/i.test(company)) return "smsa";
+  if (/geo\s*haul/i.test(company)) return "geohaul";
+  return null;
+}
+
+export async function upsertOrder(
+  db: Executor,
+  o: NormalizedOrder,
+  ctx: RoutingContext,
+  meta: { syncRunId: string | null; importedVia: "api" | "csv_import" | "fixture" },
+): Promise<{ orderId: string; skipped: boolean }> {
+  const hash = createHash("sha256").update(JSON.stringify(o)).digest("hex").slice(0, 24);
+  const existing = await db
+    .select({ id: s.orders.id, sourceUpdatedAt: s.orders.sourceUpdatedAt, sourceHash: s.orders.sourceHash })
+    .from(s.orders)
+    .where(and(eq(s.orders.storeId, o.storeId), eq(s.orders.shopifyOrderId, o.shopifyOrderId)));
+  if (existing[0] && existing[0].sourceUpdatedAt > o.updatedAt) return { orderId: existing[0].id, skipped: true };
+  if (existing[0] && existing[0].sourceHash === hash) return { orderId: existing[0].id, skipped: true };
+
+  const trackedCarrier = o.fulfillments.map((f) => carrierFromCompany(f.trackingCompany)).find(Boolean) ?? null;
+  const lane = resolveLane(ctx, o.storeId, o.shippingCountry, trackedCarrier);
+  const values = {
+    storeId: o.storeId,
+    shopifyOrderId: o.shopifyOrderId,
+    orderNumber: o.orderNumber,
+    sourceCreatedAt: o.createdAt,
+    sourceUpdatedAt: o.updatedAt,
+    processedAt: o.processedAt,
+    test: o.test,
+    cancelledAt: o.cancelledAt,
+    cancelReason: o.cancelReason,
+    financialStatus: o.financialStatus,
+    paymentClearedAt: o.paymentClearedAt,
+    isCod: o.isCod,
+    codApproved: o.codApproved,
+    shopifyFulfillmentStatus: o.displayFulfillmentStatus,
+    shippingCountry: o.shippingCountry,
+    shippingCity: o.shippingCity,
+    shippingValid: o.shippingValid,
+    shippingIssue: o.shippingIssue,
+    consigneeIdStatus: o.consigneeIdStatus,
+    warehouseId: lane?.warehouseId ?? null,
+    laneId: lane?.id ?? null,
+    tags: o.tags,
+    preorderMeta: o.preorderMeta,
+    sourceHash: hash,
+    importedVia: meta.importedVia,
+    lastSyncRunId: meta.syncRunId,
+    updatedAt: new Date(),
+  };
+  const [row] = await db
+    .insert(s.orders)
+    .values(values)
+    .onConflictDoUpdate({ target: [s.orders.storeId, s.orders.shopifyOrderId], set: values })
+    .returning({ id: s.orders.id });
+  const orderId = row.id;
+
+  const refundedByLine = new Map<string, number>();
+  for (const r of o.refunds) for (const l of r.lines) refundedByLine.set(l.shopifyLineId, (refundedByLine.get(l.shopifyLineId) ?? 0) + l.quantity);
+  const fulfilledByLine = new Map<string, number>();
+  for (const f of o.fulfillments) {
+    if (f.status && !["SUCCESS", "OPEN", "PENDING"].includes(f.status.toUpperCase())) continue;
+    for (const l of f.lines) fulfilledByLine.set(l.shopifyLineId, (fulfilledByLine.get(l.shopifyLineId) ?? 0) + l.quantity);
+  }
+
+  for (const l of o.lines) {
+    const lv = {
+      orderId,
+      storeId: o.storeId,
+      shopifyLineId: l.shopifyLineId,
+      variantId: l.variantId,
+      sku: l.sku,
+      title: l.title,
+      quantity: l.quantity,
+      currentQuantity: l.currentQuantity,
+      unfulfilledQuantity: l.unfulfilledQuantity,
+      shopifyFulfilledQuantity: fulfilledByLine.get(l.shopifyLineId) ?? 0,
+      refundedQuantity: refundedByLine.get(l.shopifyLineId) ?? 0,
+      requiresShipping: l.requiresShipping,
+      isPreorder: l.isPreorder,
+      unitPrice: l.unitPrice,
+      currency: l.currency,
+      lineGroupSku: l.lineGroupSku,
+      updatedAt: new Date(),
+    };
+    const [line] = await db
+      .insert(s.orderLines)
+      .values(lv)
+      .onConflictDoUpdate({ target: [s.orderLines.storeId, s.orderLines.shopifyLineId], set: lv })
+      .returning({ id: s.orderLines.id });
+    if (!l.requiresShipping) continue;
+    for (const c of componentsFor(ctx, l.sku, l.title)) {
+      const componentSku = c.componentSku === "NOSKU" ? `NOSKU-${l.shopifyLineId.slice(-8)}` : c.componentSku;
+      const [ob] = await db
+        .insert(s.obligations)
+        .values({
+          storeId: o.storeId,
+          orderId,
+          lineId: line.id,
+          componentSku,
+          componentTitle: c.componentTitle,
+          qtyPerUnit: c.qtyPerUnit,
+          isBundleComponent: c.isBundle,
+          bundlePolicy: c.policy,
+          isWasher: isWasherSku(componentSku),
+        })
+        .onConflictDoUpdate({
+          target: [s.obligations.lineId, s.obligations.componentSku],
+          set: { componentTitle: c.componentTitle, qtyPerUnit: c.qtyPerUnit, isBundleComponent: c.isBundle, bundlePolicy: c.policy, updatedAt: new Date() },
+        })
+        .returning({ id: s.obligations.id });
+      if (l.isPreorder) {
+        const eta = Object.entries(o.preorderMeta ?? {}).find(([k]) => /eta|date/i.test(k))?.[1];
+        const etaDate = eta && /^\d{4}-\d{2}-\d{2}/.test(eta) ? eta.slice(0, 10) : null;
+        await db
+          .insert(s.preorders)
+          .values({ obligationId: ob.id, storeId: o.storeId, units: l.currentQuantity * c.qtyPerUnit, originalPromisedDate: etaDate, currentPromisedDate: etaDate, reason: "Preorder at sale" })
+          .onConflictDoUpdate({ target: s.preorders.obligationId, set: { units: l.currentQuantity * c.qtyPerUnit, updatedAt: new Date() } });
+      }
+    }
+  }
+
+  for (const f of o.fulfillments) {
+    const fv = {
+      orderId,
+      storeId: o.storeId,
+      shopifyFulfillmentId: f.shopifyFulfillmentId,
+      status: f.status,
+      createdAtSource: f.createdAt,
+      trackingCompany: f.trackingCompany,
+      trackingNumbers: f.trackingNumbers,
+      lineItems: f.lines,
+    };
+    await db.insert(s.shopifyFulfillments).values(fv).onConflictDoUpdate({ target: [s.shopifyFulfillments.storeId, s.shopifyFulfillments.shopifyFulfillmentId], set: fv });
+    // Make sure carrier sync will track AWBs we learn about from Shopify (booked ≠ shipped).
+    const carrier = carrierFromCompany(f.trackingCompany);
+    const account = lane && carrier && ctx.accounts.find((a) => a.id === lane.carrierAccountId && a.carrier === carrier);
+    if (account) {
+      for (const awb of f.trackingNumbers) {
+        await db
+          .insert(s.parcels)
+          .values({ carrierAccountId: account.id, carrier: account.carrier, awb: awb.trim().toUpperCase(), pieceId: "", source: "shopify_tracking", storeId: o.storeId, bookedAt: f.createdAt, destinationCountry: o.shippingCountry })
+          .onConflictDoNothing();
+      }
+    }
+  }
+  return { orderId, skipped: false };
+}
+
+export function eventDedupeKey(e: { awb: string; pieceId: string; rawCode: string; occurredAt: Date; sourceEventId: string | null }) {
+  if (e.sourceEventId) return `id:${e.sourceEventId}`;
+  return createHash("sha256").update(`${e.awb.toUpperCase()}|${e.pieceId}|${e.rawCode.toUpperCase()}|${e.occurredAt.toISOString()}`).digest("hex").slice(0, 32);
+}
+
+export async function upsertShipment(
+  db: Executor,
+  sh: NormalizedShipment,
+  ctx: { carrierAccountId: string; carrier: s.Carrier; syncRunId: string | null; source: "api" | "fixture" | "manual" },
+  mappings: { rawCode: string; mappedStatus: s.CanonicalStatus; verified: boolean }[],
+): Promise<{ parcelId: string; newEvents: number; unmappedCodes: string[] }> {
+  const awb = sh.awb.trim().toUpperCase();
+  let parentParcelId: string | null = null;
+  if (sh.pieceId && sh.parentAwb) {
+    const [parent] = await db
+      .insert(s.parcels)
+      .values({ carrierAccountId: ctx.carrierAccountId, carrier: ctx.carrier, awb: sh.parentAwb.trim().toUpperCase(), pieceId: "", source: ctx.source })
+      .onConflictDoUpdate({ target: [s.parcels.carrierAccountId, s.parcels.awb, s.parcels.pieceId], set: { updatedAt: new Date() } })
+      .returning({ id: s.parcels.id });
+    parentParcelId = parent.id;
+  }
+  const parcelAwb = sh.pieceId && sh.parentAwb ? sh.parentAwb.trim().toUpperCase() : awb;
+  const pieceId = sh.pieceId ? awb : "";
+  const set: Partial<typeof s.parcels.$inferInsert> = { updatedAt: new Date(), lastSyncRunId: ctx.syncRunId };
+  if (sh.reference) set.reference = sh.reference;
+  if (sh.pieceCount != null) set.pieceCount = sh.pieceCount;
+  if (sh.bookedAt) set.bookedAt = sql`least(coalesce(${s.parcels.bookedAt}, ${sh.bookedAt.toISOString()}::timestamptz), ${sh.bookedAt.toISOString()}::timestamptz)` as unknown as Date;
+  if (sh.destinationCountry) set.destinationCountry = sh.destinationCountry;
+  if (sh.declaredValue) {
+    set.declaredValue = sh.declaredValue;
+    set.declaredCurrency = sh.declaredCurrency;
+  }
+  if (parentParcelId) set.parentParcelId = parentParcelId;
+  const [parcel] = await db
+    .insert(s.parcels)
+    .values({
+      carrierAccountId: ctx.carrierAccountId,
+      carrier: ctx.carrier,
+      awb: parcelAwb,
+      pieceId,
+      parentParcelId,
+      reference: sh.reference,
+      pieceCount: sh.pieceCount,
+      bookedAt: sh.bookedAt,
+      destinationCountry: sh.destinationCountry,
+      declaredValue: sh.declaredValue,
+      declaredCurrency: sh.declaredCurrency,
+      source: ctx.source,
+      lastSyncRunId: ctx.syncRunId,
+    })
+    .onConflictDoUpdate({ target: [s.parcels.carrierAccountId, s.parcels.awb, s.parcels.pieceId], set })
+    .returning({ id: s.parcels.id });
+
+  let newEvents = 0;
+  const unmapped = new Set<string>();
+  for (const e of sh.events) {
+    const m = mapCarrierStatus(mappings, e.rawCode);
+    if (!m.known) unmapped.add(e.rawCode);
+    const inserted = await db
+      .insert(s.carrierEvents)
+      .values({
+        parcelId: parcel.id,
+        carrierAccountId: ctx.carrierAccountId,
+        awb: parcelAwb,
+        pieceId,
+        dedupeKey: eventDedupeKey({ ...e, awb, pieceId }),
+        rawCode: e.rawCode,
+        rawDescription: e.rawDescription,
+        mappedStatus: m.mappedStatus,
+        mappingVerified: m.verified,
+        occurredAt: e.occurredAt,
+        sourceTimezone: e.tzAssumed ? `${e.sourceTimezone ?? ""} (assumed)`.trim() : e.sourceTimezone,
+        sourceLocalTime: e.sourceLocalTime,
+        location: e.location,
+        syncRunId: ctx.syncRunId,
+      })
+      .onConflictDoNothing()
+      .returning({ id: s.carrierEvents.id });
+    if (inserted.length) newEvents++;
+  }
+  for (const code of unmapped) {
+    await db
+      .insert(s.reviewCases)
+      .values({
+        type: "unmapped_status",
+        severity: "medium",
+        parcelId: parcel.id,
+        title: `Unmapped ${ctx.carrier.toUpperCase()} status code "${code}"`,
+        details: { carrier: ctx.carrier, rawCode: code, awb: parcelAwb },
+        cause: `unmapped_status:${ctx.carrier}`,
+        ownerRole: "admin",
+        nextAction: "Map the code in Settings → Status mappings (and verify it) so it can count as evidence",
+        dedupeKey: `unmapped:${ctx.carrier}:${code}`,
+        dueAt: new Date(Date.now() + 24 * 3600000),
+      })
+      .onConflictDoUpdate({ target: s.reviewCases.dedupeKey, set: { lastSeenAt: new Date() } });
+  }
+  return { parcelId: parcel.id, newEvents, unmappedCodes: [...unmapped] };
+}
+
+/** Re-map stored events after an admin changes/verifies a status mapping. Never deletes events. */
+export async function remapEvents(db: Executor, carrier: s.Carrier, rawCode: string, mapped: s.CanonicalStatus, verified: boolean) {
+  const accountIds = (await db.select({ id: s.carrierAccounts.id }).from(s.carrierAccounts).where(eq(s.carrierAccounts.carrier, carrier))).map((a) => a.id);
+  if (!accountIds.length) return;
+  await db
+    .update(s.carrierEvents)
+    .set({ mappedStatus: mapped, mappingVerified: verified })
+    .where(and(inArray(s.carrierEvents.carrierAccountId, accountIds), sql`upper(${s.carrierEvents.rawCode}) = upper(${rawCode})`));
+}

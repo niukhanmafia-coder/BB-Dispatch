@@ -1,0 +1,879 @@
+/**
+ * Baby Brezza Dispatch Control — relational schema.
+ *
+ * Design rules (see docs/DATA_MODEL.md):
+ *  - Stable internal UUID keys plus external IDs. Storefront order numbers are for
+ *    display/search only; uniqueness is always (store_id, shopify_order_id).
+ *  - The fulfillment unit is an `obligation`: store + Shopify order + Shopify line +
+ *    physical component SKU.
+ *  - Facts (orders, lines, parcels, carrier events, allocations, evidence, holds) are
+ *    stored as received. Derived state on obligations is recomputed by the
+ *    reconciliation engine and never edited directly by the UI.
+ *  - No customer names, contact details, street addresses, payment details or
+ *    government IDs are stored. Consignee ID is reduced to a status.
+ */
+import {
+  pgTable,
+  text,
+  integer,
+  boolean,
+  timestamp,
+  jsonb,
+  uuid,
+  numeric,
+  date,
+  uniqueIndex,
+  index,
+  serial,
+  bigserial,
+} from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+
+const ts = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
+const createdAt = () => ts("created_at").notNull().defaultNow();
+
+// ---------------------------------------------------------------------------
+// Organisation, users, sessions
+// ---------------------------------------------------------------------------
+
+export type Role = "warehouse" | "dispatch" | "customer_service" | "admin";
+
+export const stores = pgTable("stores", {
+  id: text("id").primaryKey(), // 'me' | 'ksa'
+  name: text("name").notNull(),
+  shopDomain: text("shop_domain"),
+  currency: text("currency").notNull(),
+  orderPrefix: text("order_prefix").notNull().default("#"),
+  createdAt: createdAt(),
+});
+
+export const users = pgTable(
+  "users",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    email: text("email").notNull(),
+    name: text("name").notNull(),
+    role: text("role").$type<Role>().notNull(),
+    passwordHash: text("password_hash").notNull(),
+    active: boolean("active").notNull().default(true),
+    failedLogins: integer("failed_logins").notNull().default(0),
+    lockedUntil: ts("locked_until"),
+    lastLoginAt: ts("last_login_at"),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("users_email_uq").on(sql`lower(${t.email})`)],
+);
+
+export const userStores = pgTable(
+  "user_stores",
+  {
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    storeId: text("store_id").notNull().references(() => stores.id),
+  },
+  (t) => [uniqueIndex("user_stores_uq").on(t.userId, t.storeId)],
+);
+
+export const sessions = pgTable(
+  "sessions",
+  {
+    id: text("id").primaryKey(), // sha256 of the cookie token
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    expiresAt: ts("expires_at").notNull(),
+    createdAt: createdAt(),
+    lastSeenAt: ts("last_seen_at"),
+  },
+  (t) => [index("sessions_user_idx").on(t.userId)],
+);
+
+/** Hashed bearer tokens for the read-only agent API (e.g. the team's OpenClaw "Alex"). */
+export const apiTokens = pgTable("api_tokens", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  label: text("label").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  userId: uuid("user_id").notNull().references(() => users.id), // scope = this user's role + stores
+  createdBy: uuid("created_by").references(() => users.id),
+  lastUsedAt: ts("last_used_at"),
+  revokedAt: ts("revoked_at"),
+  createdAt: createdAt(),
+});
+
+// ---------------------------------------------------------------------------
+// Network: warehouses, carriers, lanes, calendars
+// ---------------------------------------------------------------------------
+
+export const warehouses = pgTable("warehouses", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  country: text("country").notNull(),
+  timezone: text("timezone").notNull().default("Asia/Dubai"),
+});
+
+export type Carrier = "smsa" | "geohaul";
+
+export const carrierAccounts = pgTable("carrier_accounts", {
+  id: text("id").primaryKey(), // e.g. 'smsa-uae'
+  carrier: text("carrier").$type<Carrier>().notNull(),
+  label: text("label").notNull(),
+  warehouseId: text("warehouse_id").references(() => warehouses.id),
+  /** Stores whose order references may appear on this account's AWBs. */
+  storeIds: jsonb("store_ids").$type<string[]>().notNull().default([]),
+  /** Reference prefix convention on AWBs, e.g. {"me":"ME-","ksa":"KSA-"}. Unverified until confirmed. */
+  referencePrefixes: jsonb("reference_prefixes").$type<Record<string, string>>().notNull().default({}),
+});
+
+export const lanes = pgTable("lanes", {
+  id: text("id").primaryKey(), // e.g. 'smsa-uae:AE'
+  carrierAccountId: text("carrier_account_id").notNull().references(() => carrierAccounts.id),
+  warehouseId: text("warehouse_id").notNull().references(() => warehouses.id),
+  destinationCountry: text("destination_country").notNull(),
+  label: text("label").notNull(),
+  active: boolean("active").notNull().default(true),
+  /** Countries where the carrier requires a consignee ID (e.g. OM). */
+  requiresConsigneeId: boolean("requires_consignee_id").notNull().default(false),
+});
+
+export interface CalendarDay {
+  open: boolean;
+  /** Batch run start times, local HH:MM. */
+  batches: string[];
+  /** Carrier handover cutoff, local HH:MM. */
+  cutoff: string | null;
+}
+export interface CalendarConfig {
+  days: Record<"mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun", CalendarDay>;
+  holidays: string[]; // YYYY-MM-DD closed dates
+}
+
+/** Versioned working-day calendar per carrier account + warehouse (+ optional lane). */
+export const carrierCalendars = pgTable(
+  "carrier_calendars",
+  {
+    id: serial("id").primaryKey(),
+    carrierAccountId: text("carrier_account_id").notNull().references(() => carrierAccounts.id),
+    warehouseId: text("warehouse_id").notNull().references(() => warehouses.id),
+    laneId: text("lane_id").references(() => lanes.id),
+    version: integer("version").notNull(),
+    effectiveFrom: date("effective_from", { mode: "string" }).notNull(),
+    timezone: text("timezone").notNull().default("Asia/Dubai"),
+    config: jsonb("config").$type<CalendarConfig>().notNull(),
+    verified: boolean("verified").notNull().default(false),
+    notes: text("notes"),
+    createdBy: uuid("created_by").references(() => users.id),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("calendar_version_uq").on(t.carrierAccountId, t.warehouseId, sql`coalesce(${t.laneId}, '')`, t.version)],
+);
+
+// ---------------------------------------------------------------------------
+// Catalog & bundle component map
+// ---------------------------------------------------------------------------
+
+export const skus = pgTable("skus", {
+  sku: text("sku").primaryKey(),
+  title: text("title").notNull(),
+  category: text("category").notNull().default("other"), // washer | formula_maker | consumable | bundle | other
+  hsCode: text("hs_code"),
+  countryOfOrigin: text("country_of_origin"),
+  /** Standalone declared value per currency, e.g. {"AED": "899.00","KWD":"75.000"}. */
+  standaloneValue: jsonb("standalone_value").$type<Record<string, string>>().notNull().default({}),
+  isPhysical: boolean("is_physical").notNull().default(true),
+});
+
+export type BundlePolicy = "none" | "fpa_washer_split" | "partial_release";
+
+export const bundleComponents = pgTable(
+  "bundle_components",
+  {
+    id: serial("id").primaryKey(),
+    parentSku: text("parent_sku").notNull(),
+    componentSku: text("component_sku").notNull().references(() => skus.sku),
+    qtyPerUnit: integer("qty_per_unit").notNull(),
+    /** Approved exception policy for the parent bundle. */
+    policy: text("policy").$type<BundlePolicy>().notNull().default("partial_release"),
+    version: integer("version").notNull().default(1),
+    active: boolean("active").notNull().default(true),
+  },
+  (t) => [uniqueIndex("bundle_component_uq").on(t.parentSku, t.componentSku, t.version)],
+);
+
+// ---------------------------------------------------------------------------
+// Source connections & sync runs
+// ---------------------------------------------------------------------------
+
+export type ConnectionStatus = "not_connected" | "connected" | "coverage_incomplete" | "error" | "stale";
+export type ConnectionMode = "demo" | "live" | "disabled";
+
+export const sourceConnections = pgTable("source_connections", {
+  id: text("id").primaryKey(), // 'shopify-me','shopify-ksa','smsa-uae','smsa-ksa','geohaul-ksa','warehouse'
+  kind: text("kind").$type<"shopify" | "smsa" | "geohaul" | "warehouse">().notNull(),
+  label: text("label").notNull(),
+  storeId: text("store_id").references(() => stores.id),
+  carrierAccountId: text("carrier_account_id").references(() => carrierAccounts.id),
+  mode: text("mode").$type<ConnectionMode>().notNull().default("disabled"),
+  status: text("status").$type<ConnectionStatus>().notNull().default("not_connected"),
+  endpointVerified: boolean("endpoint_verified").notNull().default(false),
+  identity: jsonb("identity").$type<Record<string, unknown>>(),
+  lastSuccessAt: ts("last_success_at"),
+  lastAttemptAt: ts("last_attempt_at"),
+  lastError: text("last_error"),
+  /** Newest source-side timestamp in the published dataset (e.g. max order updatedAt). */
+  sourceDataAt: ts("source_data_at"),
+  /** Oldest source record date covered by any completed backfill/import. */
+  oldestCoveredAt: ts("oldest_covered_at"),
+  /** Completed watermark. Only advanced by fully successful runs. */
+  completedWatermark: ts("completed_watermark"),
+  coverageNotes: text("coverage_notes"),
+  staleAfterMinutes: integer("stale_after_minutes").notNull().default(90),
+});
+
+export type SyncRunStatus = "queued" | "running" | "succeeded" | "partial" | "failed";
+
+export const syncRuns = pgTable(
+  "sync_runs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    connectionId: text("connection_id").notNull().references(() => sourceConnections.id),
+    kind: text("kind").$type<"backfill" | "incremental" | "import" | "retry" | "track">().notNull(),
+    status: text("status").$type<SyncRunStatus>().notNull().default("running"),
+    startedAt: ts("started_at").notNull().defaultNow(),
+    finishedAt: ts("finished_at"),
+    cursorFrom: ts("cursor_from"),
+    cursorTo: ts("cursor_to"),
+    pages: integer("pages").notNull().default(0),
+    recordsSeen: integer("records_seen").notNull().default(0),
+    recordsUpserted: integer("records_upserted").notNull().default(0),
+    recordsRejected: integer("records_rejected").notNull().default(0),
+    retries: integer("retries").notNull().default(0),
+    watermarkAdvanced: boolean("watermark_advanced").notNull().default(false),
+    error: text("error"),
+    notes: jsonb("notes").$type<string[]>().notNull().default([]),
+    triggeredBy: uuid("triggered_by").references(() => users.id),
+  },
+  (t) => [index("sync_runs_conn_idx").on(t.connectionId, t.startedAt)],
+);
+
+export const jobs = pgTable(
+  "jobs",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    type: text("type").notNull(),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
+    status: text("status").$type<"queued" | "running" | "done" | "failed">().notNull().default("queued"),
+    runAt: ts("run_at").notNull().defaultNow(),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(3),
+    lockedAt: ts("locked_at"),
+    lockedBy: text("locked_by"),
+    lastError: text("last_error"),
+    dedupeKey: text("dedupe_key"),
+    createdAt: createdAt(),
+    finishedAt: ts("finished_at"),
+  },
+  (t) => [
+    index("jobs_queue_idx").on(t.status, t.runAt),
+    uniqueIndex("jobs_dedupe_uq").on(t.dedupeKey).where(sql`${t.status} in ('queued','running')`),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// Shopify demand
+// ---------------------------------------------------------------------------
+
+export type ConsigneeIdStatus = "not_required" | "present" | "missing" | "invalid" | "unverified";
+
+export const orders = pgTable(
+  "orders",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    storeId: text("store_id").notNull().references(() => stores.id),
+    shopifyOrderId: text("shopify_order_id").notNull(),
+    orderNumber: text("order_number").notNull(), // storefront name, e.g. "#1001" — display only
+    sourceCreatedAt: ts("source_created_at").notNull(),
+    sourceUpdatedAt: ts("source_updated_at").notNull(),
+    processedAt: ts("processed_at"),
+    test: boolean("test").notNull().default(false),
+    cancelledAt: ts("cancelled_at"),
+    cancelReason: text("cancel_reason"),
+    financialStatus: text("financial_status"), // Shopify displayFinancialStatus
+    paymentClearedAt: ts("payment_cleared_at"),
+    isCod: boolean("is_cod").notNull().default(false),
+    codApproved: boolean("cod_approved").notNull().default(false),
+    shopifyFulfillmentStatus: text("shopify_fulfillment_status"),
+    shippingCountry: text("shipping_country"),
+    shippingCity: text("shipping_city"),
+    shippingValid: boolean("shipping_valid").notNull().default(true),
+    shippingIssue: text("shipping_issue"),
+    consigneeIdStatus: text("consignee_id_status").$type<ConsigneeIdStatus>().notNull().default("not_required"),
+    warehouseId: text("warehouse_id").references(() => warehouses.id),
+    laneId: text("lane_id").references(() => lanes.id),
+    tags: jsonb("tags").$type<string[]>().notNull().default([]),
+    preorderMeta: jsonb("preorder_meta").$type<Record<string, string> | null>(),
+    sourceHash: text("source_hash"),
+    importedVia: text("imported_via").$type<"api" | "csv_import" | "fixture">().notNull().default("api"),
+    lastSyncRunId: uuid("last_sync_run_id"),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("orders_store_shopify_uq").on(t.storeId, t.shopifyOrderId),
+    index("orders_number_idx").on(t.orderNumber),
+  ],
+);
+
+export const orderLines = pgTable(
+  "order_lines",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orderId: uuid("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+    storeId: text("store_id").notNull().references(() => stores.id),
+    shopifyLineId: text("shopify_line_id").notNull(),
+    variantId: text("variant_id"),
+    sku: text("sku"),
+    title: text("title").notNull(),
+    quantity: integer("quantity").notNull(), // original ordered quantity
+    currentQuantity: integer("current_quantity").notNull(), // after removals (refund w/ removal, edits, cancel)
+    unfulfilledQuantity: integer("unfulfilled_quantity").notNull(),
+    shopifyFulfilledQuantity: integer("shopify_fulfilled_quantity").notNull().default(0),
+    refundedQuantity: integer("refunded_quantity").notNull().default(0), // informational; already reflected in currentQuantity
+    requiresShipping: boolean("requires_shipping").notNull().default(true),
+    isPreorder: boolean("is_preorder").notNull().default(false),
+    unitPrice: numeric("unit_price", { precision: 12, scale: 3 }),
+    currency: text("currency"),
+    lineGroupSku: text("line_group_sku"),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("order_lines_store_line_uq").on(t.storeId, t.shopifyLineId), index("order_lines_order_idx").on(t.orderId)],
+);
+
+/** Shopify fulfillment records (administrative). Not proof of physical handover. */
+export const shopifyFulfillments = pgTable(
+  "shopify_fulfillments",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orderId: uuid("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+    storeId: text("store_id").notNull(),
+    shopifyFulfillmentId: text("shopify_fulfillment_id").notNull(),
+    status: text("status"),
+    createdAtSource: ts("created_at_source"),
+    trackingCompany: text("tracking_company"),
+    trackingNumbers: jsonb("tracking_numbers").$type<string[]>().notNull().default([]),
+    lineItems: jsonb("line_items").$type<{ shopifyLineId: string; quantity: number }[]>().notNull().default([]),
+  },
+  (t) => [uniqueIndex("shopify_fulfillments_uq").on(t.storeId, t.shopifyFulfillmentId)],
+);
+
+// ---------------------------------------------------------------------------
+// Obligations — the fulfillment unit
+// ---------------------------------------------------------------------------
+
+export type ObligationStatus =
+  | "blocked"
+  | "on_hold"
+  | "preorder"
+  | "ready"
+  | "booked_no_pickup"
+  | "handed_over"
+  | "delivered"
+  | "carrier_exception"
+  | "canceled_refunded"
+  | "needs_review";
+
+export const obligations = pgTable(
+  "obligations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    storeId: text("store_id").notNull().references(() => stores.id),
+    orderId: uuid("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+    lineId: uuid("line_id").notNull().references(() => orderLines.id, { onDelete: "cascade" }),
+    componentSku: text("component_sku").notNull(),
+    componentTitle: text("component_title").notNull(),
+    qtyPerUnit: integer("qty_per_unit").notNull().default(1),
+    isBundleComponent: boolean("is_bundle_component").notNull().default(false),
+    bundlePolicy: text("bundle_policy").$type<BundlePolicy>().notNull().default("none"),
+    isWasher: boolean("is_washer").notNull().default(false),
+    // --- derived by reconciliation (never edited by UI) ---
+    orderedQty: integer("ordered_qty").notNull().default(0),
+    canceledQty: integer("canceled_qty").notNull().default(0),
+    closedByEvidenceQty: integer("closed_by_evidence_qty").notNull().default(0),
+    packedQty: integer("packed_qty").notNull().default(0),
+    bookedQty: integer("booked_qty").notNull().default(0),
+    handedOverQty: integer("handed_over_qty").notNull().default(0),
+    deliveredQty: integer("delivered_qty").notNull().default(0),
+    stillOwedQty: integer("still_owed_qty").notNull().default(0),
+    status: text("status").$type<ObligationStatus>().notNull().default("blocked"),
+    shopifyState: text("shopify_state").$type<"unfulfilled" | "partial" | "fulfilled" | "removed">().notNull().default("unfulfilled"),
+    eligibilityState: text("eligibility_state").notNull().default("blocked"),
+    physicalState: text("physical_state").notNull().default("none"),
+    deliveryState: text("delivery_state").notNull().default("none"),
+    blockedReasons: jsonb("blocked_reasons").$type<string[]>().notNull().default([]),
+    /** Sticky: set the first time the line became dispatch-eligible. Never moved later by relabeling. */
+    firstEligibleAt: ts("first_eligible_at"),
+    dueBy: ts("due_by"),
+    calendarVersionId: integer("calendar_version_id"),
+    runDate: date("run_date", { mode: "string" }),
+    runSlot: text("run_slot"),
+    handedOverAt: ts("handed_over_at"),
+    handedOverOnTime: boolean("handed_over_on_time"),
+    reconciledAt: ts("reconciled_at"),
+    // --- workflow (human) ---
+    ownerUserId: uuid("owner_user_id").references(() => users.id),
+    nextAction: text("next_action"),
+    nextActionDueAt: ts("next_action_due_at"),
+    fpaExceptionRecordedAt: ts("fpa_exception_recorded_at"),
+    fpaExceptionRecordedBy: uuid("fpa_exception_recorded_by").references(() => users.id),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("obligations_line_component_uq").on(t.lineId, t.componentSku),
+    index("obligations_status_idx").on(t.status),
+    index("obligations_store_idx").on(t.storeId),
+    index("obligations_sku_idx").on(t.componentSku),
+  ],
+);
+
+/**
+ * Split fulfillment of a bundle line: which components ship now and which stay owed.
+ * Recorded in-app before the existing workflow marks anything fulfilled in Shopify.
+ * This app never writes to Shopify.
+ */
+export const fulfillmentSplits = pgTable(
+  "fulfillment_splits",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    storeId: text("store_id").notNull(),
+    orderId: uuid("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+    lineId: uuid("line_id").notNull().references(() => orderLines.id, { onDelete: "cascade" }),
+    policyApplied: text("policy_applied").$type<"fpa_washer_split" | "partial_release" | "lead_approved">().notNull(),
+    /** [{componentSku, qty}] shipping now */
+    shipNow: jsonb("ship_now").$type<{ componentSku: string; qty: number }[]>().notNull(),
+    /** [{componentSku, qty}] remaining owed after this split */
+    deferred: jsonb("deferred").$type<{ componentSku: string; qty: number }[]>().notNull(),
+    reason: text("reason").notNull(),
+    shipNowAwb: text("ship_now_awb"),
+    /** For FPA-only dispatch: the standalone value that must be declared on the AWB. */
+    requiredDeclaredValue: numeric("required_declared_value", { precision: 12, scale: 3 }),
+    requiredDeclaredCurrency: text("required_declared_currency"),
+    status: text("status").$type<"recorded" | "approved" | "voided">().notNull().default("recorded"),
+    createdBy: uuid("created_by").references(() => users.id),
+    createdAt: createdAt(),
+    approvedBy: uuid("approved_by").references(() => users.id),
+    approvedAt: ts("approved_at"),
+  },
+  (t) => [index("fulfillment_splits_line_idx").on(t.lineId)],
+);
+
+export const preorders = pgTable("preorders", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  obligationId: uuid("obligation_id").notNull().unique().references(() => obligations.id, { onDelete: "cascade" }),
+  storeId: text("store_id").notNull(),
+  units: integer("units").notNull(),
+  originalPromisedDate: date("original_promised_date", { mode: "string" }),
+  currentPromisedDate: date("current_promised_date", { mode: "string" }),
+  nextReviewAt: ts("next_review_at"),
+  reason: text("reason"),
+  ownerUserId: uuid("owner_user_id").references(() => users.id),
+  reservationStatus: text("reservation_status").$type<"unreserved" | "reserved" | "allocated" | "released">().notNull().default("unreserved"),
+  releasedAt: ts("released_at"),
+  releasedBy: uuid("released_by").references(() => users.id),
+  createdAt: createdAt(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+});
+
+// ---------------------------------------------------------------------------
+// Physical: parcels, carrier events, allocations
+// ---------------------------------------------------------------------------
+
+export type ParcelMatchStatus = "matched" | "unmatched" | "ambiguous" | "conflict";
+export type CanonicalStatus =
+  | "label_created"
+  | "picked_up"
+  | "in_transit"
+  | "out_for_delivery"
+  | "delivered"
+  | "delivery_failed"
+  | "returned"
+  | "exception"
+  | "notification"
+  | "unknown";
+
+export const parcels = pgTable(
+  "parcels",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    carrierAccountId: text("carrier_account_id").notNull().references(() => carrierAccounts.id),
+    carrier: text("carrier").$type<Carrier>().notNull(),
+    awb: text("awb").notNull(),
+    pieceId: text("piece_id").notNull().default(""), // '' = shipment/master level
+    parentParcelId: uuid("parent_parcel_id"),
+    pieceCount: integer("piece_count"),
+    reference: text("reference"), // raw order reference as sent to carrier
+    storeId: text("store_id").references(() => stores.id),
+    orderId: uuid("order_id").references(() => orders.id),
+    matchStatus: text("match_status").$type<ParcelMatchStatus>().notNull().default("unmatched"),
+    matchBasis: text("match_basis"),
+    bookedAt: ts("booked_at"),
+    declaredValue: numeric("declared_value", { precision: 12, scale: 3 }),
+    declaredCurrency: text("declared_currency"),
+    destinationCountry: text("destination_country"),
+    referenceOnly: boolean("reference_only").notNull().default(false), // label copy, not a new dispatch
+    // derived from events
+    physicalState: text("physical_state").$type<CanonicalStatus | "booked" | "none">().notNull().default("booked"),
+    handoverAt: ts("handover_at"),
+    handoverBasis: text("handover_basis").$type<"carrier_scan" | "lead_reviewed_proof" | null>(),
+    handoverEventId: uuid("handover_event_id"),
+    deliveredAt: ts("delivered_at"),
+    exceptionOpen: boolean("exception_open").notNull().default(false),
+    latestEventAt: ts("latest_event_at"),
+    latestEventCode: text("latest_event_code"),
+    latestEventDescription: text("latest_event_description"),
+    source: text("source").$type<"api" | "fixture" | "manual" | "shopify_tracking">().notNull().default("api"),
+    labelFileRef: text("label_file_ref"),
+    lastSyncRunId: uuid("last_sync_run_id"),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("parcels_account_awb_piece_uq").on(t.carrierAccountId, t.awb, t.pieceId),
+    index("parcels_awb_idx").on(t.awb),
+    index("parcels_order_idx").on(t.orderId),
+  ],
+);
+
+export const carrierEvents = pgTable(
+  "carrier_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    parcelId: uuid("parcel_id").notNull().references(() => parcels.id, { onDelete: "cascade" }),
+    carrierAccountId: text("carrier_account_id").notNull(),
+    awb: text("awb").notNull(),
+    pieceId: text("piece_id").notNull().default(""),
+    dedupeKey: text("dedupe_key").notNull(),
+    rawCode: text("raw_code").notNull(),
+    rawDescription: text("raw_description"),
+    mappedStatus: text("mapped_status").$type<CanonicalStatus>().notNull(),
+    mappingVerified: boolean("mapping_verified").notNull().default(false),
+    occurredAt: ts("occurred_at").notNull(),
+    sourceTimezone: text("source_timezone"),
+    sourceLocalTime: text("source_local_time"),
+    location: text("location"),
+    receivedAt: ts("received_at").notNull().defaultNow(),
+    syncRunId: uuid("sync_run_id"),
+  },
+  (t) => [uniqueIndex("carrier_events_dedupe_uq").on(t.carrierAccountId, t.dedupeKey), index("carrier_events_parcel_idx").on(t.parcelId)],
+);
+
+export const statusMappings = pgTable(
+  "status_mappings",
+  {
+    id: serial("id").primaryKey(),
+    carrier: text("carrier").$type<Carrier>().notNull(),
+    rawCode: text("raw_code").notNull(),
+    mappedStatus: text("mapped_status").$type<CanonicalStatus>().notNull(),
+    verified: boolean("verified").notNull().default(false),
+    source: text("source"), // where the mapping came from
+    verifiedBy: uuid("verified_by").references(() => users.id),
+    verifiedAt: ts("verified_at"),
+    notes: text("notes"),
+  },
+  (t) => [uniqueIndex("status_mappings_uq").on(t.carrier, t.rawCode)],
+);
+
+export const evidence = pgTable(
+  "evidence",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    kind: text("kind")
+      .$type<
+        | "packing_manifest"
+        | "handover_proof"
+        | "shipment_receipt"
+        | "stock_notice"
+        | "refund_confirmation"
+        | "cancellation_confirmation"
+        | "ledger_import"
+        | "awb_label"
+        | "note"
+      >()
+      .notNull(),
+    storeId: text("store_id"),
+    orderId: uuid("order_id").references(() => orders.id),
+    parcelId: uuid("parcel_id").references(() => parcels.id),
+    obligationId: uuid("obligation_id").references(() => obligations.id),
+    summary: text("summary").notNull(),
+    fileRef: text("file_ref"),
+    externalUrl: text("external_url"),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    submittedBy: uuid("submitted_by").references(() => users.id),
+    submittedAt: ts("submitted_at").notNull().defaultNow(),
+    reviewStatus: text("review_status").$type<"pending" | "accepted" | "rejected">().notNull().default("pending"),
+    reviewedBy: uuid("reviewed_by").references(() => users.id),
+    reviewedAt: ts("reviewed_at"),
+    reviewNote: text("review_note"),
+  },
+  (t) => [index("evidence_order_idx").on(t.orderId), index("evidence_parcel_idx").on(t.parcelId)],
+);
+
+/** Parcel-to-component binding from trusted packing evidence. Quantities count once per manifest line. */
+export const allocations = pgTable(
+  "allocations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    parcelId: uuid("parcel_id").notNull().references(() => parcels.id),
+    obligationId: uuid("obligation_id").notNull().references(() => obligations.id),
+    qty: integer("qty").notNull(),
+    source: text("source").$type<"packing_manifest" | "warehouse_confirmation" | "ledger_import">().notNull(),
+    manifestLineRef: text("manifest_line_ref").notNull(),
+    evidenceId: uuid("evidence_id").references(() => evidence.id),
+    status: text("status").$type<"active" | "voided">().notNull().default("active"),
+    confirmedBy: uuid("confirmed_by").references(() => users.id),
+    confirmedAt: ts("confirmed_at").notNull().defaultNow(),
+    voidedBy: uuid("voided_by").references(() => users.id),
+    voidReason: text("void_reason"),
+  },
+  (t) => [
+    uniqueIndex("allocations_manifest_uq").on(t.obligationId, t.manifestLineRef).where(sql`${t.status} = 'active'`),
+    index("allocations_parcel_idx").on(t.parcelId),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// Holds, stock notices, restock proposals
+// ---------------------------------------------------------------------------
+
+export const stockNotices = pgTable("stock_notices", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  sku: text("sku").notNull(),
+  warehouseId: text("warehouse_id").notNull().references(() => warehouses.id),
+  kind: text("kind").$type<"out_of_stock" | "restock">().notNull(),
+  qtyAvailable: integer("qty_available"),
+  effectiveAt: ts("effective_at").notNull(),
+  active: boolean("active").notNull().default(true),
+  notes: text("notes"),
+  approvedBy: uuid("approved_by").references(() => users.id),
+  approvedAt: ts("approved_at"),
+  createdBy: uuid("created_by").references(() => users.id),
+  createdAt: createdAt(),
+  closedAt: ts("closed_at"),
+});
+
+export const holds = pgTable("holds", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  scope: text("scope").$type<"obligation" | "order">().notNull(),
+  obligationId: uuid("obligation_id").references(() => obligations.id),
+  orderId: uuid("order_id").references(() => orders.id),
+  storeId: text("store_id"),
+  reasonCode: text("reason_code").notNull(), // declared_value_correction | refund_pending | customer_request | address | stop_shipment | other
+  reason: text("reason").notNull(),
+  qty: integer("qty"),
+  active: boolean("active").notNull().default(true),
+  createdBy: uuid("created_by").references(() => users.id),
+  createdAt: createdAt(),
+  confirmedBy: uuid("confirmed_by").references(() => users.id),
+  confirmedAt: ts("confirmed_at"),
+  releasedBy: uuid("released_by").references(() => users.id),
+  releasedAt: ts("released_at"),
+  releaseNote: text("release_note"),
+});
+
+export const restockProposals = pgTable("restock_proposals", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  stockNoticeId: uuid("stock_notice_id").notNull().references(() => stockNotices.id),
+  obligationId: uuid("obligation_id").notNull().references(() => obligations.id),
+  rank: integer("rank").notNull(),
+  qty: integer("qty").notNull(),
+  checks: jsonb("checks").$type<Record<string, { ok: boolean; detail: string }>>().notNull(),
+  outcome: text("outcome").$type<"propose_release" | "skip">().notNull(),
+  status: text("status").$type<"proposed" | "approved" | "rejected" | "superseded">().notNull().default("proposed"),
+  decidedBy: uuid("decided_by").references(() => users.id),
+  decidedAt: ts("decided_at"),
+  createdAt: createdAt(),
+});
+
+// ---------------------------------------------------------------------------
+// Imports (ledger, manifests, historical Shopify CSV)
+// ---------------------------------------------------------------------------
+
+export const importBatches = pgTable("import_batches", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  kind: text("kind").$type<"washer_ledger" | "packing_manifest" | "shopify_orders_csv">().notNull(),
+  filename: text("filename").notNull(),
+  storeId: text("store_id"),
+  status: text("status").$type<"succeeded" | "partial" | "failed">().notNull(),
+  rowsTotal: integer("rows_total").notNull().default(0),
+  rowsAccepted: integer("rows_accepted").notNull().default(0),
+  rowsRejected: integer("rows_rejected").notNull().default(0),
+  errors: jsonb("errors").$type<{ row: number; message: string }[]>().notNull().default([]),
+  coverageFrom: ts("coverage_from"),
+  coverageTo: ts("coverage_to"),
+  limitsNote: text("limits_note"),
+  createdBy: uuid("created_by").references(() => users.id),
+  createdAt: createdAt(),
+});
+
+export const washerLedgerEntries = pgTable("washer_ledger_entries", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  importBatchId: uuid("import_batch_id").notNull().references(() => importBatches.id),
+  rowNumber: integer("row_number").notNull(),
+  storeId: text("store_id"),
+  orderNumberRaw: text("order_number_raw").notNull(),
+  sku: text("sku").notNull(),
+  qtyOwed: integer("qty_owed").notNull(),
+  ledgerStatus: text("ledger_status"),
+  ledgerAwb: text("ledger_awb"),
+  notes: text("notes"),
+  orderId: uuid("order_id").references(() => orders.id),
+  obligationId: uuid("obligation_id").references(() => obligations.id),
+  matchStatus: text("match_status").$type<"matched" | "unmatched" | "ambiguous" | "sku_mismatch">().notNull(),
+  reconciliation: text("reconciliation"), // computed comparison vs verified state
+});
+
+// ---------------------------------------------------------------------------
+// Review cases, audit
+// ---------------------------------------------------------------------------
+
+export type ReviewCaseType =
+  | "ambiguous_reference"
+  | "orphan_parcel"
+  | "awb_order_conflict"
+  | "duplicate_awb"
+  | "unmapped_status"
+  | "packing_conflict"
+  | "refunded_but_booked"
+  | "shopify_fulfilled_washer_owed"
+  | "bundle_fulfilled_without_exception"
+  | "declared_value_mismatch"
+  | "booked_no_pickup"
+  | "missed_handover"
+  | "delivery_exception"
+  | "consignee_id"
+  | "preorder_eta"
+  | "ledger_mismatch"
+  | "over_shipped";
+
+export const reviewCases = pgTable(
+  "review_cases",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    caseNumber: serial("case_number").notNull(),
+    type: text("type").$type<ReviewCaseType>().notNull(),
+    status: text("status").$type<"open" | "in_progress" | "resolved" | "dismissed">().notNull().default("open"),
+    severity: text("severity").$type<"high" | "medium" | "low">().notNull().default("medium"),
+    storeId: text("store_id"),
+    orderId: uuid("order_id").references(() => orders.id),
+    parcelId: uuid("parcel_id").references(() => parcels.id),
+    obligationId: uuid("obligation_id").references(() => obligations.id),
+    title: text("title").notNull(),
+    details: jsonb("details").$type<Record<string, unknown>>().notNull().default({}),
+    cause: text("cause"), // grouping key for SOP analysis
+    laneId: text("lane_id"),
+    ownerUserId: uuid("owner_user_id").references(() => users.id),
+    ownerRole: text("owner_role").$type<Role>(),
+    dueAt: ts("due_at"),
+    nextAction: text("next_action"),
+    dedupeKey: text("dedupe_key").notNull(),
+    openedAt: ts("opened_at").notNull().defaultNow(),
+    lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+    resolvedAt: ts("resolved_at"),
+    resolvedBy: uuid("resolved_by").references(() => users.id),
+    resolution: text("resolution"),
+    autoResolved: boolean("auto_resolved").notNull().default(false),
+  },
+  (t) => [uniqueIndex("review_cases_dedupe_uq").on(t.dedupeKey), index("review_cases_status_idx").on(t.status)],
+);
+
+export const auditLog = pgTable(
+  "audit_log",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    at: ts("at").notNull().defaultNow(),
+    actorUserId: uuid("actor_user_id").references(() => users.id),
+    actorLabel: text("actor_label").notNull(), // user name, 'system:reconcile', 'system:sync'
+    action: text("action").notNull(),
+    entityType: text("entity_type").notNull(),
+    entityId: text("entity_id").notNull(),
+    storeId: text("store_id"),
+    oldValue: jsonb("old_value"),
+    newValue: jsonb("new_value"),
+    reason: text("reason"),
+  },
+  (t) => [index("audit_entity_idx").on(t.entityType, t.entityId), index("audit_at_idx").on(t.at)],
+);
+
+// ---------------------------------------------------------------------------
+// Dispatch batches & documents
+// ---------------------------------------------------------------------------
+
+export const dispatchBatches = pgTable(
+  "dispatch_batches",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    carrierAccountId: text("carrier_account_id").notNull().references(() => carrierAccounts.id),
+    warehouseId: text("warehouse_id").notNull(),
+    runDate: date("run_date", { mode: "string" }).notNull(),
+    runSlot: text("run_slot").notNull(), // '10:00' | '15:00'
+    windowStart: ts("window_start"),
+    windowEnd: ts("window_end"),
+    cutoffAt: ts("cutoff_at"),
+    status: text("status").$type<"open" | "confirmed">().notNull().default("open"),
+    confirmedBy: uuid("confirmed_by").references(() => users.id),
+    confirmedAt: ts("confirmed_at"),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("dispatch_batches_uq").on(t.carrierAccountId, t.warehouseId, t.runDate, t.runSlot)],
+);
+
+export const dispatchBatchParcels = pgTable(
+  "dispatch_batch_parcels",
+  {
+    batchId: uuid("batch_id").notNull().references(() => dispatchBatches.id, { onDelete: "cascade" }),
+    parcelId: uuid("parcel_id").notNull().references(() => parcels.id),
+  },
+  (t) => [uniqueIndex("dispatch_batch_parcels_uq").on(t.batchId, t.parcelId)],
+);
+
+// ---------------------------------------------------------------------------
+// Alex (AI) — briefs, conversations, SOP experiments
+// ---------------------------------------------------------------------------
+
+export const alexBriefs = pgTable("alex_briefs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  runSlot: text("run_slot").notNull(), // '10:00' | '15:00' | 'adhoc'
+  runDate: date("run_date", { mode: "string" }).notNull(),
+  scopeStores: jsonb("scope_stores").$type<string[]>().notNull(),
+  generatedAt: ts("generated_at").notNull().defaultNow(),
+  payload: jsonb("payload").$type<Record<string, unknown>>().notNull(), // deterministic queues
+  summary: text("summary").notNull(),
+  mode: text("mode").$type<"ai" | "deterministic">().notNull(),
+  model: text("model"),
+  error: text("error"),
+  createdBy: uuid("created_by").references(() => users.id),
+});
+
+export const alexActivity = pgTable("alex_activity", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  at: ts("at").notNull().defaultNow(),
+  userId: uuid("user_id").references(() => users.id),
+  kind: text("kind").$type<"question" | "tool_call" | "brief" | "sop_insight" | "error">().notNull(),
+  summary: text("summary").notNull(),
+  detail: jsonb("detail").$type<Record<string, unknown>>().notNull().default({}),
+});
+
+export const sopExperiments = pgTable("sop_experiments", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  title: text("title").notNull(),
+  causeKey: text("cause_key").notNull(),
+  scope: jsonb("scope").$type<{ laneId?: string; storeId?: string; carrierAccountId?: string }>().notNull(),
+  proposedChange: text("proposed_change").notNull(),
+  rationale: text("rationale"),
+  exampleCaseIds: jsonb("example_case_ids").$type<string[]>().notNull().default([]),
+  status: text("status").$type<"proposed" | "approved" | "rejected" | "completed">().notNull().default("proposed"),
+  proposedBy: text("proposed_by").notNull().default("alex"),
+  approvedBy: uuid("approved_by").references(() => users.id),
+  approvedAt: ts("approved_at"),
+  startAt: ts("start_at"),
+  endAt: ts("end_at"),
+  baseline: jsonb("baseline").$type<Record<string, number>>(),
+  createdAt: createdAt(),
+});

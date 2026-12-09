@@ -1,0 +1,76 @@
+/**
+ * Environment configuration, validated once at startup (fail fast). Secrets are read only
+ * on the server and are never logged or sent to the client.
+ */
+import { z } from "zod";
+
+const bool = z
+  .string()
+  .optional()
+  .transform((v) => v === "true" || v === "1");
+
+const schema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
+  APP_BASE_URL: z.string().url().optional(),
+  DEMO_MODE: bool,
+  LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
+
+  SHOPIFY_API_VERSION: z.string().regex(/^\d{4}-\d{2}$/).default("2026-10"),
+  SHOPIFY_ME_SHOP_DOMAIN: z.string().optional(),
+  SHOPIFY_ME_ACCESS_TOKEN: z.string().optional(),
+  SHOPIFY_ME_CLIENT_ID: z.string().optional(),
+  SHOPIFY_ME_CLIENT_SECRET: z.string().optional(),
+  SHOPIFY_KSA_SHOP_DOMAIN: z.string().optional(),
+  SHOPIFY_KSA_ACCESS_TOKEN: z.string().optional(),
+  SHOPIFY_KSA_CLIENT_ID: z.string().optional(),
+  SHOPIFY_KSA_CLIENT_SECRET: z.string().optional(),
+  SHOPIFY_COD_APPROVED_TAG: z.string().default("cod-approved"),
+
+  SMSA_UAE_BASE_URL: z.string().url().optional(),
+  SMSA_UAE_API_KEY: z.string().optional(),
+  SMSA_KSA_BASE_URL: z.string().url().optional(),
+  SMSA_KSA_API_KEY: z.string().optional(),
+  SMSA_ENDPOINT_VERIFIED: bool,
+
+  ANTHROPIC_API_KEY: z.string().optional(),
+  ALEX_ENABLED: z
+    .string()
+    .optional()
+    .transform((v) => v !== "false"),
+  ALEX_MODEL: z.string().default("claude-opus-5-5"),
+
+  SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(1440).default(30),
+  WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
+});
+
+export type Env = z.infer<typeof schema>;
+let cached: Env | null = null;
+
+export function env(): Env {
+  if (cached) return cached;
+  const parsed = schema.safeParse(process.env);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
+    throw new Error(`Invalid environment configuration — ${issues}`);
+  }
+  const e = parsed.data;
+  if (e.NODE_ENV === "production" && e.DEMO_MODE && process.env.ALLOW_DEMO_IN_PRODUCTION !== "true") {
+    throw new Error("DEMO_MODE=true is refused when NODE_ENV=production (set ALLOW_DEMO_IN_PRODUCTION=true only for a demo environment).");
+  }
+  cached = e;
+  return e;
+}
+
+/** Which secrets are present — names only, never values (for diagnostics UI). */
+export function configuredSecrets(): Record<string, boolean> {
+  const e = env();
+  return {
+    "Shopify ME": !!(e.SHOPIFY_ME_SHOP_DOMAIN && (e.SHOPIFY_ME_ACCESS_TOKEN || (e.SHOPIFY_ME_CLIENT_ID && e.SHOPIFY_ME_CLIENT_SECRET))),
+    "Shopify KSA": !!(e.SHOPIFY_KSA_SHOP_DOMAIN && (e.SHOPIFY_KSA_ACCESS_TOKEN || (e.SHOPIFY_KSA_CLIENT_ID && e.SHOPIFY_KSA_CLIENT_SECRET))),
+    "SMSA UAE": !!(e.SMSA_UAE_BASE_URL && e.SMSA_UAE_API_KEY),
+    "SMSA KSA": !!(e.SMSA_KSA_BASE_URL && e.SMSA_KSA_API_KEY),
+    GeoHaul: false,
+    Anthropic: !!process.env.ANTHROPIC_API_KEY,
+  };
+}
