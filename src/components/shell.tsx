@@ -1,115 +1,217 @@
 import Image from "next/image";
 import Link from "next/link";
+import { Suspense } from "react";
+import { LogOut, Plus, Settings, SquarePen } from "lucide-react";
 import type { CurrentUser } from "@/auth/session";
-import { can, ROLE_LABEL, type Permission } from "@/auth/rbac";
+import { can, ROLE_LABEL } from "@/auth/rbac";
 import { logoutAction, setStoreAction } from "@/app/actions";
-import { cx, FreshPill } from "./ui";
-import { NavLinks } from "./nav-links";
+import { Avatar, cx } from "./ui";
+import { NavLinks, type NavItem } from "./nav-links";
+import { ChatList, type ChatListItem } from "./chat-list";
+import { TabBar } from "./tab-bar";
+import { MobileMenu } from "./mobile-menu";
 
-export interface NavItem {
-  href: string;
-  label: string;
-  icon: string;
-  perm?: Permission;
-  badge?: number;
+export interface ShellStatus {
+  sourcesOk: number;
+  sourcesTotal: number;
+  problems: string[];
+  lastSync: string | null;
+  ai: string;
+  version: string;
 }
 
-export function Shell({ user, store, demo, sources, counts, children }: { user: CurrentUser; store: string; demo: boolean; sources: { id: string; label: string; fresh: { label: string } }[]; counts: { review: number; overdue: number }; children: React.ReactNode }) {
-  const items: NavItem[] = [
-    { href: "/", label: "Overview", icon: "◉" },
-    { href: "/queue", label: "Dispatch queue", icon: "☰", badge: counts.overdue },
-    { href: "/washers", label: "Washer recovery", icon: "⟳" },
-    { href: "/preorders", label: "Preorders", icon: "◷" },
-    { href: "/review", label: "Review cases", icon: "!", badge: counts.review },
-    { href: "/batches", label: "Runs & documents", icon: "▤", perm: "docs.download" },
-    { href: "/sources", label: "Carrier health & sources", icon: "⇄" },
-    { href: "/weekly", label: "Weekly review", icon: "▦" },
-    { href: "/alex", label: "Alex console", icon: "✦", perm: "alex.use" },
-    { href: "/admin", label: "Settings", icon: "⚙", perm: "admin.users" },
+/**
+ * Two panes: the sidebar (sections + the user's Alex chats) and the main workspace
+ * (open-page tabs, the page, and a status bar). Server component; interactive bits are
+ * small client islands.
+ */
+export function Shell({
+  user,
+  store,
+  demo,
+  counts,
+  chats,
+  status,
+  children,
+}: {
+  user: CurrentUser;
+  store: string;
+  demo: boolean;
+  counts: { review: number; overdue: number };
+  chats: ChatListItem[] | null;
+  status: ShellStatus;
+  children: React.ReactNode;
+}) {
+  const nav: NavItem[] = [
+    { href: "/", label: "Overview", icon: "overview" },
+    { href: "/queue", label: "Dispatch queue", icon: "queue", badge: { n: counts.overdue, tone: "red", label: "overdue" } },
+    { href: "/washers", label: "Washer recovery", icon: "washers" },
+    { href: "/preorders", label: "Preorders", icon: "preorders" },
+    { href: "/review", label: "Review cases", icon: "review", badge: { n: counts.review, tone: "violet", label: "open" } },
+    ...(can(user.role, "docs.download") ? [{ href: "/batches", label: "Runs & documents", icon: "batches" } as NavItem] : []),
+    { href: "/sources", label: "Carriers & sources", icon: "sources" },
+    { href: "/weekly", label: "Weekly review", icon: "weekly" },
   ];
-  const nav = items.filter((n) => !n.perm || can(user.role, n.perm));
   const stores = [{ v: "all", l: "All" }, ...user.storeIds.map((s) => ({ v: s, l: s.toUpperCase() }))];
-  const problem = sources.filter((s) => !["Live", "Demo"].includes(s.fresh.label));
+  const initials = user.name
+    .replace(/\(.*\)/, "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase())
+    .join("");
+
+  const brand = (
+    <Link href="/" className="flex min-w-0 items-center gap-2.5 rounded-lg">
+      <span aria-hidden="true" className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-[linear-gradient(135deg,#4f46e5,#7c74f2)] font-display text-[15px] font-semibold text-white">
+        bb
+      </span>
+      <span className="min-w-0 leading-none">
+        <span className="block font-display text-[22px] font-medium tracking-tight text-ink">Dispatch Control</span>
+        <Image src="/babybrezza-wordmark.png" alt="Baby Brezza" width={72} height={14} className="mt-1 opacity-70" />
+      </span>
+    </Link>
+  );
 
   const switcher = (
-    <form action={setStoreAction} className="flex rounded-lg bg-ink-3 p-0.5" aria-label="Store view">
+    <form action={setStoreAction} className="flex rounded-lg bg-chip p-0.5" aria-label="Store view">
       {stores.map((s) => (
-        <button key={s.v} name="store" value={s.v} aria-pressed={store === s.v} className={cx("rounded-md px-2.5 py-1 text-xs font-semibold", store === s.v ? "bg-teal text-white" : "text-mist hover:text-white")}>
+        <button key={s.v} name="store" value={s.v} aria-pressed={store === s.v} className={cx("flex-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors", store === s.v ? "bg-surface text-ink shadow-sm" : "text-muted hover:text-ink")}>
           {s.l}
         </button>
       ))}
     </form>
   );
 
-  return (
-    <div className="min-h-screen lg:flex">
-      <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:bg-white focus:px-3 focus:py-2">
-        Skip to content
-      </a>
-      {/* Desktop sidebar */}
-      <aside className="no-print hidden w-64 shrink-0 flex-col bg-ink text-white lg:flex" aria-label="Main navigation">
-        <div className="px-5 pb-4 pt-5">
-          <Image src="/babybrezza-wordmark-white.png" alt="Baby Brezza" width={140} height={27} priority />
-          <div className="mt-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-teal">Dispatch Control</div>
-        </div>
-        <div className="px-4 pb-3">{switcher}</div>
-        <NavLinks items={nav} />
-        <div className="mt-auto border-t border-ink-3 p-4 text-xs">
-          <div className="font-medium text-white">{user.name}</div>
-          <div className="text-mist">{ROLE_LABEL[user.role]} · {user.storeIds.map((s) => s.toUpperCase()).join(" + ")}</div>
-          <form action={logoutAction} className="mt-2">
-            <button className="text-mist underline hover:text-white">Sign out</button>
-          </form>
-        </div>
-      </aside>
+  const chatsCard = chats && (
+    <section aria-labelledby="chats-h" className="flex min-h-0 flex-col rounded-2xl border border-line bg-surface p-2">
+      <div className="flex items-center justify-between px-2 pb-1 pt-1.5">
+        <Link id="chats-h" href="/alex" className="font-display text-[22px] font-medium tracking-tight text-ink hover:underline">
+          Chats
+        </Link>
+        <Link href="/alex" className="inline-flex size-8 items-center justify-center rounded-lg text-ink-3 hover:bg-hover" title="New chat">
+          <SquarePen className="size-4" aria-hidden="true" />
+          <span className="sr-only">New chat with Alex</span>
+        </Link>
+      </div>
+      <Link href="/alex" className="mx-1 mb-2 flex items-center gap-2 rounded-lg border border-line bg-pane px-3 py-2 text-[14px] text-ink hover:bg-hover/60">
+        <Plus className="size-4" aria-hidden="true" />
+        <span className="flex-1">New chat with Alex</span>
+      </Link>
+      <div className="flex items-center justify-between px-3 pb-1 text-[13px] text-muted">
+        <span>Recent</span>
+        <span className="tabular">{chats.length}</span>
+      </div>
+      <div className="quiet-scroll min-h-0 flex-1 overflow-y-auto">
+        <ChatList items={chats} />
+      </div>
+    </section>
+  );
 
-      <div className="min-w-0 flex-1">
-        {demo && (
-          <div role="note" className="no-print bg-sun px-4 py-1.5 text-center text-xs font-medium text-ink">
-            DEMO MODE — synthetic data, simulated sources. No live credentials are bound and nothing is sent to Shopify, SMSA or GeoHaul.
+  const footer = (
+    <div className="flex flex-col gap-0.5 pt-2">
+      {can(user.role, "admin.users") && (
+        <Link href="/admin" className="flex items-center gap-3 rounded-lg px-3 py-[7px] text-[15px] text-ink-3 hover:bg-hover/70 hover:text-ink">
+          <Settings className="size-[18px]" strokeWidth={1.7} aria-hidden="true" />
+          Settings
+        </Link>
+      )}
+      <div className="mt-1 flex items-center gap-2.5 rounded-lg px-2 py-2">
+        <Avatar text={initials || "?"} size={32} tone="dark" />
+        <div className="min-w-0 flex-1 leading-tight">
+          <div className="truncate text-[14px] font-medium text-ink">{user.name}</div>
+          <div className="truncate text-xs text-muted">
+            {ROLE_LABEL[user.role]} · {user.storeIds.map((s) => s.toUpperCase()).join(" + ")}
           </div>
-        )}
-        {/* Mobile top bar */}
-        <header className="no-print sticky top-0 z-30 bg-ink text-white lg:hidden">
-          <div className="flex items-center justify-between gap-2 px-4 py-2">
-            <Link href="/" className="flex items-center gap-2">
-              <Image src="/babybrezza-wordmark-white.png" alt="Baby Brezza Dispatch Control" width={100} height={20} />
-            </Link>
-            {switcher}
-            <details className="relative">
-              <summary className="cursor-pointer list-none rounded-md px-2 py-1 text-sm ring-1 ring-ink-3" aria-label="Menu">
-                Menu
-              </summary>
-              <div className="absolute right-0 mt-2 w-64 rounded-lg bg-ink-2 p-2 shadow-xl">
-                <NavLinks items={nav} />
-                <div className="border-t border-ink-3 px-3 py-2 text-xs text-mist">
-                  {user.name} · {ROLE_LABEL[user.role]}
-                  <form action={logoutAction}>
-                    <button className="mt-1 underline">Sign out</button>
-                  </form>
-                </div>
-              </div>
-            </details>
-          </div>
-        </header>
-        <div className="no-print flex flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-4 py-2 text-xs lg:px-8">
-          <span className="font-medium text-slate">Sources:</span>
-          {sources.map((s) => (
-            <Link key={s.id} href="/sources" className="inline-flex items-center gap-1 rounded hover:underline">
-              <span className="text-slate">{s.label.replace("Shopify · Baby Brezza ", "Shopify ").replace(" account", "")}</span>
-              <FreshPill label={s.fresh.label} />
-            </Link>
-          ))}
-          {problem.length > 0 && <span className="text-amber-900">⚠ {problem.length} source(s) need attention — figures may be incomplete</span>}
-          <form action="/search" role="search" className="ml-auto flex w-full sm:w-auto">
-            <label htmlFor="global-q" className="sr-only">Find order or AWB</label>
-            <input id="global-q" name="q" maxLength={60} placeholder="Order # or AWB" className="w-full rounded-md border border-slate-300 px-2 py-1 text-xs sm:w-44" />
-          </form>
         </div>
-        <main id="main" className="mx-auto max-w-[1400px] px-4 py-6 lg:px-8">
-          {children}
-        </main>
+        <form action={logoutAction}>
+          <button className="inline-flex size-8 items-center justify-center rounded-lg text-muted hover:bg-hover hover:text-ink" title="Sign out">
+            <LogOut className="size-4" aria-hidden="true" />
+            <span className="sr-only">Sign out</span>
+          </button>
+        </form>
       </div>
     </div>
+  );
+
+  const sidebarBody = (
+    <>
+      <div className="px-1 pb-3">{switcher}</div>
+      <NavLinks items={nav} />
+      {chatsCard && <div className="mt-4 flex min-h-0 flex-1 flex-col">{chatsCard}</div>}
+      {!chatsCard && <div className="flex-1" />}
+      {footer}
+    </>
+  );
+
+  return (
+    <div className="min-h-screen lg:flex">
+      <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-50 focus:rounded-lg focus:bg-surface focus:px-3 focus:py-2 focus:shadow">
+        Skip to content
+      </a>
+
+      {/* Pane 1 — sidebar (desktop) */}
+      <aside aria-label="Main navigation" className="no-print hidden w-[288px] shrink-0 flex-col px-3 pb-10 pt-4 lg:sticky lg:top-0 lg:flex lg:h-dvh">
+        <div className="px-2 pb-4">{brand}</div>
+        {sidebarBody}
+      </aside>
+
+      {/* Mobile top bar */}
+      <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-line bg-canvas/95 px-3 py-2 backdrop-blur lg:hidden">
+        <MobileMenu>
+          <div className="px-2 pb-4">{brand}</div>
+          {sidebarBody}
+        </MobileMenu>
+        <div className="min-w-0 flex-1">{brand}</div>
+        <Link href="/alex" className="inline-flex size-9 items-center justify-center rounded-lg hover:bg-hover" title="New chat">
+          <SquarePen className="size-5" aria-hidden="true" />
+          <span className="sr-only">New chat with Alex</span>
+        </Link>
+      </header>
+
+      {/* Pane 2 — workspace */}
+      <div className="min-w-0 flex-1 lg:py-2 lg:pb-9 lg:pr-2">
+        <div className="flex min-h-[calc(100dvh-44px)] flex-col bg-pane lg:rounded-2xl lg:border lg:border-line">
+          {demo && (
+            <div role="note" className="no-print flex items-center justify-center gap-2 bg-[#fdf3dc] px-4 py-1.5 text-center text-xs text-[#6b4100] lg:rounded-t-2xl">
+              <span className="rounded-full bg-[#f8d98f] px-1.5 font-mono text-[10.5px] font-semibold uppercase tracking-wide">Demo</span>
+              Synthetic data and simulated sources. No live credentials; nothing is sent to Shopify, SMSA or GeoHaul.
+            </div>
+          )}
+          <div className="no-print sticky top-0 z-20 hidden bg-pane/95 backdrop-blur lg:block">
+            <Suspense fallback={<div className="h-12 border-b border-line" />}>
+              <TabBar />
+            </Suspense>
+          </div>
+          <main id="main" className="mx-auto w-full max-w-[1240px] flex-1 px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
+            {children}
+          </main>
+        </div>
+      </div>
+
+      <StatusBar status={status} store={store} demo={demo} />
+    </div>
+  );
+}
+
+function StatusBar({ status, store, demo }: { status: ShellStatus; store: string; demo: boolean }) {
+  const chip = "inline-flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-0.5";
+  const scope = store === "all" ? "ME + KSA" : store.toUpperCase();
+  const ok = status.problems.length === 0;
+  return (
+    <footer aria-label="Status" className="no-print quiet-scroll flex items-center justify-end gap-2 overflow-x-auto border-t border-line bg-canvas px-3 py-1.5 font-mono text-[11.5px] text-ink-3 lg:fixed lg:inset-x-0 lg:bottom-0 lg:z-30 lg:border-0 lg:bg-canvas/95 lg:py-1 lg:backdrop-blur">
+      {demo && <span className={cx(chip, "border-[#f1d58c] bg-[#fdf3dc] text-[#6b4100]")}>● demo data</span>}
+      <span className={chip} title="Store view">
+        ▢ {scope}
+      </span>
+      <Link href="/sources" className={cx(chip, !ok && "border-[#f1d58c] bg-[#fdf3dc] text-[#6b4100]", "hover:border-zinc-300")} title={ok ? "All sources up to date" : status.problems.join(", ")}>
+        {ok ? `⟳ sources ${status.sourcesOk}/${status.sourcesTotal}` : `⚠ ${status.problems.length} source${status.problems.length > 1 ? "s" : ""} need attention`}
+        {status.lastSync && <span className="text-subtle">· {status.lastSync}</span>}
+      </Link>
+      <span className={chip} title="Alex mode">
+        ✦ {status.ai}
+      </span>
+      <span className={chip}># v{status.version}</span>
+    </footer>
   );
 }

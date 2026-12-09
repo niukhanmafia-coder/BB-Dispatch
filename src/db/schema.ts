@@ -860,6 +860,47 @@ export const alexActivity = pgTable("alex_activity", {
   detail: jsonb("detail").$type<Record<string, unknown>>().notNull().default({}),
 });
 
+/** Alex chat history. Private to the user who started the conversation. */
+export const alexConversations = pgTable(
+  "alex_conversations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    storeView: text("store_view").notNull().default("all"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    lastMessageAt: ts("last_message_at").notNull().defaultNow(),
+  },
+  (t) => [index("alex_conversations_user_idx").on(t.userId, t.lastMessageAt)],
+);
+
+export const alexMessages = pgTable(
+  "alex_messages",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    conversationId: uuid("conversation_id").notNull().references(() => alexConversations.id, { onDelete: "cascade" }),
+    role: text("role").$type<"user" | "assistant">().notNull(),
+    content: text("content").notNull(),
+    mode: text("mode").$type<"ai" | "deterministic" | "error">(),
+    model: text("model"),
+    tools: jsonb("tools").$type<{ name: string; ms: number }[]>().notNull().default([]),
+    durationMs: integer("duration_ms"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("alex_messages_conversation_idx").on(t.conversationId, t.id)],
+);
+
+/** Fixed-window request counter for the agent API (shared across serverless instances). */
+export const apiRateLimits = pgTable(
+  "api_rate_limits",
+  {
+    tokenId: uuid("token_id").notNull().references(() => apiTokens.id, { onDelete: "cascade" }),
+    windowStart: ts("window_start").notNull(),
+    hits: integer("hits").notNull().default(0),
+  },
+  (t) => [uniqueIndex("api_rate_limits_uq").on(t.tokenId, t.windowStart)],
+);
+
 export const sopExperiments = pgTable("sop_experiments", {
   id: uuid("id").primaryKey().defaultRandom(),
   title: text("title").notNull(),

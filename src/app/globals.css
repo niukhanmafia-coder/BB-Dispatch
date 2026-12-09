@@ -1,27 +1,111 @@
 @import "tailwindcss";
 
+/*
+ * Design tokens — see docs/DESIGN.md.
+ * Light, neutral workspace: grey canvas, white surfaces, hairline borders, black primary
+ * actions, one indigo accent. Display type is condensed (Barlow Condensed); body is Geist;
+ * numbers and status chips use Geist Mono.
+ */
 @theme {
-  --color-ink: #101216;
-  --color-ink-2: #1a1d23;
-  --color-ink-3: #252a32;
-  --color-slate: #49545d;
-  --color-teal: #007896;
-  --color-teal-dark: #005f77;
-  --color-mist: #cbd4de;
-  --color-paper: #f6f8fa;
-  --color-sun: #f5f360;
-  --color-mint: #dbffbd;
-  --color-lavender: #cdc1ff;
-  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* surfaces */
+  --color-canvas: #f1f1f3;
+  --color-pane: #f8f8f9;
+  --color-surface: #ffffff;
+  --color-chip: #ececef;
+  --color-hover: #e9e9ec;
+  --color-line: #e4e4e8;
+  --color-line-2: #efeff2;
+
+  /* text */
+  --color-ink: #18181b;
+  --color-ink-2: #27272a;
+  --color-ink-3: #3f3f46;
+  --color-slate: #6b6b75;
+  --color-muted: #6b6b75;
+  --color-subtle: #9b9ba4;
+
+  /* accent (links, selection, focus) */
+  --color-accent: #4f46e5;
+  --color-accent-dark: #4338ca;
+  --color-accent-soft: #ecebfd;
+  --color-accent-line: #c7c3f7;
+  --color-link: #3451d1;
+
+  /* legacy names kept so older markup still renders in the new palette */
+  --color-teal: #3451d1;
+  --color-teal-dark: #2a41ad;
+  --color-mist: #9b9ba4;
+  --color-paper: #f1f1f3;
+  --color-sun: #fde68a;
+  --color-mint: #dcfce7;
+  --color-lavender: #ecebfd;
 }
 
-html { -webkit-text-size-adjust: 100%; }
-body { background: var(--color-paper); color: var(--color-ink); }
-:focus-visible { outline: 3px solid var(--color-teal); outline-offset: 2px; border-radius: 4px; }
-.tabular { font-variant-numeric: tabular-nums; }
-table { border-collapse: collapse; }
+@theme inline {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-display: var(--font-barlow), "Arial Narrow", ui-sans-serif, system-ui, sans-serif;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+body {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-feature-settings: "ss01" on;
+}
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+::selection {
+  background: var(--color-accent-soft);
+}
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+table {
+  border-collapse: collapse;
+}
+a {
+  text-underline-offset: 3px;
+}
+
+/* Selected item: soft lavender wash with a hairline accent border. */
+.selected-wash {
+  background:
+    radial-gradient(120% 140% at 0% 0%, rgba(199, 195, 247, 0.55), transparent 55%),
+    linear-gradient(135deg, #f5f4ff 0%, #ffffff 70%);
+  box-shadow: inset 0 0 0 1px var(--color-accent-line);
+}
+
+/* The thin spectrum line under the chat composer. */
+.composer-glow {
+  background: linear-gradient(90deg, #a5b4fc, #c4b5fd 30%, #f9a8d4 60%, #fcd34d 85%, #a7f3d0);
+}
+
+/* Thin, quiet scrollbars inside panes. */
+.quiet-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #d4d4d8 transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
 @media print {
-  .no-print { display: none !important; }
-  body { background: white; }
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: white;
+  }
 }

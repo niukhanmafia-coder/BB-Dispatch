@@ -15,13 +15,20 @@ export async function runMigrations(db: DB, migrationsFolder = "drizzle") {
   let count = 0;
   for (const m of migrations) {
     if (done.has(m.hash)) continue;
-    await db.transaction(async (tx) => {
+    const ran = await db.transaction(async (tx) => {
+      // Transaction-scoped lock: safe through a transaction pooler (Supabase :6543) and
+      // stops two deploys applying the same migration at once. Re-check after locking.
+      await tx.execute(sql`select pg_advisory_xact_lock(724163019)`);
+      const again = await tx.execute<{ n: number }>(sql`select count(*)::int as n from __bbd_migrations where hash = ${m.hash}`);
+      const n = ((Array.isArray(again) ? again : (again as unknown as { rows: { n: number }[] }).rows)[0] as { n: number }).n;
+      if (n > 0) return false;
       for (const stmt of m.sql) {
         if (stmt.trim()) await tx.execute(sql.raw(stmt));
       }
       await tx.execute(sql`insert into __bbd_migrations (hash, created_at) values (${m.hash}, ${m.folderMillis})`);
+      return true;
     });
-    count++;
+    if (ran) count++;
   }
   return count;
 }

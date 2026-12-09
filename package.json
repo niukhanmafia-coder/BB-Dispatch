@@ -2,7 +2,7 @@
   "name": "bb-dispatch",
   "version": "0.1.0",
   "private": true,
-  "description": "Baby Brezza Dispatch Control \u2014 private dispatch reconciliation app for the ME and KSA logistics teams",
+  "description": "Baby Brezza Dispatch Control — private dispatch reconciliation app for the ME and KSA logistics teams",
   "type": "module",
   "engines": {
     "node": ">=20.11"
@@ -25,8 +25,11 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",
+    "@fontsource/barlow-condensed": "^5.3.1",
     "bcryptjs": "^3.0.3",
     "drizzle-orm": "^0.45.4",
+    "geist": "^1.9.2",
+    "lucide-react": "^1.89.0",
     "next": "^15.5.29",
     "postgres": "^4.3.0",
     "react": "^19.3.1",
