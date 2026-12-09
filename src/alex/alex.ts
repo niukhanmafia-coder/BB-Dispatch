@@ -128,7 +128,7 @@ export async function deterministicAnswer(db: DB, actor: Actor, question: string
   const q = question.toLowerCase();
   const orderMatch = question.match(/#?\b(\d{3,8})\b/);
   const awbMatch = question.match(/\b([A-Z]{0,3}\d{6,14})\b/i);
-  const lines: string[] = ["_AI summary unavailable — showing the deterministic answer from the queues._", ""];
+  const lines: string[] = ["_Rule-based answer read straight from the queues (no AI summary)._", ""];
   if (orderMatch && /order|#|status|where/.test(q)) {
     const r = await T.toolGetOrder(db, actor, { orderNumber: orderMatch[1] });
     if ("ambiguous" in r && r.ambiguous) return [...lines, `#${orderMatch[1]} exists in more than one store (separate orders):`, ...r.ambiguous.map((a) => `- [${a.store} ${a.order}](${a.link})`)].join("\n");

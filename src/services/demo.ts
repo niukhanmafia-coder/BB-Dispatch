@@ -18,7 +18,8 @@ import { reconcile, withDeferredReconcile } from "@/reconcile/engine";
 import { bootstrapConfig } from "./bootstrap";
 import { importLedger, importManifest } from "./imports";
 import { addAwbsToTracking, createStockNotice, decideRestockProposal, generateRestockProposals, placeHold, releasePreorder, updatePreorderEta } from "./actions";
-import type { Actor } from "./actor";
+import { SYSTEM_ACTOR, type Actor } from "./actor";
+import { generateBrief, sopInsights } from "@/alex/alex";
 
 export const DEMO_USERS: { email: string; name: string; role: s.Role; stores: string[] }[] = [
   { email: "lead@demo.local", name: "Lena (Logistics Lead)", role: "admin", stores: [] },
@@ -162,5 +163,9 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
 
   const summary = await reconcile(db);
   log(`Reconciled: ${summary.obligations} items, ${summary.parcels} parcels, ${summary.casesDetected} open conditions`);
+  const brief = await generateBrief(db, SYSTEM_ACTOR, { slot: "adhoc", store: "all" });
+  log(`Brief generated (${brief.mode})`);
+  const sop = await sopInsights(db, { minCases: 2 });
+  log(`SOP insights: ${sop.length} proposal(s) for Lead review`);
   return { anchor: data.anchor, users, data };
 }

@@ -1,0 +1,132 @@
+# Handover note
+
+Date: 9 December 2026
+Branch: `claude/awesome-franklin-8hjw9u`
+
+Baby Brezza Dispatch Control is a working application:
+
+- database and migrations;
+- sign-in with four roles and store scope;
+- queue, order, washer, preorder, review, documents, carrier-health, weekly and Alex screens;
+- background worker;
+- read-only agent API and OpenClaw skill;
+- 77 automated tests;
+- a Docker image verified to migrate, serve and run the worker.
+
+It has **not** been deployed and **no live credentials** have been used. The status of each part is below.
+
+## Status legend
+
+| Status | Meaning |
+|---|---|
+| **Simulated** | Runs end-to-end on synthetic fixtures (demo mode, tests). Logic is real; the data is not. |
+| **Source-verified** | Built against the source's published documentation or schema. Not yet run against the live account. |
+| **Blocked** | Cannot be completed without something from a third party. The app shows *Not connected* or *Coverage incomplete* instead of guessing. |
+
+## Status by area
+
+| Area | Status | Notes |
+|---|---|---|
+| Shopify ME / KSA order sync | **Source-verified** | Admin GraphQL orders query, refunds, fulfillments, throttle handling, client-credentials and access-token auth, all checked against the documented schema. Needs the store credentials in `.env` (see below). |
+| Shopify Orders CSV import (historical) | **Simulated** | Tested on synthetic CSV; never overwrites API data. Check with a real export. |
+| SMSA tracking (UAE, KSA) | **Source-verified / coverage incomplete** | Built to SMSA's published tracking API shape. Base URL, auth and scan codes are not confirmed by SMSA. Handover cannot be established from SMSA scans until the pickup code is mapped and verified. |
+| SMSA AWB label PDFs | **Blocked** | No verified read-only label endpoint, and the app must not create AWBs. Labels stay in the SMSA portal; AWB numbers are tracked by paste or manifest import. |
+| GeoHaul | **Blocked** | No API documentation. Shows *Not connected*; consignment creation is never treated as pickup. Handover via Lead-reviewed evidence only. GeoHaul calendar is a labelled placeholder. |
+| Warehouse packing manifest | **Simulated** | CSV import with row-level errors and idempotent re-import. Map the column names to the real manifest. |
+| Washer sheet comparison | **Simulated** | Reference-only import with typo/stale-row reporting. Never written back. |
+| Reconciliation (line, SKU, order bases) | **Simulated** | Exercised by the scenario tests and the demo dataset. |
+| Split fulfilment for 1-unit/2-SKU bundles | **Simulated** | FPA + washer pre-approved; washer + tablets has no exception; other bundles need Lead approval. |
+| SLA calendars | **Simulated** | SMSA SOP times encoded and versioned. **Saturday cutoff is assumed 13:00. Confirm it.** |
+| Documents | **Simulated** | Orders CSV, packing list and Kuwait invoice (KWD, HS codes, origin China). HS codes and SKUs in the catalogue are placeholders. |
+| Alex (AI) | **Simulated** | Deterministic answers and briefs work with no key. With `ANTHROPIC_API_KEY` set it uses the Claude API through the read-only tools. Not run against the live API in this build. |
+| Agent API + OpenClaw skill | **Simulated** | Hashed bearer tokens, store scope, rate limit, GET only. Tested in-process. |
+| Auth, RBAC, audit | **Simulated** | Enforced server-side; tested. |
+| Docker / CI | **Verified locally** | The image was built and run: migrations applied, `/api/ready` ready, worker synced and shut down cleanly. The CI workflow was not run on GitHub. |
+
+## Acceptance cases → tests
+
+All tests live in `tests/`; `npm test` runs the 77 of them.
+
+| Requirement | Test(s) |
+|---|---|
+| Stores never merge; store-scoped users | `scenarios › stores never merge` (3 tests) |
+| Exact matching only; ambiguous → review | `domain › exact-identifier matching`; `scenarios › conflicts go to review` |
+| No master/piece double counting | `domain › quantities › master + piece …`; `scenarios › master AWB with pieces …` |
+| Refunds subtracted once | `domain › partial refund is subtracted once`; `scenarios › one of two washers refunded …` |
+| Handover = verified possession scan; label ≠ pickup; GeoHaul creation ≠ pickup | `domain › handover evidence …`; `scenarios › carrier evidence` |
+| SLA in Asia/Dubai, next working day, versioned calendars, Sunday closed | `domain › SLA deadlines` (8 tests) |
+| Every item has owner, due time/reason, next action | `scenarios › every open item has an owner role …` |
+| Counts equal the queue on line, SKU and order basis | `scenarios › counts match the queue` |
+| Washer FPA exception; washer + tablets none; restock oldest-first | `domain › bundle split rules`, `domain › washers`; `scenarios › washer recovery & bundles` |
+| Split fulfilment on a bundle | `workflows › split fulfillment on a 1-unit, 2-SKU bundle …` |
+| Preorders separate; release starts SLA | `scenarios › preorders stay out of the SLA queue …`; `workflows › preorder …` |
+| Oman consignee ID status only | `domain › Oman consignee ID`; `scenarios › Oman consignee ID …` |
+| COD approval | `scenarios › COD not approved is blocked …` |
+| Sync: idempotent, bounded retries, failed run keeps watermark | `scenarios › sync resilience`, `HTTP retries are bounded` |
+| Ledger is reference only | `scenarios › ledger is reference only` |
+| Imports report bad rows, idempotent | `workflows › imports` |
+| RBAC; submitter cannot review own evidence | `workflows › RBAC and store scope` |
+| Holds audited | `workflows › hold → on hold; release …` |
+| Alex read-only, works without AI, minimal data, links resolve | `workflows › Alex …` (3 tests) |
+| Agent API auth and scope | `workflows › agent API` |
+| Worker scheduling, dedupe, backoff | `workflows › worker` |
+
+Screenshots of every screen, at desktop and phone width, are in `docs/screenshots/`. A smoke run over every page for three roles returned 200 with no browser errors and no horizontal overflow at phone width.
+
+## What is needed to go live
+
+### 1. Shopify, per store
+
+- A custom-app Admin API access token, **or** the client ID and secret of a Dev Dashboard app installed on the store.
+- Scopes: `read_orders`, `read_all_orders`, `read_products`; nothing else.
+- Put them in the server's `.env` or secret store as `SHOPIFY_ME_*` / `SHOPIFY_KSA_*`. **Do not send them by chat or email.**
+- Confirm the COD-approved order tag.
+
+### 2. SMSA
+
+- Base URL, auth header and status-code list for the UAE and KSA accounts, in writing.
+- Then set `SMSA_ENDPOINT_VERIFIED=true` and verify the pickup codes in Settings → Status mappings.
+
+### 3. GeoHaul
+
+- API documentation: consignments, tracking events, auth, codes, history window.
+- Confirmed pickup days and cutoff.
+
+### 4. Catalogue
+
+- Real SKUs, the bundle map, HS codes and declared values. The demo uses placeholder SKUs such as FPA-0001.
+
+### 5. Calendars
+
+- Confirm the Saturday cutoff and the 2027 public holidays for UAE and KSA.
+
+### 6. Hosting
+
+- Managed Postgres 16, one web container and one worker container, TLS in front.
+- Set `APP_BASE_URL`, `DEMO_MODE=false`, and the bootstrap admin for the first sign-in.
+
+## Suggested pilot (2 weeks)
+
+1. **Week 1, read-only shadow.**
+   - Connect Shopify ME and KSA.
+   - Import the daily SMSA manifest; keep the current sheet process running.
+   - Each afternoon, compare the app's Overdue / Booked-no-pickup lists with the sheet.
+   - Log every difference as a review case with a cause.
+2. **Verify carrier codes.** Once SMSA confirms the codes, mark pickup codes verified. Handover then flows from scans instead of manual proof.
+3. **Week 2, the app leads.**
+   - Warehouse and Dispatch work from the queue and packing list.
+   - CS uses order detail for customer questions.
+   - The Lead reviews evidence and restock proposals daily.
+4. **Exit criteria:**
+   - counts match the sheet, or every difference is explained;
+   - no open item without an owner;
+   - on-time handover rate reported weekly from verified scans;
+   - the washer backlog is tracked only in the app.
+
+## Known limitations
+
+- Saturday SMSA cutoff (13:00) and the GeoHaul calendar are assumptions until confirmed.
+- SKU codes, bundle map, HS codes and prices in the demo are placeholders.
+- The Orders CSV import cannot reconstruct fulfillment line detail; the batch notes say so.
+- Alex has not been exercised against the live Claude API in this build; deterministic answers are tested.
+- The rate limit for the agent API is held in memory per web instance. Behind several instances, it applies per instance.

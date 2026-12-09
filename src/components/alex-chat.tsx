@@ -39,7 +39,9 @@ export function AlexChat({ action, store }: { action: (prev: Result, fd: FormDat
       return copy;
     });
   }, [state]);
-  useEffect(() => endRef.current?.scrollIntoView({ block: "nearest" }), [turns]);
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "nearest" });
+  }, [turns]);
 
   return (
     <div className="flex min-h-[420px] flex-col rounded-xl bg-ink text-white shadow-sm">
