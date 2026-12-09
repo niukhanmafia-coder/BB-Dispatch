@@ -123,6 +123,17 @@ export async function upsertOrder(
     .returning({ id: s.orders.id });
   const orderId = row.id;
 
+  // A CSV-imported order later seen through the API: re-point CSV lines to API line IDs
+  // (same SKU, unique on both sides) so obligations, allocations and evidence carry over.
+  if (existing[0] && meta.importedVia !== "csv_import") {
+    const csvLines = await db.select().from(s.orderLines).where(and(eq(s.orderLines.orderId, orderId), sql`${s.orderLines.shopifyLineId} like 'csv:%'`));
+    for (const cl of csvLines) {
+      const sameSku = o.lines.filter((l) => l.sku && l.sku === cl.sku);
+      const csvSame = csvLines.filter((x) => x.sku === cl.sku);
+      if (sameSku.length === 1 && csvSame.length === 1) await db.update(s.orderLines).set({ shopifyLineId: sameSku[0].shopifyLineId }).where(eq(s.orderLines.id, cl.id));
+    }
+  }
+
   const refundedByLine = new Map<string, number>();
   for (const r of o.refunds) for (const l of r.lines) refundedByLine.set(l.shopifyLineId, (refundedByLine.get(l.shopifyLineId) ?? 0) + l.quantity);
   const fulfilledByLine = new Map<string, number>();
@@ -323,4 +334,52 @@ export async function remapEvents(db: Executor, carrier: s.Carrier, rawCode: str
     .update(s.carrierEvents)
     .set({ mappedStatus: mapped, mappingVerified: verified })
     .where(and(inArray(s.carrierEvents.carrierAccountId, accountIds), sql`upper(${s.carrierEvents.rawCode}) = upper(${rawCode})`));
+}
+
+/**
+ * Make sure a parcel row exists for an AWB learned from warehouse evidence (packing
+ * manifest, ledger). Never overwrites carrier-derived facts. When the evidence is a
+ * trusted packing manifest, the parcel is bound to that order (basis "packing_manifest")
+ * until a carrier reference or Shopify tracking says otherwise.
+ */
+export async function ensureParcel(
+  db: Executor,
+  p: {
+    carrierAccountId: string;
+    carrier: s.Carrier;
+    awb: string;
+    pieceId?: string;
+    bookedAt?: Date | null;
+    declaredValue?: string | null;
+    declaredCurrency?: string | null;
+    bindOrder?: { orderId: string; storeId: string } | null;
+  },
+): Promise<string> {
+  const awb = p.awb.trim().toUpperCase();
+  const pieceId = (p.pieceId ?? "").trim().toUpperCase();
+  let parentParcelId: string | null = null;
+  if (pieceId) parentParcelId = await ensureParcel(db, { ...p, pieceId: "", declaredValue: null, declaredCurrency: null });
+  const [row] = await db
+    .insert(s.parcels)
+    .values({
+      carrierAccountId: p.carrierAccountId,
+      carrier: p.carrier,
+      awb,
+      pieceId,
+      parentParcelId,
+      bookedAt: p.bookedAt ?? null,
+      declaredValue: p.declaredValue ?? null,
+      declaredCurrency: p.declaredCurrency ?? null,
+      source: "manual",
+      ...(p.bindOrder ? { orderId: p.bindOrder.orderId, storeId: p.bindOrder.storeId, matchStatus: "matched" as const, matchBasis: "packing_manifest" } : {}),
+    })
+    .onConflictDoUpdate({ target: [s.parcels.carrierAccountId, s.parcels.awb, s.parcels.pieceId], set: { updatedAt: new Date() } })
+    .returning({ id: s.parcels.id, declaredValue: s.parcels.declaredValue, bookedAt: s.parcels.bookedAt, orderId: s.parcels.orderId, parentParcelId: s.parcels.parentParcelId });
+  const patch: Partial<typeof s.parcels.$inferInsert> = {};
+  if (p.declaredValue && row.declaredValue == null) Object.assign(patch, { declaredValue: p.declaredValue, declaredCurrency: p.declaredCurrency ?? null });
+  if (p.bookedAt && !row.bookedAt) patch.bookedAt = p.bookedAt;
+  if (p.bindOrder && !row.orderId) Object.assign(patch, { orderId: p.bindOrder.orderId, storeId: p.bindOrder.storeId, matchStatus: "matched", matchBasis: "packing_manifest" });
+  if (parentParcelId && !row.parentParcelId) patch.parentParcelId = parentParcelId;
+  if (Object.keys(patch).length) await db.update(s.parcels).set(patch).where(eq(s.parcels.id, row.id));
+  return row.id;
 }

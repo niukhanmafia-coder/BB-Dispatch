@@ -28,6 +28,7 @@ export interface ManifestRow {
   qty: number;
   declaredValue?: string;
   declaredCurrency?: string;
+  packedAt?: Date;
 }
 export interface DemoSplit {
   storeId: string;
@@ -370,7 +371,7 @@ export function buildDemo(anchorIn: Date): DemoData {
     let notes = "";
     if (k <= 22) {
       const booked = atDate(restockDay, "10:30");
-      manifest.push({ carrierAccountId: acctId, awb: washerAwb, pieceId: "", storeId: c.store, orderNumber: `#${c.num}`, sku: c.sku, qty: 1, declaredValue: "1199.00", declaredCurrency: currency[c.store] });
+      manifest.push({ carrierAccountId: acctId, awb: washerAwb, pieceId: "", storeId: c.store, orderNumber: `#${c.num}`, sku: c.sku, qty: 1, declaredValue: "1199.00", declaredCurrency: currency[c.store], packedAt: booked });
       const city = c.store === "me" ? "Dubai" : "Riyadh";
       if (k === 0) smsa(acct, washerAwb, `${c.store === "me" ? "ME" : "KSA"}-${c.num}`, [created(booked), pu(atDate(restockDay, "15:10"), city), dlv(atDate(workingDayBack(2), "12:00"), city)], c.store === "me" ? "AE" : "SA");
       else if (k <= 8) smsa(acct, washerAwb, `${c.store === "me" ? "ME" : "KSA"}-${c.num}`, [created(booked), pu(atDate(restockDay, "15:20"), city), af(atDate(workingDayBack(2), "08:00"), city)], c.store === "me" ? "AE" : "SA");
@@ -382,7 +383,7 @@ export function buildDemo(anchorIn: Date): DemoData {
         smsa(acct, washerAwb, `${c.store === "me" ? "ME" : "KSA"}-${c.num}`, [created(booked)], c.store === "me" ? "AE" : "SA");
         const dup = `${awbBase}6${c.num}000`;
         smsa(acct, dup, `${c.store === "me" ? "ME" : "KSA"}-${c.num}`, [created(atDate(restockDay, "11:10"))], c.store === "me" ? "AE" : "SA");
-        manifest.push({ carrierAccountId: acctId, awb: dup, pieceId: "", storeId: c.store, orderNumber: `#${c.num}`, sku: c.sku, qty: 1 });
+        manifest.push({ carrierAccountId: acctId, awb: dup, pieceId: "", storeId: c.store, orderNumber: `#${c.num}`, sku: c.sku, qty: 1, packedAt: atDate(restockDay, "11:10") });
         notes = "Rebooked?";
       } else if (k === 22) {
         smsa(acct, washerAwb, `${c.store === "me" ? "ME" : "KSA"}-${c.num}`, [created(booked), { code: "XPU", desc: "Shipment collected (new code)", at: atDate(restockDay, "15:30"), city }], c.store === "me" ? "AE" : "SA");
@@ -426,7 +427,7 @@ export function buildDemo(anchorIn: Date): DemoData {
   }
 
   const stockNotices: DemoData["stockNotices"] = [
-    { sku: "BRZ0103", warehouseId: "dxb", kind: "out_of_stock", qty: 0, effectiveAt: at(-70, "09:00"), active: false, notes: "Closed by restock" },
+    { sku: "BRZ0103", warehouseId: "dxb", kind: "out_of_stock", qty: 0, effectiveAt: at(-70, "09:00"), active: true, notes: "White out of stock — owed units are released only through approved restock proposals" },
     { sku: "BRZ0103", warehouseId: "dxb", kind: "restock", qty: 3, effectiveAt: at(0, "08:00"), active: true, notes: "3 White units received and counted" },
     { sku: "BRZ0190", warehouseId: "dxb", kind: "out_of_stock", qty: 0, effectiveAt: atDate(restockDay, "16:00"), active: true, notes: "Black restock fully allocated to booked ledger AWBs" },
     { sku: "BRZ0190", warehouseId: "ruh", kind: "out_of_stock", qty: 0, effectiveAt: atDate(restockDay, "16:00"), active: true, notes: "Black restock fully allocated to booked ledger AWBs" },

@@ -5,6 +5,7 @@
  * It never calls a model, never fabricates scans and never changes human decisions
  * (owners, holds, evidence reviews, manual matches).
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { and, eq, inArray, ne, or } from "drizzle-orm";
 import type { DB, Executor } from "@/db/client";
 import * as s from "@/db/schema";
@@ -28,8 +29,27 @@ export interface ReconcileSummary {
   at: Date;
 }
 
-export async function reconcile(db: DB, opts: { now?: Date } = {}): Promise<ReconcileSummary> {
+const deferStore = new AsyncLocalStorage<{ pending: boolean }>();
+
+/**
+ * Run `fn` with action-level reconciles deferred to a single pass at the end — used when
+ * loading many facts at once (seed, bulk imports) so intermediate states never raise
+ * transient review cases.
+ */
+export async function withDeferredReconcile<T>(db: DB, fn: () => Promise<T>): Promise<T> {
+  const st = { pending: false };
+  const result = await deferStore.run(st, fn);
+  if (st.pending) await reconcile(db, { force: true });
+  return result;
+}
+
+export async function reconcile(db: DB, opts: { now?: Date; force?: boolean } = {}): Promise<ReconcileSummary> {
   const now = opts.now ?? new Date();
+  const st = deferStore.getStore();
+  if (st && !opts.force) {
+    st.pending = true;
+    return { parcels: 0, obligations: 0, statusChanges: 0, casesDetected: 0, casesAutoResolved: 0, at: now };
+  }
   return db.transaction(async (tx) => reconcileTx(tx, now));
 }
 
@@ -119,7 +139,13 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     if (p.matchBasis === "manual_review") continue;
     const acct = accountsById.get(p.carrierAccountId);
     if (!acct) continue;
-    const m = matchParcel({ awb: p.awb, reference: p.reference, accountStoreIds: acct.storeIds, referencePrefixes: acct.referencePrefixes }, index);
+    let m = matchParcel({ awb: p.awb, reference: p.reference, accountStoreIds: acct.storeIds, referencePrefixes: acct.referencePrefixes }, index);
+    // A parcel bound by trusted packing evidence keeps that binding until carrier or
+    // Shopify data identifies an order (a disagreement then surfaces as packing_conflict).
+    if (m.status === "unmatched" && p.matchBasis === "packing_manifest" && p.orderId) {
+      const o = ordersById.get(p.orderId);
+      m = { status: "matched", orderId: p.orderId, storeId: o?.storeId ?? p.storeId, basis: "packing_manifest", candidates: [] };
+    }
     if (p.orderId !== m.orderId || p.matchStatus !== m.status || p.matchBasis !== m.basis) {
       await db.update(s.parcels).set({ orderId: m.orderId, storeId: m.storeId ?? p.storeId, matchStatus: m.status, matchBasis: m.basis, updatedAt: now }).where(eq(s.parcels.id, p.id));
       // pieces inherit
@@ -196,7 +222,8 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
       preorder: pre ? { released: pre.reservationStatus === "released", releasedAt: pre.releasedAt } : null,
     });
 
-    const blockingOpen = openCaseRows.some((c) => c.obligationId === ob.id && blockingTypes.includes(c.type));
+    // Master+piece double listing is informational: piece-level counting already prevents double counting.
+    const blockingOpen = openCaseRows.some((c) => c.obligationId === ob.id && blockingTypes.includes(c.type) && !c.dedupeKey.startsWith("masterpiece:"));
     const st = deriveStatus({ q, eligibility: elig, blockingReviewOpen: blockingOpen, explicitHold: activeHolds.length > 0, shopify: { quantity: line.quantity, currentQuantity: line.currentQuantity, unfulfilledQuantity: line.unfulfilledQuantity } });
 
     // Deadline: sticky first eligibility, never moved later by relabeling.

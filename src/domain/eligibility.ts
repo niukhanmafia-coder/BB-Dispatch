@@ -40,6 +40,8 @@ export interface EligibilityResult {
   eligibleAt: Date | null;
 }
 
+export const OUT_OF_STOCK_REASON = "Awaiting stock (out-of-stock notice)";
+
 const CLEARED = new Set(["PAID", "PARTIALLY_REFUNDED"]);
 
 export function paymentCleared(o: EligibilityInput["order"]): boolean {
@@ -64,8 +66,8 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
   if (input.activeHolds.length) {
     for (const h of input.activeHolds) reasons.push(`Hold: ${h.reason}`);
   }
-  if (input.outOfStock) reasons.push("Out of stock (active stock notice)");
   const held = reasons.length > 0;
+  if (input.outOfStock) reasons.push(OUT_OF_STOCK_REASON);
 
   if (!paymentCleared(order)) {
     const fs = (order.financialStatus ?? "unknown").toUpperCase();

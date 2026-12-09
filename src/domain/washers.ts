@@ -36,7 +36,9 @@ export const WASHER_BUCKET_LABEL: Record<WasherBucket, string> = {
   closed: "Closed (canceled/refunded)",
 };
 
-export function washerBucket(status: ObligationStatus): WasherBucket {
+/** Owed washers with no label — whether stock is allocated or still awaited — need a release. */
+export function washerBucket(status: ObligationStatus, blockedReasons: string[] = []): WasherBucket {
+  if (status === "blocked" && blockedReasons.length > 0 && blockedReasons.every((r) => r.startsWith("Awaiting stock"))) return "release_needed";
   switch (status) {
     case "ready":
       return "release_needed";
