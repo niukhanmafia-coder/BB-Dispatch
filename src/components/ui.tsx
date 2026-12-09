@@ -168,3 +168,12 @@ export const btn = {
 };
 export const input = "block w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-ink placeholder:text-slate-400 focus:border-teal";
 export const label = "block text-xs font-medium text-slate";
+
+export function Forbidden({ what }: { what: string }) {
+  return (
+    <div role="alert" className="rounded-xl bg-white p-6 text-sm shadow-sm ring-1 ring-slate-200">
+      <h1 className="text-lg font-semibold">Not permitted</h1>
+      <p className="mt-1 text-slate">Your role cannot {what}. Ask the Logistics Lead if you need access.</p>
+    </div>
+  );
+}

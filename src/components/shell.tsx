@@ -100,7 +100,11 @@ export function Shell({ user, store, demo, sources, counts, children }: { user: 
               <FreshPill label={s.fresh.label} />
             </Link>
           ))}
-          {problem.length > 0 && <span className="ml-auto text-amber-900">⚠ {problem.length} source(s) need attention — figures may be incomplete</span>}
+          {problem.length > 0 && <span className="text-amber-900">⚠ {problem.length} source(s) need attention — figures may be incomplete</span>}
+          <form action="/search" role="search" className="ml-auto flex w-full sm:w-auto">
+            <label htmlFor="global-q" className="sr-only">Find order or AWB</label>
+            <input id="global-q" name="q" maxLength={60} placeholder="Order # or AWB" className="w-full rounded-md border border-slate-300 px-2 py-1 text-xs sm:w-44" />
+          </form>
         </div>
         <main id="main" className="mx-auto max-w-[1400px] px-4 py-6 lg:px-8">
           {children}
