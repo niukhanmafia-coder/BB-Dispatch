@@ -10,7 +10,7 @@ The app reads Shopify (ME and KSA), SMSA, GeoHaul and the warehouse records **re
 |---|---|
 | Stack | Next.js 15 (App Router), React 19, TypeScript strict, Tailwind v4, PostgreSQL 16 + Drizzle, zod |
 | Background work | A Postgres job queue (`FOR UPDATE SKIP LOCKED`) run by a separate worker process |
-| AI (optional) | Alex, a read-only assistant using the Claude API; every screen works with AI off |
+| AI (optional) | Alex, a chat assistant on Claude Sonnet (budget-capped) that reads the data, remembers earlier chats and proposes internal changes you confirm; every screen works with AI off |
 | Tests | 77 vitest tests on in-process Postgres (PGlite), covering the acceptance cases |
 
 Screenshots are in [`docs/screenshots/`](docs/screenshots). The handover note (what is simulated, source-verified or blocked) is in [`docs/HANDOVER.md`](docs/HANDOVER.md).
@@ -76,7 +76,7 @@ The demo clock is anchored to the seed time. It produces overdue, due-today, boo
 | Runs & documents | `/batches` | Today's carrier runs, packing lists, Orders CSV, Kuwait invoices (KWD, HS codes, origin China) |
 | Carrier health & sources | `/sources` | Connection status, sync runs, carrier exceptions, imports, status-code mappings |
 | Weekly review | `/weekly` | On-time handover KPIs by lane and store, causes, SOP proposals for Lead approval |
-| Alex console | `/alex` | Chat, briefs, skills (tools) and scheduled runs |
+| Alex | `/alex`, `/alex/c/[id]`, `/alex/briefs` | Chats (also in the sidebar), briefs, memory, AI spend |
 | Settings | `/admin` | Users, API tokens, carrier calendars, bundle map, SKU catalogue, audit log |
 
 The header search takes an order number or an AWB. The **All / ME / KSA** switch scopes every screen. Users limited to one store see only that store.
@@ -123,7 +123,7 @@ Copy `.env.example` to `.env`. Secrets are read only on the server: they are nev
 | Shopify | `SHOPIFY_API_VERSION`, `SHOPIFY_{ME,KSA}_SHOP_DOMAIN` plus **either** `_ACCESS_TOKEN` **or** `_CLIENT_ID` + `_CLIENT_SECRET`; `SHOPIFY_COD_APPROVED_TAG` | Scopes: `read_orders`, `read_all_orders`, `read_products` |
 | SMSA | `SMSA_{UAE,KSA}_BASE_URL`, `SMSA_{UAE,KSA}_API_KEY`, `SMSA_ENDPOINT_VERIFIED` | Coverage stays incomplete until the endpoint and scan codes are verified |
 | GeoHaul | — | Not connected until GeoHaul supplies API documentation |
-| Alex | `ANTHROPIC_API_KEY`, `ALEX_ENABLED`, `ALEX_MODEL` | Empty key → deterministic answers and briefs |
+| Alex | `ANTHROPIC_API_KEY`, `ALEX_MODEL` (Sonnet only), `ALEX_*_BUDGET_USD`, `TDAI_*` | Empty key → rule-based answers and briefs; see docs/ALEX.md |
 | Worker | `SYNC_INTERVAL_MINUTES`, `WORKER_CONCURRENCY`, `AGENT_RATE_LIMIT_PER_MINUTE` | |
 
 The connector set-up for each source is in [`docs/CONNECTORS.md`](docs/CONNECTORS.md).
@@ -141,6 +141,10 @@ npm run worker                 # separate process
 Sign in as the bootstrap admin, create the team's users under **Settings**, then clear `BOOTSTRAP_ADMIN_PASSWORD` from the environment.
 
 ---
+
+## Vercel + Supabase
+
+See [docs/DEPLOY.md](docs/DEPLOY.md): Next.js on Vercel (bom1) with Supabase Postgres through the transaction pooler; the build applies migrations, `/api/cron/tick` runs scheduled jobs.
 
 ## Docker
 
@@ -181,7 +185,7 @@ CI (`.github/workflows/ci.yml`) runs typecheck, tests, a migration drift check a
 
 ## Alex and the agent API
 
-- **Alex** (`/alex`) answers from read-only tools: queue summary, queue list, SKU summary, order, review cases, washers, weekly KPIs, AWB tracking.
+- **Alex** (`/alex`, details in docs/ALEX.md) proposes internal changes only with your Confirm, and answers from tools: queue summary, queue list, SKU summary, order, review cases, washers, weekly KPIs, AWB tracking.
   - Answers name the store, order, SKU, quantity, owner, due time, reason, a link and data freshness.
   - Briefs run at 09:30 Mon–Sat and 14:30 Mon–Fri (Gulf time).
   - SOP proposals are written for Lead approval and never applied automatically.

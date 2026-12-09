@@ -123,7 +123,7 @@ Until then, GeoHaul handover can be recorded as evidence: a manifest, or a signe
 
 ## Alex (Claude API)
 
-Optional. Set `ANTHROPIC_API_KEY` to enable AI summaries, and leave it empty to run without AI. `ALEX_MODEL` defaults to `claude-opus-5-5`. Alex calls only the read-only tools listed on the Alex console. The data it sends is minimised (see the README).
+Optional. Set `ANTHROPIC_API_KEY` to enable AI answers and briefs; leave it empty to run rule-based. Only Claude Sonnet models are accepted (`ALEX_MODEL`, default `claude-sonnet-5-5`), with monthly, daily and per-user spending caps. Alex reads through its tools and can only propose internal changes that the user confirms. The data it sends is minimised (see the README). Details: docs/ALEX.md.
 
 ## Agent API
 
