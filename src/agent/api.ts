@@ -1,0 +1,101 @@
+/**
+ * Read-only agent API (for OpenClaw or any other agent runtime).
+ *
+ *   Authorization: Bearer bbd_…   (created in Settings → Agent API tokens; only the hash is stored)
+ *
+ * A token acts with its user's role and store scope. Every endpoint is GET and returns the
+ * same minimised payloads Alex uses: no customer contact data, addresses, payment details
+ * or consignee ID values. Requests are rate-limited per token and logged without secrets.
+ */
+import { and, desc, eq, isNull } from "drizzle-orm";
+import type { DB } from "@/db/client";
+import * as s from "@/db/schema";
+import { hashToken, loadUserScope } from "@/auth/session";
+import { toActor } from "@/auth/actor";
+import { can } from "@/auth/rbac";
+import type { Actor } from "@/services/actor";
+import type { Bucket, StoreFilter } from "@/services/queries";
+import * as T from "@/alex/tools";
+
+const BUCKETS = new Set(["open", "overdue", "due_today", "due_later", "booked_no_pickup", "blocked", "on_hold", "needs_review", "carrier_exception", "preorder", "handed_over_today"]);
+const WINDOW_MS = 60_000;
+const LIMIT = Number(process.env.AGENT_RATE_LIMIT_PER_MINUTE ?? 60);
+const hits = new Map<string, number[]>();
+
+export class AgentError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+export async function authenticate(db: DB, header: string | null): Promise<{ actor: Actor; tokenId: string }> {
+  const m = /^Bearer\s+(bbd_[A-Za-z0-9_-]{20,})$/.exec(header ?? "");
+  if (!m) throw new AgentError(401, "Missing or malformed bearer token");
+  const [t] = await db.select().from(s.apiTokens).where(and(eq(s.apiTokens.tokenHash, hashToken(m[1])), isNull(s.apiTokens.revokedAt)));
+  if (!t) throw new AgentError(401, "Invalid or revoked token");
+  const user = await loadUserScope(t.userId);
+  if (!user) throw new AgentError(401, "Token user is inactive");
+  const now = Date.now();
+  const recent = (hits.get(t.id) ?? []).filter((x) => now - x < WINDOW_MS);
+  if (recent.length >= LIMIT) throw new AgentError(429, "Rate limit exceeded");
+  recent.push(now);
+  hits.set(t.id, recent);
+  if (!t.lastUsedAt || now - t.lastUsedAt.getTime() > 60_000) await db.update(s.apiTokens).set({ lastUsedAt: new Date() }).where(eq(s.apiTokens.id, t.id));
+  const actor = toActor(user);
+  if (!can(actor.role, "queue.view")) throw new AgentError(403, "Token user cannot view the queue");
+  return { actor, tokenId: t.id };
+}
+
+const store = (v: string | null): StoreFilter => (v === "me" || v === "ksa" ? v : "all");
+const limit = (v: string | null) => Math.max(1, Math.min(50, Number(v) || 20));
+
+export const ENDPOINTS = [
+  { path: "summary", description: "Queue counts per bucket, open cases, today's runs, source freshness. ?store=all|me|ksa" },
+  { path: "queue", description: "Items in a bucket. ?bucket=overdue|due_today|… &store= &sku= &limit=" },
+  { path: "skus", description: "Owed units per physical SKU (bundles expanded). ?store=" },
+  { path: "orders/{number}", description: "One order by number or AWB. ?store=me|ksa when the number exists in both stores" },
+  { path: "cases", description: "Open review cases. ?store= &type= &limit=" },
+  { path: "washers", description: "Washer recovery buckets. ?store=" },
+  { path: "weekly", description: "On-time handover KPIs and causes. ?store=" },
+  { path: "awb/{awb}", description: "Carrier scan history for one AWB" },
+  { path: "brief/latest", description: "Most recent Alex brief within the token's stores" },
+];
+
+export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchParams): Promise<unknown> {
+  const [head, arg, ...rest] = path;
+  if (rest.length) throw new AgentError(404, "Not found");
+  switch (head) {
+    case undefined:
+    case "":
+      return { name: "Baby Brezza Dispatch Control agent API", version: "v1", readOnly: true, endpoints: ENDPOINTS };
+    case "summary":
+      return T.toolQueueSummary(db, actor, store(q.get("store")));
+    case "queue": {
+      const b = q.get("bucket") ?? "open";
+      if (!BUCKETS.has(b)) throw new AgentError(400, `Unknown bucket ${b}`);
+      return T.toolListQueue(db, actor, { bucket: b as Bucket, store: store(q.get("store")), sku: q.get("sku") ?? undefined, limit: limit(q.get("limit")) });
+    }
+    case "skus":
+      return T.toolSkuSummary(db, actor, { store: store(q.get("store")) });
+    case "orders":
+      if (!arg || arg.length > 40) throw new AgentError(400, "Order number required");
+      return T.toolGetOrder(db, actor, { orderNumber: arg, store: q.get("store") === "me" || q.get("store") === "ksa" ? (q.get("store") as "me" | "ksa") : undefined });
+    case "cases":
+      return T.toolReviewCases(db, actor, { store: store(q.get("store")), type: q.get("type") ?? undefined, limit: limit(q.get("limit")) });
+    case "washers":
+      return T.toolWashers(db, actor, { store: store(q.get("store")) });
+    case "weekly":
+      return T.toolWeekly(db, actor, { store: store(q.get("store")) });
+    case "awb":
+      if (!arg || arg.length < 4 || arg.length > 40) throw new AgentError(400, "AWB required");
+      return T.toolAwb(db, actor, { awb: arg });
+    case "brief": {
+      if (arg !== "latest") throw new AgentError(404, "Not found");
+      const rows = await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(20);
+      const b = rows.find((r) => r.scopeStores.every((x) => actor.storeIds.includes(x)));
+      return b ? { generatedAt: b.generatedAt, slot: b.runSlot, mode: b.mode, stores: b.scopeStores, summary: b.summary } : { brief: null };
+    }
+    default:
+      throw new AgentError(404, "Not found");
+  }
+}

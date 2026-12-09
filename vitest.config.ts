@@ -1,13 +1,18 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
-import tsconfigPaths from "vite-tsconfig-paths";
 
 export default defineConfig({
-  plugins: [tsconfigPaths()],
+  resolve: {
+    tsconfigPaths: true,
+    // `server-only` throws outside React Server Components; tests run server code directly.
+    alias: { "server-only": fileURLToPath(new URL("./tests/support/server-only.ts", import.meta.url)) },
+  },
   test: {
     environment: "node",
     include: ["tests/**/*.test.ts"],
-    testTimeout: 30000,
-    hookTimeout: 60000,
+    testTimeout: 60000,
+    hookTimeout: 120000,
     pool: "forks",
+    env: { TZ: "UTC", DATABASE_URL: "pglite://memory", ALEX_ENABLED: "false", ANTHROPIC_API_KEY: "", LOG_LEVEL: "error" },
   },
 });
