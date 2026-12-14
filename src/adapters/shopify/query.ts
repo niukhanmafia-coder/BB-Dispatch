@@ -48,7 +48,6 @@ const orderFields = (nested: number) => /* GraphQL */ `
             currentQuantity
             unfulfilledQuantity
             requiresShipping
-            variant { id }
             originalUnitPriceSet { shopMoney { amount currencyCode } }
             sellingPlan { name }
             customAttributes { key value }

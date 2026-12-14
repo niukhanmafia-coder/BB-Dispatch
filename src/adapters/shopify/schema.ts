@@ -12,7 +12,8 @@ export const rawLineItem = z.object({
   currentQuantity: z.number().int(),
   unfulfilledQuantity: z.number().int(),
   requiresShipping: z.boolean(),
-  variant: z.object({ id: z.string() }).nullable(),
+  /** No longer requested (LineItem.variant needs read_products); kept optional for old fixtures. */
+  variant: z.object({ id: z.string() }).nullable().optional(),
   originalUnitPriceSet: money.nullable().optional(),
   sellingPlan: z.object({ name: z.string() }).nullable().optional(),
   customAttributes: z.array(attr).default([]),
