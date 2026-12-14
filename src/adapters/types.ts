@@ -79,14 +79,52 @@ export interface OrdersPage {
   hasNextPage: boolean;
   rejected: { id: string; reason: string }[];
   throttle?: { available: number; restoreRate: number };
+  /** Page size the adapter suggests for the next page (from the measured query cost). */
+  suggestedPageSize?: number;
+  /**
+   * The run's time ran out part-way through the page (e.g. while re-reading large orders):
+   * `orders`/`rejected` hold what was read, `nextCursor` points just after the last of them.
+   * The caller saves them and stops; the next run continues from `nextCursor`.
+   */
+  budgetExhausted?: boolean;
+}
+
+export interface FetchOrdersArgs {
+  /** Orders updated at or after this time (null: no time filter). */
+  updatedSince: Date | null;
+  /** Only orders that are still open and not fully fulfilled, of any age. */
+  openUnfulfilled?: boolean;
+  cursor: string | null;
+  pageSize: number;
+  /** Epoch ms by which the call must be finished (run time budget); see SyncBudgetError. */
+  deadline?: number;
+}
+
+export interface CallOptions {
+  /** Epoch ms by which the call must be over (run time budget); see SyncBudgetError. */
+  deadline?: number;
 }
 
 export interface ShopifySource {
   readonly storeId: string;
   readonly mode: "live" | "demo";
-  checkConnection(): Promise<ConnectionCheck>;
-  /** Orders updated at or after `updatedSince`, ascending by updatedAt. */
-  fetchOrdersPage(args: { updatedSince: Date | null; cursor: string | null; pageSize: number }): Promise<OrdersPage>;
+  /** Throws SyncBudgetError (not a failed check) when the deadline leaves no time for it. */
+  checkConnection(opts?: CallOptions): Promise<ConnectionCheck>;
+  /** Orders matching the filters, ascending by updatedAt. */
+  fetchOrdersPage(args: FetchOrdersArgs): Promise<OrdersPage>;
+  /**
+   * Re-read one order by its Shopify GID with the largest nested page sizes (orders that
+   * were rejected or incomplete in a list page). `order: null` = not found.
+   */
+  fetchOrder?(id: string, opts?: CallOptions): Promise<{ order: NormalizedOrder | null; rejected?: string }>;
+}
+
+/** The saved page cursor is no longer accepted by the source: restart that step from the beginning. */
+export class InvalidCursorError extends Error {
+  constructor(message = "The saved page cursor is no longer valid") {
+    super(message);
+    this.name = "InvalidCursorError";
+  }
 }
 
 export interface NormalizedEvent {
@@ -118,7 +156,8 @@ export interface NormalizedShipment {
 export interface TrackResult {
   shipments: NormalizedShipment[];
   notFound: string[];
-  errors: { awb: string; error: string }[];
+  /** `transient`: the call itself failed (network/HTTP) — ask again soon; otherwise the item was unreadable. */
+  errors: { awb: string; error: string; transient?: boolean }[];
 }
 
 export interface CarrierSource {
@@ -127,8 +166,10 @@ export interface CarrierSource {
   readonly carrier: "smsa" | "geohaul";
   readonly mode: "live" | "demo";
   readonly capabilities: { trackByAwb: boolean; listByDate: boolean; trackByReference: boolean };
-  checkConnection(): Promise<ConnectionCheck>;
-  trackAwbs(awbs: string[]): Promise<TrackResult>;
+  /** Throws SyncBudgetError (not a failed check) when the deadline leaves no time for it. */
+  checkConnection(opts?: CallOptions): Promise<ConnectionCheck>;
+  /** `deadline` (epoch ms): finish within the run's time budget (see SyncBudgetError). */
+  trackAwbs(awbs: string[], opts?: { deadline?: number }): Promise<TrackResult>;
   listShipments?(args: { since: Date; cursor: string | null }): Promise<{ shipments: NormalizedShipment[]; nextCursor: string | null }>;
 }
 

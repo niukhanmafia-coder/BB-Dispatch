@@ -35,6 +35,8 @@ export interface TokenCallOptions {
   maxRetries?: number;
   redirect?: RequestRedirect;
   now?: () => number;
+  /** Epoch ms by which the call must be over (a sync run's time budget); see httpJson. */
+  deadline?: number;
 }
 
 const REFRESH_BEFORE_MS = 300_000;
@@ -66,6 +68,7 @@ export async function requestShopifyToken(creds: ShopifyCreds, opts: TokenCallOp
     maxRetries: opts.maxRetries ?? 2,
     ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
     ...(opts.redirect ? { redirect: opts.redirect } : {}),
+    ...(opts.deadline != null ? { deadline: opts.deadline } : {}),
   });
   if (!data?.access_token) throw new SourceHttpError("Token endpoint returned no access_token", null, false);
   return { token: data.access_token, expiresInS: data.expires_in ?? 3600, scopes: data.scope !== undefined ? parseScopes(data.scope) : null };

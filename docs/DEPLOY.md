@@ -23,7 +23,10 @@ plan and Vercel cannot reach it.
 |---|---|---|
 | `DATABASE_URL` | the pooler URI above | **secret** — mark Sensitive |
 | `DEMO_PASSWORD` | 12+ characters | **secret**; password for the demo accounts |
-| `CRON_SECRET` | 16+ random characters | **secret**; Vercel Cron sends it to `/api/cron/tick` |
+| `CRON_SECRET` | 16+ random characters | **secret**; Vercel Cron sends it to `/api/cron/tick`. Add the same value as a **GitHub Actions repository secret** for the 15-minute sync (§3) |
+| `SYNC_TIME_BUDGET_MS` | default `40000` | optional; how long one sync run may work (clamped 5 000–50 000). Keeps every run inside Vercel's 60 s function limit; unfinished work continues on the next run |
+| `SYNC_INITIAL_DAYS` | default `90` | optional; the first Shopify import reads orders updated in this many days (1–730), **plus every open order that is not fully fulfilled, of any age** |
+| `SYNC_INTERVAL_MINUTES` | default `15` | optional; how often a full sync is queued (match the scheduler) |
 | `ANTHROPIC_API_KEY` | your key | **secret**; optional — without it Alex is rule-based |
 | `DEMO_MODE` | `true` | already set |
 | `ALLOW_DEMO_IN_PRODUCTION` | `true` | already set; demo data is synthetic and labelled |
@@ -118,17 +121,82 @@ Outside demo mode only admins can run it and no flag is needed.
 ## 3. Scheduled work
 
 `vercel.json` runs `/api/cron/tick?daily=1` once a day (06:00 UTC, 10:00 GST): source
-sync, the morning brief, SOP insights and housekeeping. Vercel Hobby allows one run per
-day. For syncs every 15–30 minutes (needed once live sources are connected), call
-`GET /api/cron/tick` with `Authorization: Bearer $CRON_SECRET` from any scheduler
-(Vercel Pro cron, Supabase `pg_cron` + `pg_net`, or GitHub Actions), or run the
-long-lived worker (`npm run worker`) on a small server.
+sync, the morning brief, SOP insights and housekeeping. Vercel Hobby allows only one cron
+run per day, so the **15-minute sync runs from GitHub Actions**:
+`.github/workflows/sync.yml` calls `GET https://bb-dispatch.vercel.app/api/cron/tick` with
+`Authorization: Bearer $CRON_SECRET` every 15 minutes (and on demand: Actions → "Sync
+(every 15 minutes)" → Run workflow).
+
+- **Setup:** GitHub → the repository → Settings → Secrets and variables → Actions → New
+  repository secret → name `CRON_SECRET`, value = the same `CRON_SECRET` as in Vercel
+  (Production). Without it the workflow does nothing and says so in a notice.
+- The workflow never prints the secret. A wrong secret fails the run with `401`.
+- GitHub can delay scheduled runs by some minutes at busy times; the next run catches up.
+- **GitHub turns off scheduled workflows in a public repository after 60 days without
+  any repository activity** (no commits). The 15-minute sync then quietly falls back to
+  Vercel's once-a-day cron and the stores show **Stale** on Carriers & data sources. If
+  that happens: GitHub → Actions → "Sync (every 15 minutes)" → **Enable workflow** (GitHub
+  also emails the repository owner before it disables it). Making the repository private
+  avoids this. The run log shows the tick's reply, which only ever contains job names and
+  counts — never secrets or customer data.
+- Other schedulers work the same way (Vercel Pro cron, Supabase `pg_cron` + `pg_net`), or
+  run the long-lived worker (`npm run worker`) on a small server.
+
+**Time limits.** One tick works for at most ~50 s (the function limit is 60 s): Shopify ME,
+then Shopify KSA, then the carriers, each with a fair share of the time, then one
+reconcile. Every call to Shopify or SMSA (including the token and connection check) is cut
+to the time left, and no retry starts that could not finish in time. A source that runs
+out of time saves its place (the Shopify page cursor, the date window, the counts and the
+page size that worked are stored on the source connection) and the **next tick continues
+from there** — it never starts again from the beginning. Sources not reached in a tick are
+skipped with a note. While a Shopify import is part-way through, every tick continues it,
+not only once per `SYNC_INTERVAL_MINUTES`. A job that cannot finish in the time left (e.g.
+the AI morning brief) is not started; it runs first on the next tick. Only one sync of a
+source runs at a time (a second one — a button press during a tick — is skipped).
+
+SMSA tracking works in **rounds**: every parcel still to track is asked once per round,
+least recently checked first; a round may take several ticks and then completes (the
+source's "Last success" moves), and the next round starts.
+
+**First import.** A store with no completed sync imports (a) **first** every open order that
+is not fully fulfilled, of any age — what dispatch needs now — and then (b) every order
+updated in the last `SYNC_INITIAL_DAYS` days (default 90), using these Shopify order
+searches: `status:open -fulfillment_status:fulfilled` and `updated_at:>='<date>'`. On a
+large store this takes several ticks; Carriers & data sources shows "Importing … N orders
+so far — continuing on the next sync" until the store shows **Live** with a recent "Last
+success". Coverage then reads "orders from <date>, plus all open unfulfilled orders". Older
+history can still be added with the Orders CSV import.
+
+An order that cannot be read completely (a schema change, or more than 50 line items or
+fulfillment lines) does not stop the import: it is saved as far as it was read, put on the
+source's **re-read list**, re-read on its own on the next syncs, and listed on Carriers &
+data sources ("N order(s) could not be read completely …"); the store shows **Coverage
+incomplete** until the list is empty. Check those orders in Shopify.
 
 ## 4. Going live
 
 Set `DEMO_MODE=false`, remove `ALLOW_DEMO_IN_PRODUCTION`, use a fresh database, set
 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` and run `npm run db:seed -- --live`
-once, then add the read-only Shopify and carrier credentials (see docs/CONNECTORS.md).
+once (the Vercel build does this on an empty live database), then add the read-only
+Shopify and carrier credentials (see docs/CONNECTORS.md). Then, in this order:
+
+1. **First sign-in.** Open https://bb-dispatch.vercel.app and sign in as
+   `BOOTSTRAP_ADMIN_EMAIL` with `BOOTSTRAP_ADMIN_PASSWORD`. Change the password if asked.
+2. **Remove `BOOTSTRAP_ADMIN_PASSWORD`** from Vercel (Settings → Environment Variables)
+   and redeploy. It is only needed for the very first sign-in.
+3. **Turn on the 15-minute sync.** Add `CRON_SECRET` (same value as in Vercel) as a GitHub
+   Actions repository secret (§3). Check Actions → "Sync (every 15 minutes)" → Run
+   workflow: it should finish green with `{"ok":true,…}`.
+4. **First sync.** Open **Carriers & data sources**. Every source whose credentials are set
+   on the server has a **Sync now** button (also while it still says "Not connected").
+   Press **Sync now** for Shopify ME and Shopify KSA, then SMSA UAE and SMSA KSA. Each press
+   works for about 35 seconds and reports what it did; open unfulfilled orders come in
+   first. While a store's first import is still running the button says **Continue sync**
+   — press it again (or let the 15-minute sync carry on) until each source shows **Live**
+   with a recent "Last success" (the press itself reports "Up to date").
+5. **Create the team.** Settings → Users: create the **Logistics** user(s) and the
+   **Operations Specialist** (stores ME + KSA). Give each their own sign-in; never share
+   the admin account.
 
 ## 5. Connecting ALEX (OpenClaw) — order processing
 

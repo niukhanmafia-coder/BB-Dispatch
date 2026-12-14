@@ -14,8 +14,8 @@
  */
 import { z } from "zod";
 import { parseSourceTimestamp } from "@/domain/time";
-import { httpJson, SourceHttpError, type FetchLike } from "../http";
-import type { CarrierSource, ConnectionCheck, NormalizedShipment, TrackResult } from "../types";
+import { budgetedHttpOptions, httpJson, SourceHttpError, SyncBudgetError, type FetchLike } from "../http";
+import type { CallOptions, CarrierSource, ConnectionCheck, NormalizedShipment, TrackResult } from "../types";
 
 export const smsaScan = z.object({
   ScanType: z.string().nullable().optional(),
@@ -101,19 +101,21 @@ export class SmsaSource implements CarrierSource {
     return { apikey: this.cfg.apiKey };
   }
 
-  async checkConnection(): Promise<ConnectionCheck> {
+  async checkConnection(opts: CallOptions = {}): Promise<ConnectionCheck> {
     const notes = [
       "SMSA tracking only: no account-level shipment list endpoint is known, so AWBs are discovered from Shopify tracking numbers, packing manifests and the ledger.",
       "Master/piece AWB tracking granularity is unconfirmed.",
     ];
     if (!this.cfg.endpointVerified) notes.unshift("Endpoint not verified against an official SMSA document.");
     try {
+      const limits = budgetedHttpOptions(opts.deadline);
       const res = await httpJson<unknown>({
         url: `${this.cfg.baseUrl}/api/track/statuslookup`,
         headers: this.headers(),
         fetchImpl: this.cfg.fetchImpl,
         sleep: this.cfg.sleep,
-        maxRetries: 2,
+        ...limits,
+        maxRetries: Math.min(2, limits.maxRetries ?? 2),
       });
       const ok = Array.isArray(res.data);
       return {
@@ -125,6 +127,8 @@ export class SmsaSource implements CarrierSource {
         error: ok ? undefined : "Status lookup returned an unexpected shape",
       };
     } catch (e) {
+      // Out of time is not a failed check: the run stops and the next one continues.
+      if (e instanceof SyncBudgetError) throw e;
       const msg = e instanceof SourceHttpError && e.status === 401 ? "Unauthorized — check the API key and that it belongs to this environment (sandbox vs production)" : e instanceof Error ? e.message : String(e);
       return { ok: false, status: "error", coverageNotes: notes, endpointVerified: this.cfg.endpointVerified, error: msg };
     }
@@ -136,11 +140,19 @@ export class SmsaSource implements CarrierSource {
     return list.map((c) => ({ code: c.Code, description: c.ScanDescEN ?? "" }));
   }
 
-  async trackAwbs(awbs: string[]): Promise<TrackResult> {
+  async trackAwbs(awbs: string[], opts: { deadline?: number } = {}): Promise<TrackResult> {
     const out: TrackResult = { shipments: [], notFound: [], errors: [] };
     const size = this.cfg.batchSize ?? 50;
     for (let i = 0; i < awbs.length; i += size) {
       const batch = awbs.slice(i, i + size);
+      let limits: ReturnType<typeof budgetedHttpOptions>;
+      try {
+        limits = budgetedHttpOptions(opts.deadline);
+      } catch (e) {
+        // Out of time: return what was read; the caller leaves the rest for the next run.
+        if (i === 0) throw e;
+        return out;
+      }
       try {
         const res = await httpJson<unknown>({
           url: `${this.cfg.baseUrl}/api/track/bulk/`,
@@ -149,20 +161,24 @@ export class SmsaSource implements CarrierSource {
           body: batch,
           fetchImpl: this.cfg.fetchImpl,
           sleep: this.cfg.sleep,
+          ...limits,
           onRetry: () => {
             this.retries++;
           },
         });
         const arr = z.array(z.unknown()).safeParse(res.data);
         if (!arr.success) {
-          for (const a of batch) out.errors.push({ awb: a, error: "Bulk response was not a list" });
+          for (const a of batch) out.errors.push({ awb: a, error: "Bulk response was not a list", transient: true });
           continue;
         }
         const seen = new Set<string>();
         for (const item of arr.data) {
           const p = smsaShipment.safeParse(item);
           if (!p.success) {
-            out.errors.push({ awb: String((item as { AWB?: string })?.AWB ?? "?"), error: `Schema: ${p.error.issues[0]?.message}` });
+            const awb = (item as { AWB?: unknown })?.AWB;
+            // Recorded once, as an error — never also as "not returned by the carrier".
+            if (typeof awb === "string") seen.add(awb);
+            out.errors.push({ awb: typeof awb === "string" ? awb : "?", error: `Schema: ${p.error.issues[0]?.message}` });
             continue;
           }
           seen.add(p.data.AWB);
@@ -170,8 +186,13 @@ export class SmsaSource implements CarrierSource {
         }
         for (const a of batch) if (!seen.has(a)) out.notFound.push(a);
       } catch (e) {
+        // Out of time mid-call: return what was read; the rest waits for the next run.
+        if (e instanceof SyncBudgetError) {
+          if (i === 0) throw e;
+          return out;
+        }
         // A failed call is NOT evidence of anything: record the error, keep prior state.
-        for (const a of batch) out.errors.push({ awb: a, error: e instanceof Error ? e.message : String(e) });
+        for (const a of batch) out.errors.push({ awb: a, error: e instanceof Error ? e.message : String(e), transient: true });
       }
     }
     return out;

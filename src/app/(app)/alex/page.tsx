@@ -10,6 +10,9 @@ import { AlexChat } from "@/components/alex-chat";
 import { Forbidden, btn } from "@/components/ui";
 
 export const metadata = { title: "Ask Alex" };
+// Server actions from this page (Alex chat, confirming an Alex action such as "Retry source
+// sync" — a time-budgeted sync of ~35 s — or generating a brief) run in this page's function.
+export const maxDuration = 60;
 
 export default async function NewChatPage({ searchParams }: { searchParams: Promise<Record<string, string | undefined>> }) {
   const sp = await searchParams;

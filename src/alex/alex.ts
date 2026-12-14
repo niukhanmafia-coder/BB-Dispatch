@@ -56,9 +56,14 @@ export function alexStatus() {
   return { aiEnabled: c.enabled, model: c.enabled ? c.model : null, reason: c.enabled ? null : process.env.ALEX_ENABLED === "false" ? "Disabled by ALEX_ENABLED=false" : !c.key ? "No ANTHROPIC_API_KEY configured" : "AI is off with the embedded demo database (DEMO_EMBEDDED_DB)" };
 }
 
-function client(key: string) {
-  return new Anthropic({ apiKey: key, timeout: 90_000, maxRetries: 2 });
+function client(key: string, limits: { timeout?: number; maxRetries?: number } = {}) {
+  return new Anthropic({ apiKey: key, timeout: limits.timeout ?? 90_000, maxRetries: limits.maxRetries ?? 2 });
 }
+
+/** Time kept back after a deadline-bound AI call for saving its result. */
+const AI_SAVE_RESERVE_MS = 5_000;
+/** Least time worth starting a deadline-bound AI call with. */
+const AI_MIN_CALL_MS = 10_000;
 
 function textOf(msg: { content: { type: string; text?: string }[]; stop_reason?: string | null }) {
   const text = msg.content.filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n").trim();
@@ -399,7 +404,11 @@ export function deterministicBriefText(p: Awaited<ReturnType<typeof briefPayload
   return out.join("\n");
 }
 
-export async function generateBrief(db: DB, actor: Actor, opts: { slot: "09:30" | "14:30" | "adhoc" | string; store: StoreFilter }) {
+/**
+ * `deadline` (epoch ms, serverless tick): the AI call is cut to the time left (no retries);
+ * with too little time the rule-based brief is saved instead, so the job always finishes.
+ */
+export async function generateBrief(db: DB, actor: Actor, opts: { slot: "09:30" | "14:30" | "adhoc" | string; store: StoreFilter; deadline?: number }) {
   requireCan(actor, "alex.use");
   const payload = await briefPayload(db, actor, opts.store);
   const fallback = deterministicBriefText(payload);
@@ -409,9 +418,11 @@ export async function generateBrief(db: DB, actor: Actor, opts: { slot: "09:30" 
   let error: string | null = cfg.enabled ? null : alexStatus().reason;
   const budget = cfg.enabled ? await budgetStatus(db, null) : null;
   if (budget?.blocked) error = budget.blocked;
-  if (cfg.enabled && cfg.key && !budget?.blocked) {
+  const aiLeft = opts.deadline != null ? opts.deadline - Date.now() - AI_SAVE_RESERVE_MS : Infinity;
+  if (cfg.enabled && cfg.key && !budget?.blocked && aiLeft < AI_MIN_CALL_MS) error = "Not enough time left in this run for the AI summary; the rule-based brief was saved";
+  if (cfg.enabled && cfg.key && !budget?.blocked && aiLeft >= AI_MIN_CALL_MS) {
     try {
-      const msg = await client(cfg.key).messages.create({
+      const msg = await client(cfg.key, Number.isFinite(aiLeft) ? { timeout: Math.min(90_000, aiLeft), maxRetries: 0 } : {}).messages.create({
         model: cfg.model,
         max_tokens: 2500,
         thinking: { type: "adaptive" },

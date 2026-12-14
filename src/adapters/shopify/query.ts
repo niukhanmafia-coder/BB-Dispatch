@@ -3,7 +3,18 @@
  * (Order, LineItem, Refund/RefundLineItem, Fulfillment, AppInstallation). Customer name,
  * email and full address are not requested; address1/phone are read only to compute a
  * "shipping details present" boolean and are never stored.
+ *
+ * Query cost (./cost.ts): the list query asks for at most LIST_NESTED lines/refund lines/
+ * fulfillment lines per order so a page of several orders stays under Shopify's 1,000-point
+ * single-query limit. An order with more than that is re-read on its own with ORDER_QUERY
+ * (up to FULL_NESTED each), so nothing is cut short in the common case.
+ *
+ * The list query reads `edges { cursor node }` (not `nodes`) so a page can be saved up to
+ * any order inside it: when the run's time runs out while re-reading large orders, the
+ * orders read so far are kept and the next run continues from the last one's cursor.
  */
+import { estimateQueryCost, maxPageSizeFor, SHOPIFY_SINGLE_QUERY_LIMIT } from "./cost";
+
 export const IDENTITY_QUERY = /* GraphQL */ `
   query Identity {
     shop { name myshopifyDomain currencyCode ianaTimezone }
@@ -11,11 +22,7 @@ export const IDENTITY_QUERY = /* GraphQL */ `
   }
 `;
 
-export const ORDERS_QUERY = /* GraphQL */ `
-  query Orders($first: Int!, $after: String, $query: String) {
-    orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
+const orderFields = (nested: number) => /* GraphQL */ `
         id
         name
         createdAt
@@ -31,7 +38,7 @@ export const ORDERS_QUERY = /* GraphQL */ `
         customAttributes { key value }
         shippingAddress { countryCodeV2 city address1 phone }
         transactions { kind status processedAt }
-        lineItems(first: 50) {
+        lineItems(first: ${nested}) {
           pageInfo { hasNextPage }
           nodes {
             id
@@ -50,16 +57,60 @@ export const ORDERS_QUERY = /* GraphQL */ `
         }
         refunds {
           createdAt
-          refundLineItems(first: 50) { nodes { quantity restockType lineItem { id } } }
+          refundLineItems(first: ${nested}) { pageInfo { hasNextPage } nodes { quantity restockType lineItem { id } } }
         }
         fulfillments {
           id
           status
           createdAt
           trackingInfo { company number }
-          fulfillmentLineItems(first: 50) { nodes { quantity lineItem { id } } }
+          fulfillmentLineItems(first: ${nested}) { pageInfo { hasNextPage } nodes { quantity lineItem { id } } }
         }
+`;
+
+/** Nested page size in the list query, and in the single-order re-read. */
+export const LIST_NESTED = 10;
+export const FULL_NESTED = 50;
+
+export const ORDERS_QUERY = /* GraphQL */ `
+  query Orders($first: Int!, $after: String, $query: String) {
+    orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT) {
+      pageInfo { hasNextPage endCursor }
+      edges {
+        cursor
+        node {${orderFields(LIST_NESTED)}        }
       }
     }
   }
 `;
+
+export const ORDER_QUERY = /* GraphQL */ `
+  query Order($id: ID!) {
+    order(id: $id) {${orderFields(FULL_NESTED)}    }
+  }
+`;
+
+/** Keep a margin under the hard limit: Shopify may price some fields above the defaults. */
+export const COST_TARGET = Math.floor(SHOPIFY_SINGLE_QUERY_LIMIT * 0.95);
+/** Largest list page whose conservative cost estimate stays under COST_TARGET. */
+export const ORDERS_PAGE_SIZE = maxPageSizeFor(ORDERS_QUERY, "first", COST_TARGET);
+/** Hard cap for the adaptive page size (when Shopify reports a lower real cost). */
+export const ORDERS_PAGE_SIZE_MAX = 50;
+export const ORDER_QUERY_COST = estimateQueryCost(ORDER_QUERY);
+
+/**
+ * Shopify order search strings (https://shopify.dev/docs/api/usage/search-syntax and the
+ * `query` argument of the Admin GraphQL `orders` query):
+ *  - time window:      updated_at:>='2026-09-15T06:00:00.000Z'   (dates must be quoted)
+ *  - open unfulfilled: status:open -fulfillment_status:fulfilled  (any age; "-" = NOT)
+ * The negation keeps every open order that is not fully fulfilled (unfulfilled, partial,
+ * scheduled, on hold, in progress, request declined …), so none is missed.
+ */
+export const OPEN_UNFULFILLED_SEARCH = "status:open -fulfillment_status:fulfilled";
+
+export function buildOrdersSearch(args: { updatedSince: Date | null; openUnfulfilled?: boolean }): string | null {
+  const parts: string[] = [];
+  if (args.updatedSince) parts.push(`updated_at:>='${args.updatedSince.toISOString()}'`);
+  if (args.openUnfulfilled) parts.push(OPEN_UNFULFILLED_SEARCH);
+  return parts.length ? parts.join(" ") : null;
+}

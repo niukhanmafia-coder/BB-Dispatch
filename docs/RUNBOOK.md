@@ -4,7 +4,7 @@
 
 | Time | What happens | Who |
 |---|---|---|
-| Every `SYNC_INTERVAL_MINUTES` (default 30) | Worker syncs every configured source, then reconciles | automatic |
+| Every 15 minutes (`SYNC_INTERVAL_MINUTES`, GitHub Actions → `/api/cron/tick`) | Syncs Shopify ME, Shopify KSA, then carriers within ~50 s, then reconciles; unfinished work continues on the next tick | automatic |
 | 09:30 Mon–Sat | Morning brief: overdue, due today, 10:00 run, booked/no pickup, washers, stale sources | Alex → Dispatch, Lead |
 | 10:00 Mon–Sat | SMSA run. Pack and book from **Queue → Due today / Overdue**; print the packing list from **Runs & documents** | Warehouse, Dispatch |
 | 14:30 Mon–Fri | Afternoon brief: what will miss the 15:00 run / 16:00 cutoff | Alex |
@@ -20,7 +20,7 @@
 1. Open **Carrier health & sources**. The latest sync run shows the error and the record counts.
 2. Auth errors (401/403) are not retried. Check the credentials in the server environment.
 3. Throttling and 5xx errors are retried automatically. A failed run never advances the watermark, so nothing is skipped.
-4. **Retry** (Lead/Admin) queues a new run.
+4. **Sync now** (Lead/Admin) runs the source at once for up to ~35 s. If it says "continuing on the next sync", press the button again (it says **Continue sync** while a Shopify import is part-way) or leave it to the 15-minute schedule — it picks up where it stopped. Orders listed as "could not be read completely" are re-read on their own; check them in Shopify if they stay listed.
 5. Until the source recovers, the header warns that figures may be incomplete. Treat counts as a lower bound.
 
 **Booked, no pickup**

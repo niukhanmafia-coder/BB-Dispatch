@@ -14,6 +14,9 @@ import { Forbidden, btn } from "@/components/ui";
 import { toTurns } from "../../turns";
 
 export const metadata = { title: "Alex" };
+// Server actions from this page (Alex chat, confirming an Alex action such as "Retry source
+// sync" — a time-budgeted sync of ~35 s — or generating a brief) run in this page's function.
+export const maxDuration = 60;
 
 export default async function ConversationPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | undefined>> }) {
   const [{ id }, sp] = await Promise.all([params, searchParams]);

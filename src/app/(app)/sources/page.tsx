@@ -7,11 +7,14 @@ import * as act from "@/app/actions";
 import { ActionForm } from "@/components/action-form";
 import { LiveCredentialsPanel } from "@/components/live-credentials";
 import { liveCheckAvailability } from "@/services/credential-check";
+import { syncNowButton, syncProgressText } from "@/services/sync";
+import { configuredSecrets } from "@/lib/env";
 import { Badge, Card, Empty, FreshPill, PageHeader, Time, btn, cx, input, label, tbl } from "@/components/ui";
 
 export const metadata = { title: "Sources & carrier health" };
 // The admin "Check live credentials" action runs in this page's function (four parallel
-// checks, each capped at ~20 s).
+// checks, each capped at ~20 s), and so does "Sync now" (time-budgeted to ~35 s, then a
+// reconcile; an unfinished import continues on the next sync).
 export const maxDuration = 60;
 
 const STATUSES = ["label_created", "picked_up", "in_transit", "out_for_delivery", "delivered", "delivery_failed", "returned", "exception", "notification", "unknown"];
@@ -32,6 +35,8 @@ export default async function SourcesPage() {
   const d = await sourcesDetail(getDb());
   const perm = (p: Parameters<typeof can>[1]) => can(user.role, p);
   const liveGate = liveCheckAvailability();
+  // Names only (which sources have credentials on the server) — never values.
+  const secrets = configuredSecrets();
 
   return (
     <div className="space-y-6">
@@ -49,10 +54,15 @@ export default async function SourcesPage() {
                   <td className={tbl.td}><FreshPill label={c.fresh.label} title={c.lastError ?? undefined} /></td>
                   <td className={cx(tbl.td, "text-xs text-ink-3")}>{age(c.fresh.ageMinutes)}<div className="text-muted"><Time d={c.lastSuccessAt} /></div></td>
                   <td className={cx(tbl.td, "text-xs text-ink-3")}>{c.oldestCoveredAt ? <>from <Time d={c.oldestCoveredAt} withDate /></> : "—"}{c.completedWatermark && <div className="text-muted">watermark <Time d={c.completedWatermark} /></div>}</td>
-                  <td className={cx(tbl.td, "max-w-xs text-xs text-muted")}>{c.lastError && <div className="text-[#a1231f]">{c.lastError}</div>}{c.coverageNotes}</td>
+                  <td className={cx(tbl.td, "max-w-xs text-xs text-muted")}>
+                    {syncProgressText(c) && <div className="font-medium text-[#8a5300]">{syncProgressText(c)}</div>}
+                    {!syncProgressText(c) && c.status === "not_connected" && syncNowButton(c, secrets) && <div className="text-ink-3">Credentials are set on the server. Not synced yet — {perm("sync.retry") ? "press Sync now." : "ask an admin to press Sync now."}</div>}
+                    {c.lastError && <div className="text-[#a1231f]">Last error: {c.lastError}</div>}
+                    {c.coverageNotes && <div className="whitespace-pre-line">{c.coverageNotes}</div>}
+                  </td>
                   <td className={cx(tbl.td, "text-right")}>
-                    {perm("sync.retry") && c.kind !== "warehouse" && c.status !== "not_connected" && (
-                      <ActionForm action={act.retrySourceAction} submit="Retry" submitClassName={btn.small}><input type="hidden" name="connectionId" value={c.id} /></ActionForm>
+                    {perm("sync.retry") && syncNowButton(c, secrets) && (
+                      <ActionForm action={act.retrySourceAction} submit={syncNowButton(c, secrets)!.label} submitClassName={btn.small}><input type="hidden" name="connectionId" value={c.id} /></ActionForm>
                     )}
                   </td>
                 </tr>
@@ -60,7 +70,7 @@ export default async function SourcesPage() {
             </tbody>
           </table>
         </div>
-        <p className="border-t border-line-2 px-5 py-3 text-xs text-muted">“Not connected” means no credentials are configured on the server. Credentials live only in server environment variables — never in this UI.</p>
+        <p className="border-t border-line-2 px-5 py-3 text-xs text-muted">“Not connected” means the source has not synced yet or has no credentials on the server. Credentials live only in server environment variables — never in this UI. Each sync runs for up to about 35 seconds and saves its progress; a large first import continues on the next sync (every 15 minutes, or press “Continue sync”).</p>
       </Card>
 
       {perm("admin.credentials") && (

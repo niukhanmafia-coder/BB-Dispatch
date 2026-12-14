@@ -83,6 +83,16 @@ Screenshots of every screen, at desktop and phone width, are in `docs/screenshot
 
 ## What is needed to go live
 
+### 0. Going live on Vercel (first day)
+
+Full steps: docs/DEPLOY.md §3–§4. In short:
+
+1. **First sign-in** as the bootstrap admin (`BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD`).
+2. **Remove `BOOTSTRAP_ADMIN_PASSWORD`** from Vercel and redeploy.
+3. **15-minute sync:** add `CRON_SECRET` (the same value as in Vercel) as a GitHub Actions repository secret (Settings → Secrets and variables → Actions). `.github/workflows/sync.yml` then calls `/api/cron/tick` every 15 minutes; Vercel Hobby's own cron only runs once a day. GitHub turns this schedule off in a public repository after 60 days without commits — if the stores show **Stale**, open Actions → "Sync (every 15 minutes)" → **Enable workflow** (or make the repository private).
+4. **Carriers & data sources → Sync now** for Shopify ME, Shopify KSA, SMSA UAE and SMSA KSA. The first Shopify import reads every open unfulfilled order of any age first, then the last 90 days (`SYNC_INITIAL_DAYS`). It saves its place every page, so a large store takes several presses or ticks: the button says **Continue sync** and the row shows "Importing … N orders so far" until each source shows **Live** with a recent "Last success". Orders that could not be read completely are listed on the row and re-read on their own.
+5. **Create the Logistics and Operations Specialist users** in Settings → Users (stores ME + KSA).
+
 ### 1. Shopify, per store
 
 - A custom-app Admin API access token, **or** the client ID and secret of a Dev Dashboard app installed on the store.

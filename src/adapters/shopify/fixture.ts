@@ -3,7 +3,7 @@
  * validation and normalizer as the live adapter, so demo data exercises the real path.
  */
 import { SourceHttpError } from "../http";
-import type { ConnectionCheck, OrdersPage, ShopifySource } from "../types";
+import type { ConnectionCheck, FetchOrdersArgs, NormalizedOrder, OrdersPage, ShopifySource } from "../types";
 import { normalizeShopifyOrder, type ShopifyNormalizeConfig } from "./normalize";
 import { rawOrder } from "./schema";
 
@@ -36,7 +36,15 @@ export class FixtureShopifySource implements ShopifySource {
     };
   }
 
-  async fetchOrdersPage(args: { updatedSince: Date | null; cursor: string | null; pageSize: number }): Promise<OrdersPage> {
+  async fetchOrder(id: string): Promise<{ order: NormalizedOrder | null; rejected?: string }> {
+    const n = this.nodes.find((x) => (x as { id?: string }).id === id);
+    if (!n) return { order: null };
+    const r = rawOrder.safeParse(this.failMode === "schema" ? { ...(n as object), lineItems: undefined } : n);
+    if (!r.success) return { order: null, rejected: r.error.issues[0]?.message ?? "schema" };
+    return { order: normalizeShopifyOrder(r.data, this.normalize) };
+  }
+
+  async fetchOrdersPage(args: FetchOrdersArgs): Promise<OrdersPage> {
     this.calls++;
     if (this.failMode && this.calls > this.failAfterPages) {
       if (this.failMode === "throttle") throw new SourceHttpError("HTTP 429 after 5 attempt(s) (demo throttle)", 429, true);
@@ -46,6 +54,11 @@ export class FixtureShopifySource implements ShopifySource {
       .filter((n) => {
         const u = new Date((n as { updatedAt: string }).updatedAt);
         if (args.updatedSince && u < args.updatedSince) return false;
+        // Same meaning as the live search "status:open -fulfillment_status:fulfilled".
+        if (args.openUnfulfilled) {
+          const o = n as { cancelledAt?: string | null; closed?: boolean; displayFulfillmentStatus?: string | null };
+          if (o.cancelledAt || o.closed || (o.displayFulfillmentStatus ?? "").toUpperCase() === "FULFILLED") return false;
+        }
         if (this.coverage.oldestReadable && new Date((n as { createdAt: string }).createdAt) < this.coverage.oldestReadable) return false;
         return true;
       })

@@ -63,7 +63,10 @@ const schema = z.object({
   OPENCLAW_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(3600).optional().catch(undefined),
   OPENCLAW_ALLOW_IN_DEMO: bool,
 
-  SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(1440).default(30),
+  SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(1440).default(15),
+  // Read through syncTimeBudgetMs() / syncInitialDays() (clamped; a bad value never stops the app).
+  SYNC_TIME_BUDGET_MS: z.string().optional(),
+  SYNC_INITIAL_DAYS: z.string().optional(),
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
 });
 
@@ -103,6 +106,29 @@ export function env(): Env {
 export function trackingWriteEnabled(): boolean {
   const v = process.env.SHOPIFY_TRACKING_WRITE_ENABLED?.trim();
   return v === "true" || v === "1";
+}
+
+function intFromEnv(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name]?.trim();
+  const n = raw ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+/**
+ * Time one sync run may spend on a source (ms). Default 40 s so a run plus the reconcile fits
+ * a 60 s serverless function (Vercel Hobby). Clamped to 5–50 s.
+ */
+export function syncTimeBudgetMs(): number {
+  return intFromEnv("SYNC_TIME_BUDGET_MS", 40_000, 5_000, 50_000);
+}
+
+/**
+ * First Shopify import window in days (default 90, clamped 1–730): orders updated in this
+ * window, plus every still-open order that is not fully fulfilled, of any age.
+ */
+export function syncInitialDays(): number {
+  return intFromEnv("SYNC_INITIAL_DAYS", 90, 1, 730);
 }
 
 /** Which secrets are present — names only, never values (for diagnostics UI). */

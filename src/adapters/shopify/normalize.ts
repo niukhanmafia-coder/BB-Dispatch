@@ -1,6 +1,6 @@
 import { classifyConsigneeId } from "@/domain/eligibility";
 import type { NormalizedOrder } from "../types";
-import type { RawOrder } from "./schema";
+import { rawOrderTruncated, type RawOrder } from "./schema";
 
 export interface ShopifyNormalizeConfig {
   storeId: string;
@@ -108,6 +108,6 @@ export function normalizeShopifyOrder(raw: RawOrder, cfg: ShopifyNormalizeConfig
       trackingNumbers: f.trackingInfo.map((t) => t.number).filter((n): n is string => !!n),
       lines: f.fulfillmentLineItems.nodes.map((n) => ({ shopifyLineId: n.lineItem.id, quantity: n.quantity })),
     })),
-    truncated: raw.lineItems.pageInfo.hasNextPage,
+    truncated: rawOrderTruncated(raw),
   };
 }

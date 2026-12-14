@@ -13,7 +13,7 @@ import { can, ForbiddenError } from "@/auth/rbac";
 import { requireCan, ValidationError } from "@/services/actor";
 import * as A from "@/services/actions";
 import { importLedger, importManifest, importShopifyOrdersCsv, manifestRowsFromCsv } from "@/services/imports";
-import { retrySource } from "@/services/sync";
+import { continueLabel, describeOutcome, retrySource } from "@/services/sync";
 import { checkLiveCredentials, type LiveCheckReport } from "@/services/credential-check";
 import { after } from "next/server";
 import { chatWithAlex, deleteConversation, generateBrief, type ChatReply } from "@/alex/alex";
@@ -287,8 +287,11 @@ export async function importOrdersCsvAction(_: ActionResult, fd: FormData) {
 export async function retrySourceAction(_: ActionResult, fd: FormData) {
   return run(async () => {
     const { actor } = await requireActor();
-    const r = await retrySource(getDb(), actor, str(fd, "connectionId"));
-    return r ? `Run ${r.status}: ${r.recordsSeen} seen, ${r.recordsUpserted} updated${r.error ? ` — ${r.error}` : ""}` : "Nothing to sync for this source";
+    const id = str(fd, "connectionId");
+    const r = await retrySource(getDb(), actor, id);
+    const button = await continueLabel(getDb(), id);
+    if (r?.status === "failed") throw new ValidationError(describeOutcome(r, button));
+    return describeOutcome(r, button);
   });
 }
 

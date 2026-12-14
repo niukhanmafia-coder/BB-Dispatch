@@ -232,7 +232,49 @@ export const sourceConnections = pgTable("source_connections", {
   completedWatermark: ts("completed_watermark"),
   coverageNotes: text("coverage_notes"),
   staleAfterMinutes: integer("stale_after_minutes").notNull().default(90),
+  /*
+   * Resumable Shopify sync pass (src/sync/engine.ts). A pass reads one or more steps
+   * (e.g. "last 90 days" then "all open unfulfilled orders") page by page within a time
+   * budget; progress is saved after every page so the next run continues instead of
+   * restarting. All null when no pass is in progress.
+   */
+  /** Current step: 'initial_recent' | 'initial_open' | 'incremental' | 'full'. */
+  syncPassStep: text("sync_pass_step"),
+  /** Shopify page cursor (endCursor) to continue the current step from. */
+  syncCursor: text("sync_cursor"),
+  /** The exact Shopify order search string of the current step (diagnostics). */
+  syncPassQuery: text("sync_pass_query"),
+  /** Lower bound of the time-window step (updated_at:>=). */
+  syncPassSince: ts("sync_pass_since"),
+  syncPassStartedAt: ts("sync_pass_started_at"),
+  /** Running max order updatedAt of the window step — becomes the watermark when the pass completes. */
+  syncPassMaxUpdatedAt: ts("sync_pass_max_updated_at"),
+  syncPassMinCreatedAt: ts("sync_pass_min_created_at"),
+  /** Orders read so far in this pass. */
+  syncPassRecords: integer("sync_pass_records"),
+  /** Rejected or incomplete records so far in this pass (they go on the re-read list; the watermark still advances). */
+  syncPassIssues: integer("sync_pass_issues"),
+  /** Last page size that worked (Shopify cost and time), so a run does not start small again. */
+  syncPageSize: integer("sync_page_size"),
+  /** Measured time per order (fetch + save) of the last page, to size the next run's first page. */
+  syncOrderMs: integer("sync_order_ms"),
+  /**
+   * Orders a pass could not read completely (schema-rejected, or more lines than one read):
+   * re-read one by one on later runs and shown on the Sources page. Never blocks the watermark.
+   */
+  syncRetryOrders: jsonb("sync_retry_orders").$type<SyncRetryOrder[]>(),
 });
+
+export interface SyncRetryOrder {
+  /** Shopify order GID. */
+  id: string;
+  /** Order number when known (display only), else the GID. */
+  label: string;
+  reason: string;
+  /** Re-read attempts so far (automatic re-reads stop at a small limit; the entry stays visible). */
+  attempts: number;
+  firstSeenAt: string;
+}
 
 export type SyncRunStatus = "queued" | "running" | "succeeded" | "partial" | "failed";
 
@@ -257,7 +299,12 @@ export const syncRuns = pgTable(
     notes: jsonb("notes").$type<string[]>().notNull().default([]),
     triggeredBy: uuid("triggered_by").references(() => users.id),
   },
-  (t) => [index("sync_runs_conn_idx").on(t.connectionId, t.startedAt)],
+  (t) => [
+    index("sync_runs_conn_idx").on(t.connectionId, t.startedAt),
+    // At most one live run per source: the engine's claim inserts the run row and treats a
+    // unique violation as "another sync of this source is running" (atomic, pooler-safe).
+    uniqueIndex("sync_runs_one_running_uq").on(t.connectionId).where(sql`${t.status} = 'running'`),
+  ],
 );
 
 export const jobs = pgTable(
@@ -540,6 +587,8 @@ export const parcels = pgTable(
     source: text("source").$type<"api" | "fixture" | "manual" | "shopify_tracking">().notNull().default("api"),
     labelFileRef: text("label_file_ref"),
     lastSyncRunId: uuid("last_sync_run_id"),
+    /** When the carrier was last asked about this AWB; carrier sync checks the oldest first. */
+    lastTrackedAt: ts("last_tracked_at"),
     createdAt: createdAt(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
   },

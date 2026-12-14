@@ -51,6 +51,7 @@ export const rawOrder = z.object({
       z.object({
         createdAt: z.string().nullable(),
         refundLineItems: z.object({
+          pageInfo: z.object({ hasNextPage: z.boolean() }).optional(),
           nodes: z.array(z.object({ quantity: z.number().int(), restockType: z.string(), lineItem: z.object({ id: z.string() }) })),
         }),
       }),
@@ -63,11 +64,19 @@ export const rawOrder = z.object({
         status: z.string().nullable(),
         createdAt: z.string().nullable(),
         trackingInfo: z.array(z.object({ company: z.string().nullable(), number: z.string().nullable() })).default([]),
-        fulfillmentLineItems: z.object({ nodes: z.array(z.object({ quantity: z.number().int(), lineItem: z.object({ id: z.string() }) })) }),
+        fulfillmentLineItems: z.object({
+          pageInfo: z.object({ hasNextPage: z.boolean() }).optional(),
+          nodes: z.array(z.object({ quantity: z.number().int(), lineItem: z.object({ id: z.string() }) })),
+        }),
       }),
     )
     .default([]),
 });
+
+/** True when any nested connection of the order has more items than were read. */
+export function rawOrderTruncated(o: RawOrder): boolean {
+  return o.lineItems.pageInfo.hasNextPage || o.refunds.some((r) => !!r.refundLineItems.pageInfo?.hasNextPage) || o.fulfillments.some((f) => !!f.fulfillmentLineItems.pageInfo?.hasNextPage);
+}
 export type RawOrder = z.infer<typeof rawOrder>;
 
 export const ordersResponse = z.object({
@@ -75,7 +84,7 @@ export const ordersResponse = z.object({
     .object({
       orders: z.object({
         pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
-        nodes: z.array(z.unknown()),
+        edges: z.array(z.object({ cursor: z.string(), node: z.unknown() })),
       }),
     })
     .nullable()
@@ -85,6 +94,7 @@ export const ordersResponse = z.object({
     .object({
       cost: z
         .object({
+          requestedQueryCost: z.number().nullable(),
           throttleStatus: z.object({ maximumAvailable: z.number(), currentlyAvailable: z.number(), restoreRate: z.number() }),
         })
         .partial()
@@ -92,6 +102,26 @@ export const ordersResponse = z.object({
     })
     .partial()
     .optional(),
+});
+
+const costExtensions = z
+  .object({
+    cost: z
+      .object({
+        requestedQueryCost: z.number().nullable(),
+        actualQueryCost: z.number().nullable(),
+        throttleStatus: z.object({ maximumAvailable: z.number(), currentlyAvailable: z.number(), restoreRate: z.number() }),
+      })
+      .partial()
+      .optional(),
+  })
+  .partial()
+  .optional();
+
+export const orderResponse = z.object({
+  data: z.object({ order: z.unknown().nullable() }).nullable().optional(),
+  errors: z.array(z.object({ message: z.string(), extensions: z.record(z.string(), z.unknown()).optional() })).optional(),
+  extensions: costExtensions,
 });
 
 export const identityResponse = z.object({

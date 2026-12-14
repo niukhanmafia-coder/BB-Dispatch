@@ -12,6 +12,9 @@ import { Markdown } from "@/components/markdown";
 import { Badge, Card, Empty, Forbidden, PageHeader, Time, btn } from "@/components/ui";
 
 export const metadata = { title: "Alex · briefs & memory" };
+// Server actions from this page (Alex chat, confirming an Alex action such as "Retry source
+// sync" — a time-budgeted sync of ~35 s — or generating a brief) run in this page's function.
+export const maxDuration = 60;
 
 const SCHEDULE = [
   { name: "Morning brief", when: "09:30 GST, Mon–Sat", what: "Overdue, due today, 10:00 run, booked/no pickup, washers, stale sources" },

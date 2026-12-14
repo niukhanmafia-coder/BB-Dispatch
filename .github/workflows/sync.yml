@@ -1,0 +1,48 @@
+# Calls the app's cron tick every 15 minutes, so Shopify ME/KSA and the SMSA carriers stay in
+# sync on Vercel Hobby (whose own cron runs only once a day). Each tick works for at most
+# ~50 s and saves its progress; a large first import simply continues on the next tick.
+#
+# Setup: GitHub → Settings → Secrets and variables → Actions → New repository secret
+#   CRON_SECRET = the same value as CRON_SECRET in Vercel (Production).
+# Without the secret this workflow does nothing and exits successfully.
+# GitHub may delay or skip scheduled runs at busy times; the next run catches up.
+# GitHub disables scheduled workflows in a public repository after 60 days without commits:
+# re-enable it under Actions → "Sync (every 15 minutes)" → Enable workflow (docs/DEPLOY.md §3).
+name: Sync (every 15 minutes)
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cron-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    # curl worst case: no retry starts after 150 s (--retry-max-time), each attempt ≤ 75 s → under 4 min.
+    timeout-minutes: 5
+    steps:
+      - name: Call /api/cron/tick
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          TICK_URL: https://bb-dispatch.vercel.app/api/cron/tick
+        run: |
+          if [ -z "${CRON_SECRET}" ]; then
+            echo "::notice::CRON_SECRET is not set as a GitHub Actions repository secret - skipping the sync tick."
+            exit 0
+          fi
+          # The header is piped in on stdin (printf is a shell builtin), so the secret is
+          # never echoed and never appears in a process list. --fail-with-body: a 401/5xx
+          # fails the run and shows the (secret-free) JSON reply. --retry covers transient
+          # errors only (timeouts, 429, 5xx); a tick is safe to repeat.
+          printf 'Authorization: Bearer %s\n' "${CRON_SECRET}" | curl --silent --show-error --fail-with-body \
+            --max-time 75 --retry 2 --retry-delay 15 --retry-max-time 150 \
+            -H @- \
+            "${TICK_URL}"
+          echo

@@ -15,7 +15,7 @@ import * as s from "@/db/schema";
 import { can, type Permission } from "@/auth/rbac";
 import { requireCan, requireStore, ValidationError, type Actor } from "@/services/actor";
 import * as A from "@/services/actions";
-import { retrySource } from "@/services/sync";
+import { describeOutcome, retrySource } from "@/services/sync";
 
 const uuid = z.string().uuid();
 const why = z.string().min(5).max(300);
@@ -238,8 +238,7 @@ export const ACTIONS = [
       return `Retry the read-only sync for ${c.label}`;
     },
     run: async (db, actor, p) => {
-      await retrySource(db, actor, p.connectionId);
-      return "Sync queued.";
+      return describeOutcome(await retrySource(db, actor, p.connectionId));
     },
   }),
 ] as const;

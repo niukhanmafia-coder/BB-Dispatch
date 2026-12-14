@@ -1,20 +1,45 @@
 /**
- * Sync runs: historical backfill + incremental sync with pagination, an overlap on the
- * update cursor, idempotent upserts and bounded retries (in the adapters).
+ * Sync runs: resumable, time-budgeted passes with pagination, an overlap on the update
+ * cursor, idempotent upserts and bounded retries (in the adapters).
+ *
+ * Resumable passes (Shopify):
+ *  - A pass reads one or more steps page by page. Progress (step, page cursor, window,
+ *    running max updatedAt, min createdAt, counts) is saved on the source connection in the
+ *    same transaction as each page's orders, so a run that hits its time budget — or is
+ *    killed by the platform — is continued by the next run instead of starting again.
+ *  - First pass (no watermark): step "initial_open" = every still-open order that is not
+ *    fully fulfilled, of any age (small, and what dispatch needs now), then step
+ *    "initial_recent" = orders updated in the last SYNC_INITIAL_DAYS days.
+ *  - Later passes: step "incremental" = orders updated since the watermark minus an overlap.
+ *  - Explicit backfill (demo seed): step "full" = all order history.
  *
  * Watermark rules:
- *  - Only a fully successful run advances `completedWatermark` (to the newest source
- *    updatedAt seen — not wall-clock now).
- *  - Failed or partial runs keep all prior data, never erase evidence and never mark a
- *    parcel unshipped. They record the error and leave the watermark alone.
+ *  - A pass that reads to its end advances `completedWatermark` to the newest source
+ *    updatedAt seen by its time-window step (not wall-clock now, and not the open-orders
+ *    step, which is not time-ordered). The window's `since` is fixed when the pass starts
+ *    and the window has no upper bound, so orders that change during a long pass are read
+ *    at its end.
+ *  - Orders the pass could not read completely (schema-rejected, or more lines than one
+ *    read) do not hold the watermark back: they go on the connection's re-read list, are
+ *    re-read one by one on later runs, and keep the source marked "Coverage incomplete"
+ *    until they read cleanly.
+ *  - Failed, partial or unfinished runs keep all prior data, never erase evidence and never
+ *    mark a parcel unshipped. They record the error and leave the watermark alone.
  *  - Job state (lastAttemptAt / run status) is tracked separately from the published
  *    dataset's age (lastSuccessAt / sourceDataAt).
+ *
+ * One run per source at a time: the run row is inserted under a partial unique index
+ * (sync_runs_one_running_uq), so a second sync of the same source (a click during a tick,
+ * two schedulers at 06:00) is skipped atomically — this works through a transaction pooler.
  */
-import { and, eq, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
-import type { CarrierSource, ShopifySource } from "@/adapters/types";
-import { NotConnectedError } from "@/adapters/types";
+import type { CarrierSource, ConnectionCheck, NormalizedOrder, NormalizedShipment, OrdersPage, ShopifySource } from "@/adapters/types";
+import { InvalidCursorError, NotConnectedError } from "@/adapters/types";
+import { MIN_CALL_MS, SyncBudgetError } from "@/adapters/http";
+import { buildOrdersSearch, ORDERS_PAGE_SIZE, ORDERS_PAGE_SIZE_MAX } from "@/adapters/shopify/query";
+import { syncInitialDays, syncTimeBudgetMs } from "@/lib/env";
 import { loadRoutingContext, upsertOrder, upsertShipment } from "./writer";
 
 export interface SyncOutcome {
@@ -26,123 +51,585 @@ export interface SyncOutcome {
   watermarkAdvanced: boolean;
   error?: string;
   notes: string[];
+  /** A pass is unfinished: the next run (button, tick or schedule) continues it. */
+  inProgress?: boolean;
+  /** Orders read so far in the current (or just finished) pass. */
+  passRecords?: number;
+  /** Orders on the re-read list after this run (could not be read completely). */
+  needsReread?: number;
+  /** Nothing was run because another sync of the same source is still running. */
+  skipped?: boolean;
+}
+
+export interface BudgetOptions {
+  /** Epoch ms by which the run must stop (takes precedence over budgetMs). */
+  deadline?: number;
+  /** Time budget from the start of the run; default SYNC_TIME_BUDGET_MS (40 s). */
+  budgetMs?: number;
+  /** Clock for budget decisions (tests). Stored timestamps always use real time. */
+  clock?: () => number;
 }
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-async function startRun(db: DB, connectionId: string, kind: (typeof s.syncRuns.$inferInsert)["kind"], triggeredBy: string | null, cursorFrom: Date | null) {
-  const now = new Date();
-  await db.update(s.sourceConnections).set({ lastAttemptAt: now }).where(eq(s.sourceConnections.id, connectionId));
-  const [run] = await db.insert(s.syncRuns).values({ connectionId, kind, status: "running", cursorFrom, triggeredBy }).returning({ id: s.syncRuns.id });
-  return run.id;
+/** A run row still "running" this recently is a live run (functions are killed after 60 s). */
+const LIVE_RUN_MS = 90_000;
+
+/**
+ * Closes run rows left "running" by functions that were cut off by the platform's time
+ * limit (their saved progress is kept), so the source can be claimed again.
+ */
+async function closeStaleRuns(db: DB, connectionId: string) {
+  await db
+    .update(s.syncRuns)
+    .set({ status: "failed", finishedAt: new Date(), error: "Stopped before finishing (time limit reached). Progress up to the last saved page is kept." })
+    .where(and(eq(s.syncRuns.connectionId, connectionId), eq(s.syncRuns.status, "running"), lt(s.syncRuns.startedAt, new Date(Date.now() - LIVE_RUN_MS))));
 }
 
-export async function runShopifySync(
-  db: DB,
-  source: ShopifySource,
-  opts: { connectionId: string; kind: "backfill" | "incremental" | "retry"; triggeredBy?: string | null; pageSize?: number; overlapMinutes?: number; maxPages?: number },
-): Promise<SyncOutcome> {
-  const [conn] = await db.select().from(s.sourceConnections).where(eq(s.sourceConnections.id, opts.connectionId));
-  if (!conn) throw new Error(`Unknown connection ${opts.connectionId}`);
-  const overlap = (opts.overlapMinutes ?? 15) * 60000;
-  const since = opts.kind === "backfill" || !conn.completedWatermark ? null : new Date(conn.completedWatermark.getTime() - overlap);
-  const runId = await startRun(db, conn.id, opts.kind, opts.triggeredBy ?? null, since);
-  const ctx = await loadRoutingContext(db);
-  const notes: string[] = [];
-  let pages = 0,
-    seen = 0,
-    upserted = 0,
-    rejected = 0;
-  let maxUpdated: Date | null = null;
-  let minCreated: Date | null = null;
-  let truncated = 0;
-  let cursor: string | null = null;
-  const maxPages = opts.maxPages ?? 500;
+/** Postgres unique violation (23505), also when wrapped by drizzle (error.cause). */
+function isUniqueViolation(e: unknown): boolean {
+  let x: unknown = e;
+  for (let i = 0; x && i < 4; i++) {
+    if ((x as { code?: unknown }).code === "23505") return true;
+    x = (x as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
+const busyOutcome = (): SyncOutcome => ({
+  runId: "",
+  status: "partial",
+  recordsSeen: 0,
+  recordsUpserted: 0,
+  recordsRejected: 0,
+  watermarkAdvanced: false,
+  notes: ["Another sync of this source is still running — it saves its progress, and the next sync continues from there."],
+  skipped: true,
+});
+
+/**
+ * Claims the source and opens its run row — atomically: the partial unique index allows one
+ * "running" row per source, so of two syncs starting together exactly one gets a run id.
+ * Returns null when another run of this source is live.
+ */
+async function startRun(db: DB, connectionId: string, kind: (typeof s.syncRuns.$inferInsert)["kind"], triggeredBy: string | null, cursorFrom: Date | null): Promise<string | null> {
+  await closeStaleRuns(db, connectionId);
+  let runId: string;
   try {
-    const check = await source.checkConnection();
-    if (!check.ok) throw new NotConnectedError(check.error ?? "Connection check failed");
-    for (;;) {
-      const page = await source.fetchOrdersPage({ updatedSince: since, cursor, pageSize: opts.pageSize ?? 10 });
-      pages++;
-      seen += page.orders.length + page.rejected.length;
-      rejected += page.rejected.length;
-      for (const r of page.rejected) notes.push(`Rejected order ${r.id}: ${r.reason}`);
-      await db.transaction(async (tx) => {
-        for (const o of page.orders) {
-          if (o.truncated) {
-            truncated++;
-            notes.push(`Order ${o.orderNumber} has more line items than one page; record incomplete`);
-          }
-          const r = await upsertOrder(tx, o, ctx, { syncRunId: runId, importedVia: source.mode === "demo" ? "fixture" : "api" });
-          if (!r.skipped) upserted++;
-          if (!maxUpdated || o.updatedAt > maxUpdated) maxUpdated = o.updatedAt;
-          if (!minCreated || o.createdAt < minCreated) minCreated = o.createdAt;
-        }
-      });
-      await db.update(s.syncRuns).set({ pages, recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected }).where(eq(s.syncRuns.id, runId));
-      if (!page.hasNextPage || !page.nextCursor) break;
-      if (pages >= maxPages) {
-        notes.push(`Stopped after ${maxPages} pages; remaining pages will be fetched next run`);
-        break;
-      }
-      cursor = page.nextCursor;
-    }
-    const complete = rejected === 0 && truncated === 0 && !notes.some((n) => n.startsWith("Stopped after"));
-    const status: s.SyncRunStatus = complete ? "succeeded" : "partial";
-    const now = new Date();
-    const newWatermark: Date | null = complete ? maxOf(conn.completedWatermark, maxUpdated) : conn.completedWatermark;
-    await db
-      .update(s.syncRuns)
-      .set({ status, finishedAt: now, cursorTo: maxUpdated, watermarkAdvanced: complete && !!maxUpdated, notes, retries: (source as { retries?: number }).retries ?? 0 })
-      .where(eq(s.syncRuns.id, runId));
-    await db
-      .update(s.sourceConnections)
-      .set({
-        ...(complete ? { lastSuccessAt: now, lastError: null } : { lastError: `Partial run: ${notes.slice(0, 3).join("; ")}` }),
-        completedWatermark: newWatermark,
-        sourceDataAt: maxOf(conn.sourceDataAt, maxUpdated),
-        oldestCoveredAt: opts.kind === "backfill" && complete ? minOf(conn.oldestCoveredAt, minCreated) : conn.oldestCoveredAt,
-        status: complete ? (conn.status === "error" || conn.status === "stale" ? "connected" : conn.status === "not_connected" ? "connected" : conn.status) : "coverage_incomplete",
-      })
-      .where(eq(s.sourceConnections.id, conn.id));
-    return { runId, status, recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, watermarkAdvanced: complete && !!maxUpdated, notes };
+    const [run] = await db.insert(s.syncRuns).values({ connectionId, kind, status: "running", cursorFrom, triggeredBy }).returning({ id: s.syncRuns.id });
+    runId = run.id;
   } catch (e) {
-    const msg = errMsg(e);
-    const notConnected = e instanceof NotConnectedError;
-    await db.update(s.syncRuns).set({ status: "failed", finishedAt: new Date(), error: msg, notes, pages, recordsSeen: seen, recordsUpserted: upserted }).where(eq(s.syncRuns.id, runId));
-    await db.update(s.sourceConnections).set({ lastError: msg, status: notConnected && !conn.lastSuccessAt ? "not_connected" : "error" }).where(eq(s.sourceConnections.id, conn.id));
-    return { runId, status: "failed", recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, watermarkAdvanced: false, error: msg, notes };
+    if (isUniqueViolation(e)) return null;
+    throw e;
+  }
+  await db.update(s.sourceConnections).set({ lastAttemptAt: new Date() }).where(eq(s.sourceConnections.id, connectionId));
+  return runId;
+}
+
+/** Another run replaced or finished this pass while this run was working (should not happen under the run lock). */
+class PassSupersededError extends Error {
+  constructor() {
+    super("This import was finished or restarted by another sync; this run stopped without saving its last page");
+    this.name = "PassSupersededError";
   }
 }
 
+// ---------------------------------------------------------------- Shopify passes
+
+export type ShopifyPassStep = "initial_recent" | "initial_open" | "incremental" | "full";
+const SHOPIFY_STEPS: ShopifyPassStep[] = ["initial_recent", "initial_open", "incremental", "full"];
+
+interface PassState {
+  step: ShopifyPassStep;
+  cursor: string | null;
+  since: Date | null;
+  startedAt: Date;
+  maxUpdated: Date | null;
+  minCreated: Date | null;
+  records: number;
+  issues: number;
+}
+
+type Conn = typeof s.sourceConnections.$inferSelect;
+
+function passFrom(conn: Conn): PassState | null {
+  const step = conn.syncPassStep as ShopifyPassStep | null;
+  if (!step || !SHOPIFY_STEPS.includes(step)) return null;
+  return {
+    step,
+    cursor: conn.syncCursor,
+    since: conn.syncPassSince,
+    startedAt: conn.syncPassStartedAt ?? new Date(),
+    maxUpdated: conn.syncPassMaxUpdatedAt,
+    minCreated: conn.syncPassMinCreatedAt,
+    records: conn.syncPassRecords ?? 0,
+    issues: conn.syncPassIssues ?? 0,
+  };
+}
+
+/** Filters of a step (the open-orders step has no time filter). */
+function stepArgs(p: PassState) {
+  return { updatedSince: p.step === "initial_recent" || p.step === "incremental" ? p.since : null, openUnfulfilled: p.step === "initial_open" };
+}
+
+/** Step after `step` finishes, or null when the pass is complete. */
+function nextStep(step: ShopifyPassStep): ShopifyPassStep | null {
+  return step === "initial_open" ? "initial_recent" : null;
+}
+
+function passColumns(p: PassState | null) {
+  return {
+    syncPassStep: p?.step ?? null,
+    syncCursor: p?.cursor ?? null,
+    syncPassQuery: p ? (buildOrdersSearch(stepArgs(p)) ?? "(all orders)") : null,
+    syncPassSince: p?.since ?? null,
+    syncPassStartedAt: p?.startedAt ?? null,
+    syncPassMaxUpdatedAt: p?.maxUpdated ?? null,
+    syncPassMinCreatedAt: p?.minCreated ?? null,
+    syncPassRecords: p ? p.records : null,
+    syncPassIssues: p ? p.issues : null,
+  };
+}
+
+const day = (d: Date) => d.toISOString().slice(0, 10);
+
+/** Plain-language name of a pass step, for notes and the Sources page. */
+export function passStepLabel(step: string | null, since: Date | null): string {
+  switch (step) {
+    case "initial_recent":
+      return since ? `orders updated since ${day(since)}` : "recent orders";
+    case "initial_open":
+      return "open unfulfilled orders of any age";
+    case "incremental":
+      return since ? `changes since ${day(since)}` : "recent changes";
+    case "full":
+      return "full order history";
+    default:
+      return "";
+  }
+}
+
+// ---------------------------------------------------------------- re-read list
+
+/** Automatic re-reads per order before it is only shown (it is still re-read if Shopify changes it). */
+export const MAX_REREAD_ATTEMPTS = 3;
+/** Orders re-read one by one per run, after the pass's pages. */
+const REREADS_PER_RUN = 2;
+/** The list is for exceptions; keep it bounded. */
+const MAX_REREAD_LIST = 200;
+
+class RereadList {
+  items: s.SyncRetryOrder[];
+  changed = false;
+  constructor(items: s.SyncRetryOrder[] | null) {
+    this.items = [...(items ?? [])];
+  }
+  add(id: string, label: string, reason: string) {
+    const hit = this.items.find((x) => x.id === id);
+    if (hit) {
+      if (hit.reason !== reason || hit.label !== label) Object.assign(hit, { reason, label }), (this.changed = true);
+      return;
+    }
+    if (this.items.length >= MAX_REREAD_LIST) return;
+    this.items.push({ id, label, reason, attempts: 0, firstSeenAt: new Date().toISOString() });
+    this.changed = true;
+  }
+  remove(id: string) {
+    const n = this.items.length;
+    this.items = this.items.filter((x) => x.id !== id);
+    if (this.items.length !== n) this.changed = true;
+  }
+  /** Records a page's results: problem orders are listed, cleanly read ones leave the list. */
+  record(page: Pick<OrdersPage, "orders" | "rejected">) {
+    for (const r of page.rejected) this.add(r.id, r.id, `rejected: ${r.reason}`.slice(0, 200));
+    for (const o of page.orders) {
+      if (o.truncated) this.add(o.shopifyOrderId, o.orderNumber, "more line items or fulfillments than Shopify returns in one read; record incomplete");
+      else this.remove(o.shopifyOrderId);
+    }
+  }
+  get value() {
+    return this.items.length ? this.items : null;
+  }
+}
+
+/** Plain-language summary of the re-read list (Sources page, lastError). */
+export function rereadSummary(items: s.SyncRetryOrder[] | null | undefined): string | null {
+  if (!items?.length) return null;
+  const shown = items.slice(0, 3).map((x) => `${x.label} (${x.reason})`).join("; ");
+  return `${items.length} order(s) could not be read completely and are re-read on their own: ${shown}${items.length > 3 ? "; …" : ""}`;
+}
+
+export interface ShopifySyncOptions extends BudgetOptions {
+  connectionId: string;
+  kind: "backfill" | "incremental" | "retry";
+  triggeredBy?: string | null;
+  pageSize?: number;
+  overlapMinutes?: number;
+  maxPages?: number;
+  /** First import window in days (default SYNC_INITIAL_DAYS, 90). */
+  initialDays?: number;
+}
+
+const clampPageSize = (n: number) => Math.max(1, Math.min(ORDERS_PAGE_SIZE_MAX, Math.floor(n)));
+
+export async function runShopifySync(db: DB, source: ShopifySource, opts: ShopifySyncOptions): Promise<SyncOutcome> {
+  const clock = opts.clock ?? Date.now;
+  const deadline = opts.deadline ?? clock() + (opts.budgetMs ?? syncTimeBudgetMs());
+  const [conn] = await db.select().from(s.sourceConnections).where(eq(s.sourceConnections.id, opts.connectionId));
+  if (!conn) throw new Error(`Unknown connection ${opts.connectionId}`);
+
+  const notes: string[] = [];
+  const overlap = (opts.overlapMinutes ?? 15) * 60000;
+  let pass = passFrom(conn);
+  // An explicit backfill reads all history: it does not continue a windowed pass.
+  if (pass && opts.kind === "backfill" && pass.step !== "full") pass = null;
+  if (pass) {
+    notes.push(`Continuing from where the last sync stopped (${passStepLabel(pass.step, pass.since)}; ${pass.records} orders so far)`);
+  } else {
+    const now = new Date();
+    if (opts.kind === "backfill") pass = { step: "full", since: null, cursor: null, startedAt: now, maxUpdated: null, minCreated: null, records: 0, issues: 0 };
+    else if (!conn.completedWatermark) {
+      const days = opts.initialDays ?? syncInitialDays();
+      pass = { step: "initial_open", since: new Date(now.getTime() - days * 86400000), cursor: null, startedAt: now, maxUpdated: null, minCreated: null, records: 0, issues: 0 };
+      notes.push(`First import: every open unfulfilled order of any age first, then orders updated in the last ${days} days`);
+    } else pass = { step: "incremental", since: new Date(conn.completedWatermark.getTime() - overlap), cursor: null, startedAt: now, maxUpdated: null, minCreated: null, records: 0, issues: 0 };
+  }
+  const initialPass = pass.step === "initial_recent" || pass.step === "initial_open";
+  const runId = await startRun(db, conn.id, opts.kind, opts.triggeredBy ?? null, pass.since);
+  if (!runId) return busyOutcome();
+  await db.update(s.sourceConnections).set(passColumns(pass)).where(eq(s.sourceConnections.id, conn.id));
+  const reread = new RereadList(conn.syncRetryOrders);
+  const ctx = await loadRoutingContext(db);
+  let pages = 0,
+    seen = 0,
+    upserted = 0,
+    rejected = 0,
+    truncated = 0;
+  // Start from the last page size that worked; size the first page by the measured time per order.
+  let pageSize = clampPageSize(opts.pageSize ?? conn.syncPageSize ?? ORDERS_PAGE_SIZE);
+  let savedPageSize = pageSize;
+  let perOrderMs = conn.syncOrderMs ?? 0;
+  const maxPages = opts.maxPages ?? 500;
+  let stopped = false;
+  let complete = false;
+  let cursorRestarts = 0;
+  let lastPageMs = 0;
+  let lastRequested = pageSize;
+  let maxSeenUpdated: Date | null = null;
+  let check: ConnectionCheck | null = null;
+
+  const passWhere = (p: PassState) => and(eq(s.sourceConnections.id, conn.id), eq(s.sourceConnections.syncPassStartedAt, p.startedAt));
+
+  try {
+    if (deadline - clock() < MIN_CALL_MS) {
+      stopped = true;
+    } else {
+      try {
+        check = await source.checkConnection({ deadline });
+      } catch (e) {
+        if (!(e instanceof SyncBudgetError)) throw e;
+        stopped = true;
+      }
+      if (check && !check.ok) throw new NotConnectedError(check.error ?? "Connection check failed");
+      // An order saved incomplete by an earlier run of this pass (e.g. cut short while being
+      // re-read) is re-read first, so it does not wait for the end of a long import.
+      if (check && reread.items.some((x) => x.attempts === 0)) await rereadOrders(db, source, reread, { deadline, clock, runId, ctx, notes, onUpsert: () => upserted++, onlyNew: true });
+      while (check) {
+        const t0 = clock();
+        if (!lastPageMs && perOrderMs > 0) pageSize = Math.max(1, Math.min(pageSize, Math.floor((deadline - t0 - 1000) / perOrderMs)));
+        // Expected time of the next page, scaled to its size (pages can grow between pages).
+        const estimate = lastPageMs ? Math.ceil((lastPageMs * pageSize) / lastRequested) : perOrderMs * pageSize;
+        if (t0 + Math.max(MIN_CALL_MS, estimate) > deadline || pages >= maxPages) {
+          stopped = true;
+          break;
+        }
+        let page: OrdersPage;
+        try {
+          lastRequested = pageSize;
+          page = await source.fetchOrdersPage({ ...stepArgs(pass), cursor: pass.cursor, pageSize, deadline });
+        } catch (e) {
+          if (e instanceof SyncBudgetError) {
+            stopped = true;
+            break;
+          }
+          if (e instanceof InvalidCursorError && pass.cursor && cursorRestarts === 0) {
+            cursorRestarts++;
+            notes.push(`Shopify no longer accepted the saved position for ${passStepLabel(pass.step, pass.since)}, so that step restarted from its beginning. Orders already imported are kept.`);
+            pass = { ...pass, cursor: null };
+            await db.update(s.sourceConnections).set(passColumns(pass)).where(eq(s.sourceConnections.id, conn.id));
+            continue;
+          }
+          throw e;
+        }
+        pages++;
+        seen += page.orders.length + page.rejected.length;
+        rejected += page.rejected.length;
+        for (const r of page.rejected) notes.push(`Rejected order ${r.id}: ${r.reason}`);
+        const windowStep = pass.step !== "initial_open";
+        let pageTruncated = 0;
+        const next: PassState = { ...pass };
+        for (const o of page.orders) {
+          if (o.truncated) pageTruncated++;
+          if (windowStep && (!next.maxUpdated || o.updatedAt > next.maxUpdated)) next.maxUpdated = o.updatedAt;
+          if (!next.minCreated || o.createdAt < next.minCreated) next.minCreated = o.createdAt;
+          if (!maxSeenUpdated || o.updatedAt > maxSeenUpdated) maxSeenUpdated = o.updatedAt;
+        }
+        truncated += pageTruncated;
+        next.records += page.orders.length;
+        next.issues += page.rejected.length + pageTruncated;
+        reread.record(page);
+        if (!page.hasNextPage || !page.nextCursor) {
+          next.cursor = null;
+          const after = nextStep(pass.step);
+          if (after) {
+            next.step = after;
+            notes.push(`Finished ${passStepLabel(pass.step, pass.since)}; now importing ${passStepLabel(after, pass.since)}`);
+          } else complete = true;
+        } else next.cursor = page.nextCursor;
+        const current = pass;
+        const suggested = clampPageSize(page.suggestedPageSize ?? pageSize);
+        savedPageSize = suggested;
+        await db.transaction(async (tx) => {
+          for (const o of page.orders) {
+            if (o.truncated) notes.push(`Order ${o.orderNumber} has more line items than one read returns; saved as incomplete and re-read on its own later`);
+            const r = await upsertOrder(tx, o, ctx, { syncRunId: runId, importedVia: source.mode === "demo" ? "fixture" : "api" });
+            if (!r.skipped) upserted++;
+          }
+          // Progress is saved with the page's orders: a run cut off here resumes after this page.
+          if (!complete) {
+            const ok = await tx
+              .update(s.sourceConnections)
+              .set({ ...passColumns(next), syncRetryOrders: reread.value, syncPageSize: suggested })
+              .where(passWhere(current))
+              .returning({ id: s.sourceConnections.id });
+            if (!ok.length) throw new PassSupersededError();
+          }
+        });
+        pass = next;
+        await db.update(s.syncRuns).set({ pages, recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected }).where(eq(s.syncRuns.id, runId));
+        lastPageMs = Math.max(1, clock() - t0);
+        perOrderMs = Math.ceil(lastPageMs / Math.max(1, page.orders.length + page.rejected.length));
+        // Grow only as far as the time left allows (cost-wise the adapter already capped it).
+        let nextSize = suggested;
+        if (nextSize > pageSize) nextSize = Math.max(pageSize, Math.min(nextSize, Math.floor((deadline - clock() - 1000) / perOrderMs)));
+        pageSize = nextSize;
+        if (complete) break;
+        if (page.budgetExhausted) {
+          stopped = true;
+          break;
+        }
+      }
+      // Remember what worked, so the next run does not start small and grow again.
+      if (pages > 0) await db.update(s.sourceConnections).set({ syncOrderMs: perOrderMs, syncPageSize: savedPageSize }).where(eq(s.sourceConnections.id, conn.id));
+      if (complete) {
+        await rereadOrders(db, source, reread, { deadline, clock, runId, ctx, notes, onUpsert: () => upserted++ });
+        return await finishPass(db, conn, check?.status ?? null, pass, initialPass, reread, { runId, pages, seen, upserted, rejected, notes, source });
+      }
+    }
+
+    // Unfinished: progress is saved; the next run continues.
+    const now = new Date();
+    notes.push(`Imported ${pass.records} orders so far — continuing on the next sync`);
+    const issues = rejected + truncated > 0;
+    await db.update(s.syncRuns).set({ status: "partial", finishedAt: now, cursorTo: maxSeenUpdated, watermarkAdvanced: false, notes, pages, recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, retries: (source as { retries?: number }).retries ?? 0 }).where(eq(s.syncRuns.id, runId));
+    await db
+      .update(s.sourceConnections)
+      .set({
+        lastError: issues ? `Partial run: ${notes.filter((n) => n.startsWith("Rejected") || n.startsWith("Order ")).slice(0, 3).join("; ")}` : null,
+        sourceDataAt: maxOf(conn.sourceDataAt, maxSeenUpdated),
+        status: conn.status === "not_connected" || conn.status === "error" || conn.status === "stale" ? "coverage_incomplete" : conn.status,
+        ...(reread.changed ? { syncRetryOrders: reread.value } : {}),
+      })
+      .where(eq(s.sourceConnections.id, conn.id));
+    return { runId, status: "partial", recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, watermarkAdvanced: false, notes, inProgress: true, passRecords: pass.records, needsReread: reread.items.length };
+  } catch (e) {
+    if (e instanceof PassSupersededError) {
+      notes.push(e.message);
+      await db.update(s.syncRuns).set({ status: "partial", finishedAt: new Date(), notes, pages, recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected }).where(eq(s.syncRuns.id, runId));
+      return { runId, status: "partial", recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, watermarkAdvanced: false, notes, skipped: true };
+    }
+    const msg = errMsg(e);
+    const notConnected = e instanceof NotConnectedError;
+    if (pass.records > 0) notes.push(`Progress kept: ${pass.records} orders imported so far in this sync; the next sync continues from there`);
+    await db.update(s.syncRuns).set({ status: "failed", finishedAt: new Date(), error: msg, notes, pages, recordsSeen: seen, recordsUpserted: upserted }).where(eq(s.syncRuns.id, runId));
+    await db.update(s.sourceConnections).set({ lastError: msg, status: notConnected && !conn.lastSuccessAt ? "not_connected" : "error" }).where(eq(s.sourceConnections.id, conn.id));
+    // Re-read results of this run are kept (a failed page's own orders were rolled back and are read again).
+    if (reread.changed) await db.update(s.sourceConnections).set({ syncRetryOrders: reread.value }).where(eq(s.sourceConnections.id, conn.id));
+    return { runId, status: "failed", recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, watermarkAdvanced: false, error: msg, notes, inProgress: true, passRecords: pass.records, needsReread: reread.items.length };
+  }
+}
+
+/**
+ * Re-reads listed orders one by one (largest nested page sizes) when the run has time left
+ * after its pass. An order that now reads completely leaves the list; one Shopify no longer
+ * returns is dropped with a note. Automatic re-reads stop after MAX_REREAD_ATTEMPTS (the
+ * order stays listed, and is re-read whenever a later pass sees it changed).
+ */
+async function rereadOrders(
+  db: DB,
+  source: ShopifySource,
+  list: RereadList,
+  r: { deadline: number; clock: () => number; runId: string; ctx: Awaited<ReturnType<typeof loadRoutingContext>>; notes: string[]; onUpsert: () => void; onlyNew?: boolean },
+) {
+  if (!source.fetchOrder) return;
+  const due = list.items.filter((x) => (r.onlyNew ? x.attempts === 0 : x.attempts < MAX_REREAD_ATTEMPTS)).slice(0, r.onlyNew ? 1 : REREADS_PER_RUN);
+  for (const item of due) {
+    if (r.clock() + 2 * MIN_CALL_MS > r.deadline) break;
+    let got: { order: NormalizedOrder | null; rejected?: string };
+    try {
+      got = await source.fetchOrder(item.id, { deadline: r.deadline });
+    } catch (e) {
+      if (e instanceof SyncBudgetError) break;
+      item.attempts++;
+      item.reason = `re-read failed: ${errMsg(e)}`.slice(0, 200);
+      list.changed = true;
+      continue;
+    }
+    item.attempts++;
+    list.changed = true;
+    if (!got.order) {
+      if (got.rejected) item.reason = `rejected: ${got.rejected}`.slice(0, 200);
+      else {
+        list.remove(item.id);
+        r.notes.push(`Order ${item.label} is no longer returned by Shopify; removed from the re-read list`);
+      }
+      continue;
+    }
+    const order = got.order;
+    const res = await db.transaction((tx) => upsertOrder(tx, order, r.ctx, { syncRunId: r.runId, importedVia: source.mode === "demo" ? "fixture" : "api" }));
+    if (!res.skipped) r.onUpsert();
+    if (order.truncated) item.reason = "more line items or fulfillments than one read returns (over 50); record incomplete — check it in Shopify";
+    else {
+      list.remove(item.id);
+      r.notes.push(`Re-read order ${order.orderNumber}: now complete`);
+    }
+  }
+}
+
+async function finishPass(
+  db: DB,
+  conn: Conn,
+  checkStatus: string | null,
+  pass: PassState,
+  initialPass: boolean,
+  reread: RereadList,
+  r: { runId: string; pages: number; seen: number; upserted: number; rejected: number; notes: string[]; source: ShopifySource },
+): Promise<SyncOutcome> {
+  const passClean = pass.issues === 0;
+  const listed = reread.items.length;
+  const now = new Date();
+  // The pass read its whole window: the watermark moves even when some orders need a
+  // re-read (those are on the re-read list and re-read by ID, so nothing is skipped).
+  // A first/full pass that found nothing in its window still covers it up to its start.
+  const newMax = pass.maxUpdated ?? (conn.completedWatermark ? null : pass.startedAt);
+  const newWatermark = maxOf(conn.completedWatermark, newMax);
+  const advanced = !!newWatermark && newWatermark.getTime() !== conn.completedWatermark?.getTime();
+  let oldestCoveredAt = conn.oldestCoveredAt;
+  let coverageNotes = conn.coverageNotes;
+  if (initialPass && pass.since) {
+    oldestCoveredAt = minOf(conn.oldestCoveredAt, pass.since);
+    const line = `First Shopify import: orders from ${day(pass.since)}, plus all open unfulfilled orders of any age.`;
+    coverageNotes = [...(conn.coverageNotes ?? "").split("\n").filter((l) => l && !l.startsWith("First Shopify import:")), line].join("\n");
+  } else if (pass.step === "full") oldestCoveredAt = minOf(conn.oldestCoveredAt, pass.minCreated);
+  if (passClean) r.notes.push(`Up to date: ${pass.records} orders read in this sync`);
+  else r.notes.push(`Up to date: ${pass.records} orders read; ${pass.issues} could not be read completely and are re-read on their own on the next syncs`);
+  const status: s.SyncRunStatus = passClean && !listed ? "succeeded" : "partial";
+  await db
+    .update(s.syncRuns)
+    .set({ status, finishedAt: now, cursorTo: pass.maxUpdated, watermarkAdvanced: advanced, notes: r.notes, pages: r.pages, recordsSeen: r.seen, recordsUpserted: r.upserted, recordsRejected: r.rejected, retries: (r.source as { retries?: number }).retries ?? 0 })
+    .where(eq(s.syncRuns.id, r.runId));
+  const fixStatus = conn.status === "error" || conn.status === "stale" || conn.status === "not_connected" || (conn.status === "coverage_incomplete" && checkStatus === "connected");
+  const done = await db
+    .update(s.sourceConnections)
+    .set({
+      lastSuccessAt: now,
+      lastError: rereadSummary(reread.items),
+      completedWatermark: newWatermark,
+      sourceDataAt: maxOf(conn.sourceDataAt, pass.maxUpdated),
+      oldestCoveredAt,
+      coverageNotes,
+      // The re-read list (not the source) made it "Coverage incomplete": once empty, it is connected again.
+      status: listed ? "coverage_incomplete" : fixStatus || (conn.syncRetryOrders?.length ?? 0) > 0 ? "connected" : conn.status,
+      syncRetryOrders: reread.value,
+      ...passColumns(null),
+    })
+    .where(and(eq(s.sourceConnections.id, conn.id), eq(s.sourceConnections.syncPassStartedAt, pass.startedAt)))
+    .returning({ id: s.sourceConnections.id });
+  if (!done.length) r.notes.push("This import was finished by another sync at the same time; nothing more was changed");
+  return { runId: r.runId, status, recordsSeen: r.seen, recordsUpserted: r.upserted, recordsRejected: r.rejected, watermarkAdvanced: advanced && done.length > 0, notes: r.notes, inProgress: false, passRecords: pass.records, needsReread: listed };
+}
+
+// ---------------------------------------------------------------- carriers
+
 const TERMINAL: s.CanonicalStatus[] = ["delivered"];
+/** AWBs asked per carrier call (SMSA bulk tracking). */
+const CARRIER_BATCH = 50;
+
+/** Step name of a carrier tracking round saved on the connection (syncPassStep). */
+export const CARRIER_ROUND = "carrier_round";
 
 /**
  * Carrier sync. SMSA has no known account-level list endpoint, so AWBs are discovered from
  * parcels we already know about (Shopify tracking numbers, manifests, ledger) that are not
  * yet delivered, plus any delivered within the recheck window. A failed track call keeps
  * every existing event and state.
+ *
+ * Time-budgeted rounds: a round asks every due AWB once, in batches, least recently checked
+ * first, and may span several runs — a run stops between batches when its budget is used.
+ * The round's start is saved on the connection (syncPassStep = "carrier_round",
+ * syncPassStartedAt); an AWB is due in the round when it was last checked before the round
+ * started (minus `freshMinutes`). When no due AWB is left the round completes: lastSuccessAt
+ * and the watermark move, and the next run starts a new round. So a round finishes however
+ * many AWBs there are and however often the schedule runs. AWBs whose call failed (network,
+ * HTTP) stay due and are asked again; an AWB whose answer could not be read is counted as an
+ * issue but does not hold the round open.
  */
 export async function runCarrierSync(
   db: DB,
   source: CarrierSource,
-  opts: { kind: "incremental" | "retry" | "backfill" | "track"; triggeredBy?: string | null; recheckDays?: number },
+  opts: {
+    kind: "incremental" | "retry" | "backfill" | "track";
+    triggeredBy?: string | null;
+    recheckDays?: number;
+    batchSize?: number;
+    /** AWBs asked within this many minutes before a round starts are fresh and not asked again in it (not on backfill). Default 10. */
+    freshMinutes?: number;
+  } & BudgetOptions,
 ): Promise<SyncOutcome> {
+  const clock = opts.clock ?? Date.now;
+  const deadline = opts.deadline ?? clock() + (opts.budgetMs ?? syncTimeBudgetMs());
   const [conn] = await db.select().from(s.sourceConnections).where(eq(s.sourceConnections.id, source.connectionId));
   if (!conn) throw new Error(`Unknown connection ${source.connectionId}`);
   const runId = await startRun(db, conn.id, opts.kind, opts.triggeredBy ?? null, conn.completedWatermark);
+  if (!runId) return busyOutcome();
   const notes: string[] = [];
   let seen = 0,
     upserted = 0,
-    rejected = 0;
+    rejected = 0,
+    checked = 0,
+    total = 0;
+  let stopped = false;
+  let transient = 0;
+  let latestEvent: Date | null = null;
+  // Continue the saved round, or start a new one now.
+  const continuing = conn.syncPassStep === CARRIER_ROUND && !!conn.syncPassStartedAt;
+  const roundStart = continuing ? conn.syncPassStartedAt! : new Date();
+  let roundChecked = continuing ? (conn.syncPassRecords ?? 0) : 0;
+  let roundIssues = continuing ? (conn.syncPassIssues ?? 0) : 0;
+  if (!continuing) {
+    await db
+      .update(s.sourceConnections)
+      .set({ syncPassStep: CARRIER_ROUND, syncPassStartedAt: roundStart, syncPassRecords: 0, syncPassIssues: 0, syncCursor: null, syncPassQuery: null, syncPassSince: null, syncPassMaxUpdatedAt: null, syncPassMinCreatedAt: null })
+      .where(eq(s.sourceConnections.id, conn.id));
+  }
   try {
-    const check = await source.checkConnection();
+    if (deadline - clock() < MIN_CALL_MS) throw new SyncBudgetError();
+    const check = await source.checkConnection({ deadline });
     if (!check.ok) throw new NotConnectedError(check.error ?? "Connection check failed");
     const mappings = await db.select().from(s.statusMappings).where(eq(s.statusMappings.carrier, source.carrier));
     const recheckSince = new Date(Date.now() - (opts.recheckDays ?? 14) * 86400000);
     const known = await db
-      .select({ awb: s.parcels.awb })
+      .select({ awb: s.parcels.awb, lastTrackedAt: s.parcels.lastTrackedAt })
       .from(s.parcels)
       .where(
         and(
@@ -150,49 +637,123 @@ export async function runCarrierSync(
           eq(s.parcels.pieceId, ""),
           or(notInArray(s.parcels.physicalState, TERMINAL), isNull(s.parcels.deliveredAt), gte(s.parcels.deliveredAt, recheckSince)),
         ),
-      );
-    let shipments = [] as Awaited<ReturnType<CarrierSource["trackAwbs"]>>["shipments"];
+      )
+      .orderBy(sql`${s.parcels.lastTrackedAt} asc nulls first`, asc(s.parcels.awb));
+    const write = async (shipments: NormalizedShipment[], stamp: string[]) => {
+      await db.transaction(async (tx) => {
+        for (const sh of shipments) {
+          const r = await upsertShipment(tx, sh, { carrierAccountId: source.carrierAccountId, carrier: source.carrier, syncRunId: runId, source: source.mode === "demo" ? "fixture" : "api" }, mappings);
+          if (r.newEvents) upserted++;
+          for (const e of sh.events) if (!latestEvent || e.occurredAt > latestEvent) latestEvent = e.occurredAt;
+        }
+        if (stamp.length) {
+          await tx
+            .update(s.parcels)
+            .set({ lastTrackedAt: new Date() })
+            .where(and(eq(s.parcels.carrierAccountId, source.carrierAccountId), eq(s.parcels.pieceId, ""), inArray(s.parcels.awb, stamp)));
+        }
+        // Round progress is saved with the batch.
+        await tx.update(s.sourceConnections).set({ syncPassRecords: roundChecked, syncPassIssues: roundIssues }).where(eq(s.sourceConnections.id, conn.id));
+      });
+      seen += shipments.length;
+    };
+    const listed = new Set<string>();
     if (source.capabilities.listByDate && source.listShipments) {
       const since = conn.completedWatermark ? new Date(conn.completedWatermark.getTime() - 3600000) : new Date(Date.now() - 180 * 86400000);
       let cursor: string | null = null;
       do {
+        if (clock() + MIN_CALL_MS > deadline) {
+          stopped = true;
+          break;
+        }
         const page = await source.listShipments({ since, cursor });
-        shipments.push(...page.shipments);
+        for (const sh of page.shipments) listed.add(sh.awb);
+        await write(page.shipments, page.shipments.map((x) => x.awb));
         cursor = page.nextCursor;
       } while (cursor);
     }
-    const awbs = [...new Set(known.map((k) => k.awb))].filter((a) => !shipments.some((x) => x.awb === a));
-    if (awbs.length && source.capabilities.trackByAwb) {
-      const tr = await source.trackAwbs(awbs);
-      shipments = shipments.concat(tr.shipments);
-      for (const nf of tr.notFound) notes.push(`AWB ${nf} not returned by carrier (no change made)`);
-      for (const er of tr.errors) {
-        rejected++;
-        notes.push(`AWB ${er.awb}: ${er.error}`);
+    // Due in this round: not checked since the round started (minus the fresh window).
+    const freshMs = opts.kind === "backfill" ? 0 : (opts.freshMinutes ?? 10) * 60000;
+    const cutoff = roundStart.getTime() - freshMs;
+    const due = known.filter((k) => !k.lastTrackedAt || k.lastTrackedAt.getTime() < cutoff);
+    const awbs = [...new Set(due.map((k) => k.awb))].filter((a) => !listed.has(a));
+    total = awbs.length;
+    if (!stopped && awbs.length && source.capabilities.trackByAwb) {
+      const size = Math.max(1, opts.batchSize ?? CARRIER_BATCH);
+      let lastBatchMs = 0;
+      for (let i = 0; i < awbs.length; i += size) {
+        const t0 = clock();
+        if (t0 + Math.max(MIN_CALL_MS, lastBatchMs) > deadline) {
+          stopped = true;
+          break;
+        }
+        const batch = awbs.slice(i, i + size);
+        let tr: Awaited<ReturnType<CarrierSource["trackAwbs"]>>;
+        try {
+          tr = await source.trackAwbs(batch, { deadline });
+        } catch (e) {
+          if (e instanceof SyncBudgetError) {
+            stopped = true;
+            break;
+          }
+          throw e;
+        }
+        for (const nf of tr.notFound) notes.push(`AWB ${nf} not returned by carrier (no change made)`);
+        const unreadable: string[] = [];
+        for (const er of tr.errors) {
+          rejected++;
+          notes.push(`AWB ${er.awb}: ${er.error}`);
+          if (er.transient) transient++;
+          else if (er.awb !== "?") unreadable.push(er.awb);
+        }
+        const answered = tr.shipments.length + tr.notFound.length + unreadable.length;
+        roundChecked += answered;
+        roundIssues += unreadable.length;
+        // Failed calls are not stamped: those AWBs stay due and are asked again first.
+        // Unreadable answers are stamped (asked in this round) so they cannot hold it open.
+        await write(tr.shipments, [...tr.shipments.map((x) => x.awb), ...tr.notFound, ...unreadable]);
+        checked += answered + tr.errors.filter((er) => er.transient).length;
+        lastBatchMs = clock() - t0;
+        if (tr.shipments.length + tr.notFound.length + tr.errors.length < batch.length) {
+          // The adapter stopped early for the time budget: the rest waits for the next run.
+          stopped = true;
+          break;
+        }
       }
     }
-    seen = shipments.length;
-    let latestEvent: Date | null = null;
-    await db.transaction(async (tx) => {
-      for (const sh of shipments) {
-        const r = await upsertShipment(tx, sh, { carrierAccountId: source.carrierAccountId, carrier: source.carrier, syncRunId: runId, source: source.mode === "demo" ? "fixture" : "api" }, mappings);
-        if (r.newEvents) upserted++;
-        for (const e of sh.events) if (!latestEvent || e.occurredAt > latestEvent) latestEvent = e.occurredAt;
-      }
-    });
-    const complete = rejected === 0;
+    if (stopped) notes.push(`Checked ${checked} of ${total} parcels — continuing on the next sync`);
+    const roundDone = !stopped && transient === 0;
+    const status: s.SyncRunStatus = roundDone && rejected === 0 && roundIssues === 0 ? "succeeded" : "partial";
     const now = new Date();
-    await db.update(s.syncRuns).set({ status: complete ? "succeeded" : "partial", finishedAt: now, recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, notes, watermarkAdvanced: complete }).where(eq(s.syncRuns.id, runId));
+    if (roundDone) notes.push(`Round complete: ${roundChecked} parcel(s) checked${roundIssues ? `, ${roundIssues} answer(s) could not be read` : ""}`);
+    await db.update(s.syncRuns).set({ status, finishedAt: now, recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, notes, watermarkAdvanced: roundDone }).where(eq(s.syncRuns.id, runId));
     await db
       .update(s.sourceConnections)
       .set({
-        ...(complete ? { lastSuccessAt: now, lastError: null, completedWatermark: now } : { lastError: `Partial: ${rejected} AWB(s) failed` }),
+        ...(roundDone
+          ? {
+              lastSuccessAt: now,
+              completedWatermark: roundStart,
+              lastError: roundIssues ? `Last round: ${roundIssues} AWB answer(s) could not be read (see Recent sync runs)` : null,
+              syncPassStep: null,
+              syncPassStartedAt: null,
+              syncPassRecords: null,
+              syncPassIssues: null,
+            }
+          : transient
+            ? { lastError: `Partial: ${transient} AWB(s) could not be asked (carrier call failed); they are asked again on the next sync` }
+            : { lastError: null }),
         sourceDataAt: maxOf(conn.sourceDataAt, latestEvent),
         status: check.status === "connected" ? "connected" : "coverage_incomplete",
       })
       .where(eq(s.sourceConnections.id, conn.id));
-    return { runId, status: complete ? "succeeded" : "partial", recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, watermarkAdvanced: complete, notes };
+    return { runId, status, recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, watermarkAdvanced: roundDone, notes, inProgress: !roundDone };
   } catch (e) {
+    if (e instanceof SyncBudgetError) {
+      notes.push("No time left in this run — continuing on the next sync");
+      await db.update(s.syncRuns).set({ status: "partial", finishedAt: new Date(), notes }).where(eq(s.syncRuns.id, runId));
+      return { runId, status: "partial", recordsSeen: 0, recordsUpserted: 0, recordsRejected: 0, watermarkAdvanced: false, notes, inProgress: true };
+    }
     const msg = errMsg(e);
     await db.update(s.syncRuns).set({ status: "failed", finishedAt: new Date(), error: msg, notes }).where(eq(s.syncRuns.id, runId));
     await db
@@ -229,4 +790,4 @@ export function freshness(conn: typeof s.sourceConnections.$inferSelect, now = n
   return { ageMinutes: ageMin, stale, latestAttemptFailed, label };
 }
 
-export { inArray, sql };
+export { inArray, lt, sql };
