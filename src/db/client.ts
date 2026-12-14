@@ -32,7 +32,8 @@ export function getDb(): DB {
   const url = databaseUrl();
   if (!url) throw new Error("DATABASE_URL is not set. Copy .env.example to .env and configure PostgreSQL.");
   const globalForDb = globalThis as unknown as { __bbdSql?: ReturnType<typeof postgres> };
-  const client = globalForDb.__bbdSql ?? postgres(url, connectionOptions(url));
+  const runtimeUrl = poolerUrl(url);
+  const client = globalForDb.__bbdSql ?? postgres(runtimeUrl, connectionOptions(runtimeUrl));
   if (process.env.NODE_ENV !== "production") globalForDb.__bbdSql = client;
   _db = drizzlePg(client, { schema }) as unknown as DB;
   return _db;
@@ -50,6 +51,27 @@ export async function ensureDb(): Promise<void> {
 export function databaseUrl(kind: "pooled" | "direct" = "pooled") {
   if (kind === "direct") return process.env.DIRECT_URL || process.env.POSTGRES_URL_NON_POOLING || process.env.DATABASE_URL || process.env.POSTGRES_URL;
   return process.env.DATABASE_URL || process.env.POSTGRES_URL;
+}
+
+/**
+ * Supabase's shared pooler (Supavisor) on port 6543 is in transaction mode. There, queries
+ * issued concurrently from a page can leave server connections stuck mid-query (seen live:
+ * backends "active / ClientRead" for minutes, and the page never loads). The same pooler
+ * host serves session mode on port 5432, where each client connection keeps its own server
+ * connection, so use that by default. DB_POOLER_MODE=transaction keeps 6543.
+ */
+export function poolerUrl(url: string): string {
+  if ((process.env.DB_POOLER_MODE ?? "session") !== "session") return url;
+  try {
+    const u = new URL(url);
+    if (u.hostname.endsWith(".pooler.supabase.com") && u.port === "6543") {
+      u.port = "5432";
+      return u.toString();
+    }
+  } catch {
+    /* not a URL: leave it to postgres() to report */
+  }
+  return url;
 }
 
 /**

@@ -15,7 +15,7 @@ import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { sql } from "drizzle-orm";
 import * as schema from "../src/db/schema";
-import { connectionOptions, databaseUrl, setDb, type DB } from "../src/db/client";
+import { connectionOptions, databaseUrl, poolerUrl, setDb, type DB } from "../src/db/client";
 import { runMigrations } from "../src/db/migrate";
 import { loadDemo } from "../src/services/demo";
 import { bootstrapConfig } from "../src/services/bootstrap";
@@ -31,10 +31,23 @@ async function main() {
     console.log("vercel-build: MIGRATE_ON_BUILD=false; skipping migrations.");
     return;
   }
-  const client = postgres(url, { ...connectionOptions(url), max: 1 });
+  const client = postgres(poolerUrl(url), { ...connectionOptions(poolerUrl(url)), max: 1 });
   const db = drizzle(client, { schema }) as unknown as DB;
   setDb(db);
   try {
+    // Server connections left stuck mid-query by the transaction pooler (a query "active" but
+    // waiting on its client for 5+ minutes) hold table locks that would block a migration.
+    const stuck = (await db
+      .execute(sql`
+      select count(pg_terminate_backend(pid))::int as n from pg_stat_activity
+      where datname = current_database() and usename = current_user and pid <> pg_backend_pid()
+        and application_name = 'Supavisor' and state = 'active' and wait_event = 'ClientRead'
+        and query_start < now() - interval '5 minutes'`)
+      .catch((e) => {
+        console.log(`vercel-build: could not check for stuck connections (${reason(e)}).`);
+        return [];
+      })) as unknown as { n: number }[];
+    if (stuck[0]?.n) console.log(`vercel-build: closed ${stuck[0].n} stuck database connection(s).`);
     const applied = await runMigrations(db);
     console.log(`vercel-build: migrations applied: ${applied}`);
     const demo = process.env.DEMO_MODE === "true" && process.env.ALLOW_DEMO_IN_PRODUCTION === "true";
