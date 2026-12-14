@@ -71,6 +71,10 @@ export function connectionOptions(url: string): postgres.Options<Record<string, 
     connect_timeout: 15,
     ssl: local || /sslmode=disable/.test(url) ? undefined : "require",
     onnotice: () => {},
+    // DB_DEBUG=true: log each query's start (SQL text only, never parameter values) to find a slow or stuck query.
+    ...(process.env.DB_DEBUG === "true"
+      ? { debug: (conn: number, query: string) => console.log(JSON.stringify({ msg: "db_query", conn, t: Date.now(), q: query.replace(/\s+/g, " ").slice(0, 140) })) }
+      : {}),
   };
 }
 
