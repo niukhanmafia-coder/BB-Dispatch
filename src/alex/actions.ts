@@ -13,7 +13,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
 import { can, type Permission } from "@/auth/rbac";
-import { requireStore, ValidationError, type Actor } from "@/services/actor";
+import { requireCan, requireStore, ValidationError, type Actor } from "@/services/actor";
 import * as A from "@/services/actions";
 import { retrySource } from "@/services/sync";
 
@@ -276,6 +276,8 @@ export const ACTION_TTL_MS = 30 * 60_000;
 
 /** Run a pending proposal for the user who asked. */
 export async function executeAction(db: DB, actor: Actor, actionId: string) {
+  // A user who lost Alex (e.g. Logistics) cannot confirm proposals that were pending before.
+  requireCan(actor, "alex.use");
   const [row] = await db.select().from(s.alexActions).where(eq(s.alexActions.id, actionId));
   if (!row || row.userId !== actor.id) throw new ValidationError("Proposal not found");
   if (row.status !== "pending") throw new ValidationError(`This proposal is already ${row.status}`);
@@ -303,6 +305,7 @@ export async function executeAction(db: DB, actor: Actor, actionId: string) {
 }
 
 export async function cancelAction(db: DB, actor: Actor, actionId: string) {
+  requireCan(actor, "alex.use");
   const r = await db
     .update(s.alexActions)
     .set({ status: "canceled", decidedAt: new Date() })

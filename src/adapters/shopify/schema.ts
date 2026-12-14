@@ -104,3 +104,103 @@ export const identityResponse = z.object({
     .optional(),
   errors: z.array(z.object({ message: z.string() })).optional(),
 });
+
+// ---------------------------------------------------------------- tracking writer (tracking-write.ts)
+
+const gqlErrors = z
+  .array(z.object({ message: z.string().default(""), extensions: z.record(z.string(), z.unknown()).optional() }))
+  .optional();
+const gqlExtensions = z
+  .object({
+    cost: z
+      .object({
+        requestedQueryCost: z.number().optional(),
+        actualQueryCost: z.number().nullable().optional(),
+        throttleStatus: z.object({ maximumAvailable: z.number(), currentlyAvailable: z.number(), restoreRate: z.number() }).partial().optional(),
+      })
+      .partial()
+      .optional(),
+  })
+  .partial()
+  .optional();
+const pageInfo = z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable().optional() });
+const trackingInfo = z.object({ company: z.string().nullable().optional(), number: z.string().nullable().optional(), url: z.string().nullable().optional() });
+
+export const foLineNode = z.object({
+  id: z.string(),
+  remainingQuantity: z.number().int(),
+  totalQuantity: z.number().int(),
+  requiresShipping: z.boolean(),
+  sku: z.string().nullable().optional(),
+  lineItem: z.object({ id: z.string() }).nullable().optional(),
+});
+export const foLinesConnection = z.object({ pageInfo, nodes: z.array(foLineNode) });
+export const foNode = z.object({
+  id: z.string(),
+  status: z.string(),
+  requestStatus: z.string().nullable().optional(),
+  fulfillAt: z.string().nullable().optional(),
+  assignedLocation: z.object({ name: z.string().nullable().optional(), location: z.object({ id: z.string() }).nullable().optional() }).nullable().optional(),
+  deliveryMethod: z.object({ methodType: z.string().nullable().optional() }).nullable().optional(),
+  fulfillmentHolds: z.array(z.object({ id: z.string().nullable().optional(), reason: z.string().nullable().optional(), displayReason: z.string().nullable().optional() })).default([]),
+  supportedActions: z.array(z.object({ action: z.string() })).default([]),
+  lineItems: foLinesConnection,
+});
+export const fulfillmentNode = z.object({
+  id: z.string(),
+  status: z.string(),
+  createdAt: z.string().nullable().optional(),
+  location: z.object({ id: z.string() }).nullable().optional(),
+  trackingInfo: z.array(trackingInfo).default([]),
+});
+
+export const FulfillmentStateSchema = z.object({
+  data: z
+    .object({
+      order: z
+        .object({
+          id: z.string(),
+          name: z.string(),
+          test: z.boolean(),
+          cancelledAt: z.string().nullable(),
+          closed: z.boolean(),
+          fulfillmentOrders: z.object({ pageInfo, nodes: z.array(foNode) }),
+          fulfillments: z.array(fulfillmentNode).default([]),
+        })
+        .nullable(),
+    })
+    .nullable()
+    .optional(),
+  errors: gqlErrors,
+  extensions: gqlExtensions,
+});
+
+export const FulfillmentOrdersPageSchema = z.object({
+  data: z.object({ order: z.object({ fulfillmentOrders: z.object({ pageInfo, nodes: z.array(foNode) }) }).nullable() }).nullable().optional(),
+  errors: gqlErrors,
+  extensions: gqlExtensions,
+});
+export const FulfillmentOrderLinesPageSchema = z.object({
+  data: z.object({ fulfillmentOrder: z.object({ lineItems: foLinesConnection }).nullable() }).nullable().optional(),
+  errors: gqlErrors,
+  extensions: gqlExtensions,
+});
+
+const userErrors = z.array(z.object({ field: z.array(z.string()).nullable().optional(), message: z.string().default("") })).default([]);
+export const mutationFulfillment = z.object({
+  id: z.string(),
+  status: z.string().nullable().optional(),
+  createdAt: z.string().nullable().optional(),
+  trackingInfo: z.array(trackingInfo).default([]),
+  fulfillmentLineItems: z.object({ nodes: z.array(z.object({ quantity: z.number().int(), lineItem: z.object({ id: z.string() }) })) }).optional(),
+});
+const payload = z.object({
+  fulfillment: mutationFulfillment.nullable().optional(),
+  fulfillmentOrder: z.object({ id: z.string(), status: z.string().nullable().optional() }).nullable().optional(),
+  userErrors,
+});
+export const MutationOutcomeSchema = z.object({
+  data: z.record(z.string(), payload.nullable()).nullable().optional(),
+  errors: gqlErrors,
+  extensions: gqlExtensions,
+});

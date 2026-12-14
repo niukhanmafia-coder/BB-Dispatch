@@ -1,7 +1,9 @@
 /**
  * Adapter contracts. Every source (Shopify ME, Shopify KSA, SMSA, GeoHaul) has its own
  * adapter with: identity/permission check, schema-validated responses, and normalized
- * output. Adapters are READ-ONLY: no AWB creation/cancellation, no Shopify writes.
+ * output. Adapters are READ-ONLY: no AWB creation/cancellation. The app's one Shopify write
+ * (tracking on fulfilment, docs/ROLES_AND_TRACKING.md) lives only in
+ * src/adapters/shopify/tracking-write.ts.
  */
 import type { ConsigneeIdStatus } from "@/db/schema";
 
@@ -11,6 +13,8 @@ export interface ConnectionCheck {
   identity?: Record<string, unknown>;
   scopes?: string[];
   missingScopes?: string[];
+  /** Shopify only: whether the token can add tracking (write_merchant_managed_fulfillment_orders). */
+  trackingUpdates?: "allowed" | "missing";
   coverageNotes: string[];
   endpointVerified: boolean;
   error?: string;

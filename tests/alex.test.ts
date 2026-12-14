@@ -46,7 +46,9 @@ describe("Alex proposals", () => {
     const [before] = await db.select().from(s.obligations).where(eq(s.obligations.id, ob.id));
     expect(before.ownerUserId).not.toBe(dispatcher.id);
 
-    await expect(executeAction(db, dispatcher, p.actionId!)).rejects.toThrow(/not found/);
+    // Logistics has no Alex at all; another Alex user cannot run someone else's proposal.
+    await expect(executeAction(db, dispatcher, p.actionId!)).rejects.toThrow(/alex\.use/);
+    await expect(executeAction(db, await actorFor(db, "cs@demo.local"), p.actionId!)).rejects.toThrow(/not found/);
     const r = await executeAction(db, lead, p.actionId!);
     expect(r.status).toBe("done");
     const [after] = await db.select().from(s.obligations).where(eq(s.obligations.id, ob.id));

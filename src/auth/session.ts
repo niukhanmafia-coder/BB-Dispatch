@@ -6,7 +6,7 @@ import bcrypt from "bcryptjs";
 import { and, eq, gt, sql } from "drizzle-orm";
 import { getDb } from "@/db/client";
 import * as s from "@/db/schema";
-import { can, ForbiddenError, type Permission } from "./rbac";
+import { can, canSignIn, ForbiddenError, type Permission } from "./rbac";
 
 export const SESSION_COOKIE = "bbd_session";
 const SESSION_HOURS = 12;
@@ -40,7 +40,12 @@ export async function getCurrentUser(): Promise<CurrentUser | null> {
   const db = getDb();
   const [sess] = await db.select().from(s.sessions).where(and(eq(s.sessions.id, hashToken(token)), gt(s.sessions.expiresAt, new Date())));
   if (!sess) return null;
-  return loadUserScope(sess.userId);
+  const u = await loadUserScope(sess.userId);
+  // The role is re-read on every request: a user moved to a token-only role (the ALEX
+  // service account) loses any open browser session at once. The agent API authenticates
+  // bearer tokens through loadUserScope directly and is unaffected.
+  if (!u || !canSignIn(u.role)) return null;
+  return u;
 }
 
 export async function requireUser(): Promise<CurrentUser> {
@@ -63,7 +68,8 @@ export async function login(email: string, password: string): Promise<{ ok: true
   const db = getDb();
   const [u] = await db.select().from(s.users).where(sql`lower(${s.users.email}) = lower(${email.trim()})`);
   const generic = "Email or password is incorrect.";
-  if (!u || !u.active) {
+  // Token-only roles (ALEX agent) cannot sign in; same message so the account is not revealed.
+  if (!u || !u.active || !canSignIn(u.role)) {
     await bcrypt.compare(password, dummyHash()); // timing equalisation
     return { ok: false, error: generic };
   }

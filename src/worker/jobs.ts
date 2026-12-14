@@ -13,6 +13,7 @@ import { SYSTEM_ACTOR } from "@/services/actor";
 import { reconcile } from "@/reconcile/engine";
 import { log } from "@/lib/log";
 import { refreshOpenClawItems, retryFailedOpenClawNotifies } from "@/services/openclaw";
+import { sweepExpiredTrackingLocks } from "@/services/tracking";
 
 export type JobType = "sync_all" | "brief" | "sop_insights" | "reconcile" | "prune";
 
@@ -34,6 +35,14 @@ export async function enqueue(db: DB, type: JobType, payload: Record<string, unk
 /** Decide which periodic jobs are due at `now` (GST wall clock) and enqueue them once. */
 export async function schedule(db: DB, now: Date, intervalMinutes: number) {
   const created: string[] = [];
+  // Shopify tracking pushes whose 120 s lock expired (the process died mid-push) become
+  // "needs check". Never calls Shopify; never fails the tick.
+  try {
+    const n = await sweepExpiredTrackingLocks(db, now);
+    if (n) created.push(`tracking_locks_expired:${n}`);
+  } catch (e) {
+    log.error("tracking lock sweep failed", { error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
+  }
   const bucket = Math.floor(now.getTime() / (intervalMinutes * 60000));
   if (await enqueue(db, "sync_all", {}, { dedupeKey: `sync_all:${bucket}` })) created.push("sync_all");
   const date = localDate(now, OPS_TZ);

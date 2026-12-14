@@ -12,7 +12,8 @@ import { cache } from "react";
 import { and, desc, eq, gte, inArray, lt, not, or, sql, type SQL } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
-import { deriveOrderStage, needsActionRank, OPEN_STAGES, PARCEL_WORDS, STAGE_ORDER, type OrderStage, type StageParcel } from "@/domain/order-stage";
+import { deriveOrderStage, needsActionRank, NEW_ORDER_STEP, NEXT_STEP, OPEN_STAGES, PARCEL_WORDS, STAGE_ORDER, type OrderStage, type StageParcel } from "@/domain/order-stage";
+import { can } from "@/auth/rbac";
 import { OPEN_STATUSES } from "@/domain/status";
 import { addDays, localDate, OPS_TZ, zonedToUtc } from "@/domain/time";
 import { isDemoMode } from "@/lib/demo";
@@ -141,6 +142,27 @@ export interface DerivedOrder {
   outForDeliveryAt: Date | null;
   /** The order's AWBs as the board sees them (master rows, else pieces), with booking time. */
   awbs: { awb: string; at: Date }[];
+  /** Stage reason / next step before any ALEX wording (for roles without openclaw.view). */
+  plain: { reason: string; nextStep: string | null };
+}
+
+/**
+ * Role view of a derived order (never mutates the cached derivation). Without openclaw.view
+ * (Logistics) the server drops every ALEX detail: no item, no "ALEX has it" wording. The New
+ * next step is worded per role (§A.5).
+ */
+export function forActor(d: DerivedOrder, actor: Pick<Actor, "role">): DerivedOrder {
+  const seesAlex = can(actor.role, "openclaw.view");
+  const step = (x: string | null) => (x === NEXT_STEP.newOrder && !can(actor.role, "openclaw.send") && can(actor.role, "tracking.update") ? NEW_ORDER_STEP.logistics : x);
+  if (seesAlex) {
+    const nextStep = step(d.row.nextStep);
+    return nextStep === d.row.nextStep ? d : { ...d, row: { ...d.row, nextStep } };
+  }
+  return {
+    ...d,
+    hasOpenOpenClawItem: false,
+    row: { ...d.row, openclaw: null, withAlex: false, reason: d.plain.reason, nextStep: step(d.plain.nextStep) },
+  };
 }
 
 /** Items with no answer from ALEX within this many hours expire; the order can be sent again. */
@@ -342,7 +364,7 @@ export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL 
       reason = reported.i.resultAwb ? `ALEX reported AWB ${reported.i.resultAwb} – waiting to see it in Shopify/SMSA` : "ALEX says it is processed – waiting to see the AWB";
       nextStep = "Nothing to do now – the order moves on when the AWB shows up in Shopify or SMSA.";
     } else if (withAlex) {
-      nextStep = res.late ? "Operations Manager: ALEX has it but it is late – check with ALEX today." : "Nothing to do now – ALEX has it. If no AWB shows up within a day, check with ALEX.";
+      nextStep = res.late ? "Operations Specialist: ALEX has it but it is late – check with ALEX today." : "Nothing to do now – ALEX has it. If no AWB shows up within a day, check with ALEX.";
     }
     const ofdTimes = oParcels.map((p) => ofdBy.get(p.id)).filter((d): d is Date => !!d).map((d) => d.getTime());
 
@@ -391,6 +413,7 @@ export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL 
       hasOpenOpenClawItem: hasOpen,
       outForDeliveryAt: ofdTimes.length ? new Date(Math.max(...ofdTimes)) : null,
       awbs: oParcels.map((p) => ({ awb: p.awb, at: p.bookedAt ?? p.createdAt })),
+      plain: { reason: res.reason, nextStep: res.nextStep },
     });
   }
   return { orders: out, capped };
@@ -482,10 +505,12 @@ export async function boardSelection(db: DB, actor: Actor, f: BoardFilters, now 
   }
 
   const inRange = (r: BoardRow) => ignoreDates || OPEN_STAGES.includes(r.stage) || (r.orderedAt >= fromUtc && r.orderedAt < toUtc);
-  let base = derived.filter((d) => inRange(d.row));
+  let base = derived.filter((d) => inRange(d.row)).map((d) => forActor(d, actor));
   if (f.needsAction) base = base.filter((d) => d.row.needsAction);
-  if (f.withOpenClaw) base = base.filter((d) => !!d.row.openclaw);
-  if (f.alexState) base = base.filter((d) => d.row.withAlex === (f.alexState === "with"));
+  // ALEX filters only for roles that may see ALEX (ignored for Logistics).
+  const seesAlex = can(actor.role, "openclaw.view");
+  if (f.withOpenClaw && seesAlex) base = base.filter((d) => !!d.row.openclaw);
+  if (f.alexState && seesAlex) base = base.filter((d) => d.row.withAlex === (f.alexState === "with"));
 
   const stage = f.stage ?? "all";
   let selected = base.filter((d) => (stage === "all" ? true : stage === "open" ? OPEN_STAGES.includes(d.row.stage) : stage === "not_delivered" ? NOT_DELIVERED_STAGES.includes(d.row.stage) : d.row.stage === stage));
@@ -564,11 +589,14 @@ export interface OrderSummary {
 /** Plain summary panel for one order (null when missing, a test order or out of scope). */
 export async function orderSummary(db: DB, actor: Actor, orderId: string, now = new Date()): Promise<OrderSummary | null> {
   if (!/^[0-9a-f-]{36}$/i.test(orderId)) return null;
-  const [d] = await deriveOrders(db, storeScope(actor, "all"), eq(s.orders.id, orderId), now);
-  if (!d) return null;
+  const [raw] = await deriveOrders(db, storeScope(actor, "all"), eq(s.orders.id, orderId), now);
+  if (!raw) return null;
+  const d = forActor(raw, actor);
   const r = d.row;
   const delivered = r.stage === "delivered" ? r.lastDeliveredAt : null;
-  const items = await db
+  const items = !can(actor.role, "openclaw.view")
+    ? []
+    : await db
     .select({ i: s.openclawRequestItems, notifyStatus: s.openclawRequests.notifyStatus })
     .from(s.openclawRequestItems)
     .innerJoin(s.openclawRequests, eq(s.openclawRequests.id, s.openclawRequestItems.requestId))

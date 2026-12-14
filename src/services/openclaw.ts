@@ -7,9 +7,11 @@
  *   (b) optionally POSTs one short notification to the owner's OpenClaw gateway
  *       (`/hooks/agent`), so ALEX does the work with ALEX's OWN tools;
  *   (c) lets ALEX (with a process-scope agent token) read those requests and report results.
- * The app itself still never books or cancels AWBs, fulfils Shopify orders, changes
- * inventory, refunds or messages customers. A reported AWB never moves an order's stage:
- * only Shopify/carrier data does.
+ * The app itself still never books or cancels AWBs, changes inventory, refunds or messages
+ * customers. It writes tracking to Shopify only through src/adapters/shopify/tracking-write.ts
+ * (the "Update AWB" card, docs/ROLES_AND_TRACKING.md); ALEX reports never push — ALEX updates
+ * Shopify with its own tools (owner decision §I.1). A reported AWB never moves an order's
+ * stage: only Shopify/carrier data does.
  *
  * Data minimisation: the notification carries store, order number, numeric Shopify order
  * ID, SKU × quantity, an app link and the request ID. Never customer names, contact

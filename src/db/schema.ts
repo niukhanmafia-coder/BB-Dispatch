@@ -38,7 +38,7 @@ const createdAt = () => ts("created_at").notNull().defaultNow();
 // Organisation, users, sessions
 // ---------------------------------------------------------------------------
 
-export type Role = "warehouse" | "dispatch" | "customer_service" | "ops_manager" | "admin";
+export type Role = "warehouse" | "dispatch" | "customer_service" | "ops_manager" | "admin" | "openclaw_agent";
 
 export const stores = pgTable("stores", {
   id: text("id").primaryKey(), // 'me' | 'ksa'
@@ -1049,5 +1049,61 @@ export const openclawRequestItems = pgTable(
     index("openclaw_items_request_idx").on(t.requestId),
     index("openclaw_items_order_idx").on(t.orderId),
     uniqueIndex("openclaw_items_one_open_per_order_uq").on(t.orderId).where(sql`${t.status} in ('pending','sent','acknowledged')`),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// "Update AWB" → Shopify tracking (docs/ROLES_AND_TRACKING.md §D, owner decisions §I).
+// One row per (order, AWB): the idempotency key. At most one push "sending" per order.
+// The only Shopify write the app makes goes through src/adapters/shopify/tracking-write.ts.
+// ---------------------------------------------------------------------------
+
+export type TrackingUpdateStatus = "saved" | "sending" | "sent" | "failed" | "needs_check" | "blocked" | "superseded";
+/** create: new fulfillment(s); update: replace tracking on existing fulfillment(s); create_update: both in one push. */
+export type TrackingPlanKind = "create" | "update" | "create_update" | "noop";
+export type TrackingResult = "created" | "updated" | "created_updated" | "already_on_shopify";
+
+export const shopifyTrackingUpdates = pgTable(
+  "shopify_tracking_updates",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orderId: uuid("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+    storeId: text("store_id").notNull().references(() => stores.id),
+    carrier: text("carrier").$type<Carrier>().notNull(),
+    carrierAccountId: text("carrier_account_id").notNull().references(() => carrierAccounts.id),
+    awb: text("awb").notNull(), // upper-case, AWB_RE
+    trackingCompany: text("tracking_company").notNull(), // "SMSA Express" | "GeoHaul Express"
+    trackingUrl: text("tracking_url"),
+    status: text("status").$type<TrackingUpdateStatus>().notNull().default("saved"),
+    plan: text("plan").$type<TrackingPlanKind | null>(),
+    result: text("result").$type<TrackingResult | null>(),
+    /** Existing fulfillments whose tracking this push replaces (Shopify GIDs). */
+    targetFulfillmentIds: jsonb("target_fulfillment_ids").$type<string[]>().notNull().default([]),
+    /** Fulfillment orders fulfilled by this push (Shopify GIDs). */
+    fulfillmentOrderIds: jsonb("fulfillment_order_ids").$type<string[]>().notNull().default([]),
+    /** Every fulfillment this row created or updated on Shopify (GIDs). */
+    shopifyFulfillmentIds: jsonb("shopify_fulfillment_ids").$type<string[]>().notNull().default([]),
+    oldTrackingNumbers: jsonb("old_tracking_numbers").$type<string[]>().notNull().default([]),
+    customerNotified: boolean("customer_notified").notNull().default(false),
+    attempts: integer("attempts").notNull().default(0),
+    lastAttemptAt: ts("last_attempt_at"),
+    lockedUntil: ts("locked_until"),
+    lastErrorCode: text("last_error_code"),
+    /** Mapped message ≤200 chars, never a raw response body. */
+    lastError: text("last_error"),
+    source: text("source").$type<"user">().notNull().default("user"),
+    createdBy: uuid("created_by").references(() => users.id),
+    createdByName: text("created_by_name").notNull(),
+    pushedAt: ts("pushed_at"),
+    pushedBy: uuid("pushed_by").references(() => users.id),
+    pushedByName: text("pushed_by_name"),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("tracking_updates_order_awb_uq").on(t.orderId, t.awb),
+    uniqueIndex("tracking_updates_one_sending_per_order_uq").on(t.orderId).where(sql`${t.status} = 'sending'`),
+    index("tracking_updates_store_status_idx").on(t.storeId, t.status),
+    index("tracking_updates_awb_idx").on(t.awb),
   ],
 );

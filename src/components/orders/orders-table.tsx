@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import type { BoardRow } from "@/services/board";
 import { ageWords } from "@/domain/order-stage";
 import { Help } from "@/components/help";
@@ -71,10 +71,24 @@ function AgeCell({ r, now, chip }: { r: BoardRow; now: Date; chip: boolean }) {
   );
 }
 
-/** One button per order that fits the case: Send to ALEX, Track on GeoHaul/SMSA, or Open order. */
-export function ActionCell({ r, canSend, wide = false }: { r: BoardRow; canSend: boolean; wide?: boolean }) {
+/** Stages where an order can still get its first AWB ("Add AWB" for people who update AWBs). */
+const NEEDS_AWB = new Set(["new", "waiting", "problem"]);
+
+/**
+ * One button per order that fits the case: Send to ALEX, Track on GeoHaul/SMSA, Add AWB (opens
+ * the order's "AWB & Shopify tracking" card), or Open order. The page passes the permissions.
+ */
+export function ActionCell({ r, canSend, canTrack = false, wide = false }: { r: BoardRow; canSend: boolean; canTrack?: boolean; wide?: boolean }) {
   if (canSend && r.canSendToOpenClaw) return <SendOneButton orderId={r.orderId} orderNumber={r.orderNumber} storeId={r.storeId} full={wide} />;
   if (r.tracking.link && r.tracking.awb && TRACKABLE.has(r.stage)) return <TrackLink link={r.tracking.link} awb={r.tracking.awb} variant={wide ? "wide" : "button"} className={wide ? "w-full sm:w-auto" : undefined} />;
+  if (canTrack && !r.tracking.awb && NEEDS_AWB.has(r.stage)) {
+    return (
+      <Link href={`/orders/${r.orderId}#update-awb`} className={cx(wide ? btn.primary : btn.small, "whitespace-nowrap", wide && "w-full sm:w-auto")} aria-label={`Add AWB for ${r.storeId.toUpperCase()} ${r.orderNumber}`}>
+        <Plus className={wide ? "size-4" : "size-3.5"} aria-hidden="true" strokeWidth={2} />
+        Add AWB
+      </Link>
+    );
+  }
   return (
     <Link href={`/orders/${r.orderId}`} className={cx(wide ? btn.secondary : btn.small, "whitespace-nowrap", wide && "w-full sm:w-auto")} aria-label={`Open ${r.storeId.toUpperCase()} ${r.orderNumber}`}>
       Open order
@@ -116,9 +130,28 @@ export function Pagination({ total, page, pageSize, hrefFor, noun = "orders" }: 
 /**
  * The orders list: a table on wide screens, cards on phones/tablets. Same content in both.
  * Checkboxes and "Send to ALEX" render only for users who may send (client islands read the
- * permission from the provider; the server re-checks on send).
+ * permission from the provider; the server re-checks on send). ALEX badges only with
+ * `canView` (the server already drops them for Logistics); "Add AWB" only with `canTrack`.
  */
-export function OrdersTable({ rows, now, canSend, variant = "all", empty, caption }: { rows: BoardRow[]; now: Date; canSend: boolean; variant?: "all" | "needs"; empty: string; caption: string }) {
+export function OrdersTable({
+  rows,
+  now,
+  canSend,
+  canView = false,
+  canTrack = false,
+  variant = "all",
+  empty,
+  caption,
+}: {
+  rows: BoardRow[];
+  now: Date;
+  canSend: boolean;
+  canView?: boolean;
+  canTrack?: boolean;
+  variant?: "all" | "needs";
+  empty: string;
+  caption: string;
+}) {
   if (!rows.length) return <Empty>{empty}</Empty>;
   const eligible = rows.filter((r) => r.canSendToOpenClaw).map((r) => r.orderId);
   const label = (r: BoardRow) => `${r.storeId.toUpperCase()} ${r.orderNumber}`;
@@ -185,8 +218,8 @@ export function OrdersTable({ rows, now, canSend, variant = "all", empty, captio
                     <StageBadge stage={r.stage} />
                   </div>
                   <Reason r={r} />
-                  <WhatToDo r={r} canSend={canSend} className="mt-1" />
-                  {r.openclaw && (
+                  <WhatToDo r={r} canSend={canSend} canTrack={canTrack} className="mt-1" />
+                  {canView && r.openclaw && (
                     <div className="mt-1.5">
                       <OpenClawBadge item={r.openclaw} now={now} />
                     </div>
@@ -199,7 +232,7 @@ export function OrdersTable({ rows, now, canSend, variant = "all", empty, captio
                   <AgeCell r={r} now={now} chip={variant !== "needs"} />
                 </td>
                 <td className={cx(tbl.td, "text-right")}>
-                  <ActionCell r={r} canSend={canSend} />
+                  <ActionCell r={r} canSend={canSend} canTrack={canTrack} />
                 </td>
               </tr>
             ))}
@@ -226,8 +259,8 @@ export function OrdersTable({ rows, now, canSend, variant = "all", empty, captio
             </div>
             <Reason r={r} />
             {r.late && r.lateText && <div className="mt-1 text-xs font-medium text-[#a1231f]">{r.lateText}</div>}
-            <WhatToDo r={r} canSend={canSend} className="mt-1.5" />
-            {r.openclaw && (
+            <WhatToDo r={r} canSend={canSend} canTrack={canTrack} className="mt-1.5" />
+            {canView && r.openclaw && (
               <div className="mt-2">
                 <OpenClawBadge item={r.openclaw} now={now} />
               </div>
@@ -254,7 +287,7 @@ export function OrdersTable({ rows, now, canSend, variant = "all", empty, captio
                   </>
                 )}
               </span>
-              <ActionCell r={r} canSend={canSend} />
+              <ActionCell r={r} canSend={canSend} canTrack={canTrack} />
             </div>
           </li>
         ))}

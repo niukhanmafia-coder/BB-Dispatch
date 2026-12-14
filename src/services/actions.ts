@@ -3,8 +3,9 @@
  * writes facts (never derived quantities), records an audit entry, then re-runs the
  * deterministic reconciliation so every screen reflects the change immediately.
  *
- * None of these call Shopify, SMSA or GeoHaul. The app cannot create/cancel AWBs, fulfill
- * orders, change inventory, refund, or message customers.
+ * None of these call Shopify, SMSA or GeoHaul. The app cannot create/cancel AWBs, change
+ * inventory, refund, or message customers. Its one Shopify write — tracking on fulfilment
+ * (docs/ROLES_AND_TRACKING.md) — lives in services/tracking.ts, not here.
  */
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { createHash, randomBytes } from "node:crypto";
@@ -19,7 +20,7 @@ import { validateCalendarConfig } from "@/domain/calendar";
 import { ensureParcel, remapEvents } from "@/sync/writer";
 import { audit } from "./audit";
 import { requireCan, requireStore, ValidationError, type Actor } from "./actor";
-import { ROLE_LABEL } from "@/auth/rbac";
+import { can, ROLE_LABEL } from "@/auth/rbac";
 
 const txt = (v: unknown, max = 500) => String(v ?? "").trim().slice(0, max);
 
@@ -90,7 +91,7 @@ export async function resolveCase(db: DB, actor: Actor, input: { caseId: string;
   await db.transaction(async (tx) => {
     const c = await caseInScope(tx, actor, input.caseId);
     if (c.status === "resolved" || c.status === "dismissed") throw new ValidationError("Case already closed");
-    if (["unmapped_status"].includes(c.type) && actor.role !== "admin") throw new ValidationError("Only a Logistics Lead can close this case type");
+    if (["unmapped_status"].includes(c.type) && actor.role !== "admin") throw new ValidationError("Only the Admin / Owner can close this case type");
     await tx.update(s.reviewCases).set({ status: input.dismiss ? "dismissed" : "resolved", resolvedAt: new Date(), resolvedBy: actor.id, resolution, autoResolved: false }).where(eq(s.reviewCases.id, c.id));
     await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: input.dismiss ? "dismiss_case" : "resolve_case", entityType: "review_case", entityId: c.id, storeId: c.storeId, oldValue: { status: c.status }, newValue: { status: input.dismiss ? "dismissed" : "resolved" }, reason: resolution });
   });
@@ -424,7 +425,7 @@ export async function voidSplit(db: DB, actor: Actor, input: { splitId: string; 
     const [sp] = await tx.select().from(s.fulfillmentSplits).where(eq(s.fulfillmentSplits.id, input.splitId));
     if (!sp || sp.status === "voided") throw new ValidationError("Split not found");
     requireStore(actor, sp.storeId);
-    if (sp.status === "approved" && actor.role !== "admin") throw new ValidationError("Only a Logistics Lead can void an approved split");
+    if (sp.status === "approved" && actor.role !== "admin") throw new ValidationError("Only the Admin / Owner can void an approved split");
     await tx.update(s.fulfillmentSplits).set({ status: "voided" }).where(eq(s.fulfillmentSplits.id, sp.id));
     await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: "void_split", entityType: "order_line", entityId: sp.lineId, storeId: sp.storeId, reason });
   });
@@ -554,9 +555,11 @@ export async function createUser(db: DB, actor: Actor, input: { email: string; n
   requireCan(actor, "admin.users");
   const email = txt(input.email, 200).toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new ValidationError("Valid email required");
-  if (input.password.length < 12) throw new ValidationError("Password must be at least 12 characters");
   if (!(Object.keys(ROLE_LABEL) as s.Role[]).includes(input.role)) throw new ValidationError("Unknown role");
-  const hash = await bcrypt.hash(input.password, 11);
+  // The ALEX service account cannot sign in: it gets a random password nobody knows.
+  const password = input.role === "openclaw_agent" ? randomBytes(32).toString("base64url") : input.password;
+  if (password.length < 12) throw new ValidationError("Password must be at least 12 characters");
+  const hash = await bcrypt.hash(password, 11);
   return db.transaction(async (tx) => {
     const [u] = await tx.insert(s.users).values({ email, name: txt(input.name, 100), role: input.role, passwordHash: hash }).returning({ id: s.users.id });
     if (input.role !== "admin" && input.storeIds.length) await tx.insert(s.userStores).values(input.storeIds.map((storeId) => ({ userId: u.id, storeId })));
@@ -580,23 +583,27 @@ export async function updateUser(db: DB, actor: Actor, input: { userId: string; 
       await tx.delete(s.userStores).where(eq(s.userStores.userId, u.id));
       if (input.storeIds.length) await tx.insert(s.userStores).values(input.storeIds.map((storeId) => ({ userId: u.id, storeId })));
     }
-    if (input.active === false) await tx.delete(s.sessions).where(eq(s.sessions.userId, u.id));
+    // Deactivated users and users moved to the token-only ALEX role lose their sessions now.
+    if (input.active === false || input.role === "openclaw_agent") await tx.delete(s.sessions).where(eq(s.sessions.userId, u.id));
     await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: "update_user", entityType: "user", entityId: u.id, oldValue: { role: u.role, active: u.active }, newValue: input });
+    if (input.role && input.role !== u.role) await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: "user_role_change", entityType: "user", entityId: u.id, oldValue: { role: u.role }, newValue: { from: u.role, to: input.role } });
   });
 }
 
 /**
  * Creates an agent API token bound to a user's role and store scope. Shown once.
  * Scopes: "read" (default) and "process" (collect "Send to ALEX" requests and report
- * results). Only an admin with admin.tokens can create either.
+ * results). Only an admin with admin.tokens can create either; a "process" token only for a
+ * user whose role can report results (the ALEX agent service account).
  */
 export async function createApiToken(db: DB, actor: Actor, input: { label: string; userId: string; scopes?: s.ApiTokenScope[] }) {
   requireCan(actor, "admin.tokens");
   const want = input.scopes?.length ? input.scopes : (["read"] as s.ApiTokenScope[]);
   if (!want.every((x) => x === "read" || x === "process")) throw new ValidationError("Unknown token scope");
   const scopes: s.ApiTokenScope[] = want.includes("process") ? ["read", "process"] : ["read"];
-  const [u] = await db.select({ id: s.users.id }).from(s.users).where(eq(s.users.id, input.userId));
+  const [u] = await db.select({ id: s.users.id, role: s.users.role }).from(s.users).where(eq(s.users.id, input.userId));
   if (!u) throw new ValidationError("User not found");
+  if (scopes.includes("process") && !can(u.role, "openclaw.report")) throw new ValidationError("Only the ALEX agent (service account) user can get a process token");
   const token = `bbd_${randomBytes(24).toString("base64url")}`;
   const [row] = await db.insert(s.apiTokens).values({ label: txt(input.label, 100) || "agent", tokenHash: createHash("sha256").update(token).digest("hex"), userId: input.userId, createdBy: actor.id, scopes }).returning({ id: s.apiTokens.id });
   await audit(db, { actorUserId: actor.id, actorLabel: actor.name, action: "create_api_token", entityType: "api_token", entityId: row.id, newValue: { label: input.label, userId: input.userId, scopes } });

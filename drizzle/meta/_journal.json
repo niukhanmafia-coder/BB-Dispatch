@@ -43,6 +43,13 @@
       "when": 1797257067684,
       "tag": "0005_obligation_hold_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797259383531,
+      "tag": "0006_shopify_tracking_updates",
+      "breakpoints": true
     }
   ]
 }

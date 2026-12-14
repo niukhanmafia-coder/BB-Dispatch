@@ -32,6 +32,14 @@ const schema = z.object({
   SHOPIFY_KSA_CLIENT_SECRET: z.string().optional(),
   SHOPIFY_COD_APPROVED_TAG: z.string().default("cod-approved"),
 
+  // "Update AWB" → Shopify tracking (docs/ROLES_AND_TRACKING.md). Kill switch, default off;
+  // set only in the Vercel Production scope. Read through trackingWriteEnabled().
+  SHOPIFY_TRACKING_WRITE_ENABLED: bool,
+  // Public tracking pages put into the Shopify tracking link (https only, AWB appended).
+  // SMSA has no default and none is guessed; GeoHaul defaults to its public tracking page.
+  SMSA_PUBLIC_TRACK_URL: z.string().url().startsWith("https://").optional().catch(undefined),
+  GEOHAUL_PUBLIC_TRACK_URL: z.string().url().startsWith("https://").optional().catch(undefined),
+
   SMSA_UAE_BASE_URL: z.string().url().optional(),
   SMSA_UAE_API_KEY: z.string().optional(),
   SMSA_KSA_BASE_URL: z.string().url().optional(),
@@ -86,6 +94,15 @@ export function env(): Env {
   }
   cached = e;
   return e;
+}
+
+/**
+ * Kill switch for the one Shopify write (tracking on fulfilment). Read from process.env on
+ * every call so switching it off and redeploying (or a test) takes effect at once.
+ */
+export function trackingWriteEnabled(): boolean {
+  const v = process.env.SHOPIFY_TRACKING_WRITE_ENABLED?.trim();
+  return v === "true" || v === "1";
 }
 
 /** Which secrets are present — names only, never values (for diagnostics UI). */

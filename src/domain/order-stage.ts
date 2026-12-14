@@ -138,16 +138,25 @@ export const NEXT_STEP = {
   payment: "Customer service: check the payment in Shopify – ship only after it is paid.",
   consigneeId: "Customer service: get the customer's ID number and add it to the Shopify order.",
   address: "Customer service: confirm the address with the customer and fix it in Shopify.",
-  lane: "Logistics Lead: set up a carrier for this destination in Settings.",
-  blocked: "Logistics Lead: open the order and check why it is blocked.",
-  review: "Logistics Lead: open the review case and fix the data.",
+  lane: "Admin / Owner: set up a carrier for this destination in Settings.",
+  blocked: "Admin / Owner: open the order and check why it is blocked.",
+  review: "Admin / Owner: open the review case and fix the data.",
   deliveryFailed: (c: string) => `Customer service: call the customer and book a new delivery with ${c}.`,
   returned: "Warehouse: expect this parcel back. Customer service: tell the customer.",
   carrierProblem: (c: string) => `Customer service: chase ${c} with the AWB.`,
-  pickupMissed: (c: string) => `Dispatch: call ${c} to collect today.`,
+  pickupMissed: (c: string) => `Logistics: call ${c} to collect today.`,
   slow: (c: string) => `Customer service: chase ${c} with the AWB.`,
-  newOrder: "Operations Manager: send it to ALEX, or create the AWB in the carrier portal.",
-  hold: "Logistics Lead: release the hold when it is OK to ship.",
+  /** Role-neutral key for a New order with no AWB; the board picks the words per role (NEW_ORDER_STEP). */
+  newOrder: "Operations Specialist: send it to ALEX, or create the AWB in the carrier portal.",
+  hold: "Admin / Owner: release the hold when it is OK to ship.",
+} as const;
+
+/** The New-order next step per role (docs/ROLES_AND_TRACKING.md §A.5). */
+export const NEW_ORDER_STEP = {
+  /** Can send to ALEX (Operations Specialist, Admin / Owner). */
+  sender: NEXT_STEP.newOrder,
+  /** Updates AWBs but cannot send to ALEX (Logistics). */
+  logistics: "Waiting for the Operations Specialist to create the AWB – add it here when it exists",
 } as const;
 
 function blockedStep(reason: string | undefined): string {

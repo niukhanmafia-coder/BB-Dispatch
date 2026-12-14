@@ -10,7 +10,7 @@
  *     workflow; the washer obligation stays open regardless.
  *   - partial_release: available components ship first (e.g. tablets); the Shopify parent
  *     line must stay unfulfilled until the normal workflow can complete it.
- *   - lead_approved: any other bundle (or an unmapped one) needs a Logistics Lead.
+ *   - lead_approved: any other bundle (or an unmapped one) needs the Admin / Owner.
  */
 import type { BundlePolicy, Role } from "@/db/schema";
 import { isWasherSku } from "./washers";
@@ -81,10 +81,10 @@ export function planSplit(req: SplitRequest): SplitPlan {
   } else {
     policyApplied = "lead_approved";
     needsApproval = req.actorRole !== "admin";
-    shopifyInstruction = "No approved split policy for this bundle. A Logistics Lead must approve before release; keep the Shopify line unfulfilled.";
+    shopifyInstruction = "No approved split policy for this bundle. The Admin / Owner must approve before release; keep the Shopify line unfulfilled.";
   }
 
-  if (!["warehouse", "dispatch", "ops_manager", "admin"].includes(req.actorRole)) errors.push("Only Warehouse, Dispatch, an Operations Manager or a Logistics Lead can record a split");
+  if (!["warehouse", "dispatch", "ops_manager", "admin"].includes(req.actorRole)) errors.push("Only Warehouse, Logistics, the Operations Specialist or the Admin / Owner can record a split");
 
   return { ok: errors.length === 0, errors, policyApplied, deferred, needsApproval, requiredDeclaredValue, shopifyInstruction };
 }

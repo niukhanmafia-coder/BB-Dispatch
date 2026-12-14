@@ -28,6 +28,8 @@ export interface HttpOptions {
   fetchImpl?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   onRetry?: (attempt: number, reason: string, delayMs: number) => void;
+  /** Default "follow". The Shopify tracking writer uses "manual": a 3xx then fails the call. */
+  redirect?: RequestRedirect;
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -56,6 +58,7 @@ export async function httpJson<T = unknown>(opts: HttpOptions): Promise<{ data: 
     fetchImpl = fetch as FetchLike,
     sleep = defaultSleep,
     onRetry,
+    redirect,
   } = opts;
 
   let attempt = 0;
@@ -69,6 +72,7 @@ export async function httpJson<T = unknown>(opts: HttpOptions): Promise<{ data: 
         headers: { Accept: "application/json", ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...headers },
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: ctrl.signal,
+        ...(redirect ? { redirect } : {}),
       });
     } catch (e) {
       clearTimeout(timer);

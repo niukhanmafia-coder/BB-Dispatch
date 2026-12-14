@@ -40,15 +40,15 @@ async function main() {
       const t0 = Date.now();
       const r = await loadDemo(db, { password, log: (m) => console.log(m) });
       console.log(`\nDemo loaded in ${((Date.now() - t0) / 1000).toFixed(1)}s (anchor ${r.anchor.toISOString()}).`);
-      console.log(`Sign in as lead@demo.local, dispatch@demo.local, warehouse.me@demo.local, warehouse.ksa@demo.local, cs@demo.local, cs.ksa@demo.local or ops@demo.local (Operations Manager) — password from DEMO_PASSWORD (default shown in README).`);
+      console.log(`Sign in as ops@demo.local (Operations Specialist) · dispatch@demo.local (Logistics) · lead@demo.local (Admin / Owner), or warehouse.me@demo.local, warehouse.ksa@demo.local, cs@demo.local, cs.ksa@demo.local — password from DEMO_PASSWORD (default shown in README).`);
     } else {
       await bootstrapConfig(db, { mode: "live" });
       const email = process.env.BOOTSTRAP_ADMIN_EMAIL;
       const pw = process.env.BOOTSTRAP_ADMIN_PASSWORD;
       const existing = (await db.execute(sql`select count(*)::int as n from users where role = 'admin'`)) as unknown as { n: number }[];
       if (existing[0].n === 0) {
-        if (!email || !pw || pw.length < 12) throw new Error("Set BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD (≥12 chars) to create the first Logistics Lead");
-        await db.insert(schema.users).values({ email: email.toLowerCase(), name: "Logistics Lead", role: "admin", passwordHash: await bcrypt.hash(pw, 11) });
+        if (!email || !pw || pw.length < 12) throw new Error("Set BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD (≥12 chars) to create the first Admin / Owner");
+        await db.insert(schema.users).values({ email: email.toLowerCase(), name: "Admin / Owner", role: "admin", passwordHash: await bcrypt.hash(pw, 11) });
         console.log("Created first admin user. Remove BOOTSTRAP_ADMIN_PASSWORD from the environment now.");
       }
       console.log("Live configuration bootstrapped. Configure credentials in the server environment, then run the worker.");

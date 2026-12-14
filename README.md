@@ -4,7 +4,9 @@ A private dispatch app for the Baby Brezza **ME** and **KSA** logistics teams. I
 
 > What still needs to leave the warehouse, by when, who owns it, and what evidence proves it shipped?
 
-The app reads Shopify (ME and KSA), SMSA, GeoHaul and the warehouse records **read-only**. It reconciles them per store + order + line + physical SKU, and runs a queue in which every open item has an owner, a due time and a next action. It never books or cancels AWBs, fulfils Shopify orders, changes inventory, refunds or messages anyone.
+The app reads Shopify (ME and KSA), SMSA, GeoHaul and the warehouse records **read-only**. It reconciles them per store + order + line + physical SKU, and runs a queue in which every open item has an owner, a due time and a next action. It never books or cancels AWBs, changes inventory, refunds or messages anyone.
+
+There is **one Shopify write**: when Logistics (or the Operations Specialist / Admin / Owner) enters an AWB that already exists on an order's **AWB & Shopify tracking** card, the app marks the order shipped on Shopify with that tracking (or replaces the tracking), and Shopify emails the customer. It is off by default (`SHOPIFY_TRACKING_WRITE_ENABLED`), never runs in demo mode, and always shows a confirm dialog first. ALEX's own AWBs are pushed to Shopify by ALEX, not by the app. Details: [docs/ROLES_AND_TRACKING.md](docs/ROLES_AND_TRACKING.md).
 
 | | |
 |---|---|
@@ -50,16 +52,18 @@ npm run demo:reset
 
 All accounts use the password `brezza-demo-2026`. Set `DEMO_PASSWORD` before seeding to change it.
 
-| Email | Role | Stores |
-|---|---|---|
-| `lead@demo.local` | Logistics Lead / Admin | ME + KSA |
-| `dispatch@demo.local` | Dispatch | ME + KSA |
-| `warehouse.me@demo.local` | Warehouse | ME |
-| `warehouse.ksa@demo.local` | Warehouse | KSA |
-| `cs@demo.local` | Customer Service | ME + KSA |
-| `cs.ksa@demo.local` | Customer Service | KSA |
-| `ops@demo.local` | Operations Manager (Maya) — can send orders to ALEX | ME + KSA |
-| `alex.openclaw@demo.local` | "ALEX (OpenClaw)" — the account ALEX's process token belongs to | ME + KSA |
+| Email | Role | Stores | What they do |
+|---|---|---|---|
+| `ops@demo.local` | Operations Specialist (Maya) | ME + KSA | Sends orders to ALEX (who creates the AWBs); can also update AWBs |
+| `dispatch@demo.local` | Logistics (Priya) | ME + KSA | Updates an order's AWB, which puts the tracking on Shopify; no ALEX and no Ask Alex |
+| `lead@demo.local` | Admin / Owner (Lena) | ME + KSA | Setup: users, tokens, ALEX settings; can do everything above |
+| `warehouse.me@demo.local` | Warehouse | ME | |
+| `warehouse.ksa@demo.local` | Warehouse | KSA | |
+| `cs@demo.local` | Customer Service | ME + KSA | |
+| `cs.ksa@demo.local` | Customer Service | KSA | |
+| `alex.openclaw@demo.local` | ALEX agent (service account) | ME + KSA | **Cannot sign in.** The account ALEX's process token belongs to |
+
+Roles and the "Update AWB" → Shopify tracking feature are specified in [docs/ROLES_AND_TRACKING.md](docs/ROLES_AND_TRACKING.md). In demo mode an AWB is saved in the app only; Shopify is never updated.
 
 The demo clock is anchored to the seed time. It produces overdue, due-today, booked/no-pickup, held, preorder, washer and carrier-exception cases, and also leaves a stale Shopify KSA feed so the "coverage incomplete" warning shows.
 
@@ -77,7 +81,7 @@ The demo clock is anchored to the seed time. It produces overdue, due-today, boo
 | Review cases | `/review` | Conflicts and evidence review; whoever submitted evidence cannot review it |
 | Runs & documents | `/batches` | Today's carrier runs, packing lists, Orders CSV, Kuwait invoices (KWD, HS codes, origin China) |
 | Carrier health & sources | `/sources` | Connection status, sync runs, carrier exceptions, imports, status-code mappings |
-| Weekly review | `/weekly` | On-time handover KPIs by lane and store, causes, SOP proposals for Lead approval |
+| Weekly review | `/weekly` | On-time handover KPIs by lane and store, causes, SOP proposals for Admin / Owner approval |
 | Alex | `/alex`, `/alex/c/[id]`, `/alex/briefs` | Chats (also in the sidebar), briefs, memory, AI spend |
 | Settings | `/admin` | Users, API tokens, carrier calendars, bundle map, SKU catalogue, audit log |
 
@@ -85,15 +89,23 @@ The header search takes an order number or an AWB. The **All / ME / KSA** switch
 
 ### Roles
 
-| Capability | Warehouse | Dispatch | CS | Lead/Admin |
-|---|:-:|:-:|:-:|:-:|
-| View the queue and assign owners; place holds; resolve cases; use Alex | ✓ | ✓ | ✓ | ✓ |
-| Record packing evidence; stock notices; import manifest and washer sheet | ✓ | | | ✓ |
-| Submit handover proof; match parcels; assign cases | | ✓ | | ✓ |
-| Record split fulfilment; download documents | ✓ | ✓ | | ✓ |
-| Submit refund/cancel closure evidence; update preorder ETAs | | | ✓ | ✓ |
-| Review evidence; approve splits, restock and SOP changes; confirm/release holds; release preorders | | | | ✓ |
-| Users, tokens, calendars, mappings, bundle map; retry syncs; import Orders CSV | | | | ✓ |
+| Capability | Warehouse | Logistics | Customer Service | Operations Specialist | Admin / Owner |
+|---|:-:|:-:|:-:|:-:|:-:|
+| View the queue and assign owners; place holds; resolve cases; team KPIs | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Use the in-app Alex assistant | ✓ |  | ✓ | ✓ | ✓ |
+| See what ALEX is working on | ✓ |  | ✓ | ✓ | ✓ |
+| Send to ALEX (ALEX creates the AWB) |  |  |  | ✓ | ✓ |
+| Update AWB → Shopify tracking (Shopify emails the customer) |  | ✓ |  | ✓ | ✓ |
+| Record packing evidence; stock notices; import the washer sheet | ✓ |  |  | ✓ | ✓ |
+| Import a carrier manifest | ✓ | ✓ |  | ✓ | ✓ |
+| Submit handover proof; match parcels; assign cases |  | ✓ |  | ✓ | ✓ |
+| Record split fulfilment; download documents | ✓ | ✓ |  | ✓ | ✓ |
+| Submit refund/cancel closure evidence; update preorder ETAs |  |  | ✓ | ✓ | ✓ |
+| Review evidence; approve splits and restock; confirm/release holds; release preorders |  |  |  | ✓ | ✓ |
+| Retry syncs; import Orders CSV; per-person KPIs |  |  |  | ✓ | ✓ |
+| Users, tokens, credentials, calendars, mappings, bundle map; approve SOP changes |  |  |  |  | ✓ |
+
+The table mirrors `ROLE_PERMISSIONS` in `src/auth/rbac.ts`. Only the ALEX agent service account (it cannot sign in) reports ALEX results.
 
 Permissions are enforced on the server in every action and query (`src/auth/rbac.ts`); the UI only hides controls.
 
@@ -109,7 +121,7 @@ On the order page, **Split fulfilment** records that some components of a bundle
 
 - **FPA + washer**: FPA may ship alone (washer owed); the washer may not ship first.
 - **Washer + tablets**: no exception. If Shopify marks it fulfilled while a component is still owed, a review case opens.
-- **No policy**: the split needs Lead approval.
+- **No policy**: the split needs approval by the Operations Specialist or Admin / Owner.
 
 ---
 
@@ -123,6 +135,7 @@ Copy `.env.example` to `.env`. Secrets are read only on the server: they are nev
 | Demo | `DEMO_MODE`, `DEMO_PASSWORD`, `ALLOW_DEMO_IN_PRODUCTION`, `LIVE_CREDENTIAL_CHECK` | Demo is refused under `NODE_ENV=production` unless explicitly allowed |
 | First admin | `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | Used once by `db:seed -- --live` |
 | Shopify | `SHOPIFY_API_VERSION`, `SHOPIFY_{ME,KSA}_SHOP_DOMAIN` plus **either** `_ACCESS_TOKEN` **or** `_CLIENT_ID` + `_CLIENT_SECRET`; `SHOPIFY_COD_APPROVED_TAG` | Scopes: `read_orders`, `read_all_orders`, `read_products` |
+| Shopify tracking (Update AWB) | `SHOPIFY_TRACKING_WRITE_ENABLED` (default `false`), `SMSA_PUBLIC_TRACK_URL`, `GEOHAUL_PUBLIC_TRACK_URL` | Extra scopes: `read_/write_merchant_managed_fulfillment_orders`, `read_/write_third_party_fulfillment_orders`. Production scope only; never writes in demo. See docs/HANDOVER.md |
 | SMSA | `SMSA_{UAE,KSA}_BASE_URL`, `SMSA_{UAE,KSA}_API_KEY`, `SMSA_ENDPOINT_VERIFIED` | Coverage stays incomplete until the endpoint and scan codes are verified |
 | GeoHaul | — | Not connected until GeoHaul supplies API documentation |
 | Alex | `ANTHROPIC_API_KEY`, `ALEX_MODEL` (Sonnet only), `ALEX_*_BUDGET_USD`, `TDAI_*` | Empty key → rule-based answers and briefs; see docs/ALEX.md |
@@ -190,12 +203,12 @@ CI (`.github/workflows/ci.yml`) runs typecheck, tests, a migration drift check a
 - **Alex** (`/alex`, details in docs/ALEX.md) proposes internal changes only with your Confirm, and answers from tools: queue summary, queue list, SKU summary, order, review cases, washers, weekly KPIs, AWB tracking.
   - Answers name the store, order, SKU, quantity, owner, due time, reason, a link and data freshness.
   - Briefs run at 09:30 Mon–Sat and 14:30 Mon–Fri (Gulf time).
-  - SOP proposals are written for Lead approval and never applied automatically.
+  - SOP proposals are written for Admin / Owner approval and never applied automatically.
   - The model receives no customer names, contact details, addresses, payment details or ID numbers. Imported notes and carrier text are passed as data, never as instructions.
 - **Agent API**: `GET /api/agent/v1/...` with `Authorization: Bearer bbd_…`.
-  - Lead/Admin creates tokens under Settings → API tokens. Tokens are stored hashed, scoped to the stores of the user they are issued for, and rate-limited.
+  - The Admin / Owner creates tokens under Settings → API tokens. Tokens are stored hashed, scoped to the stores of the user they are issued for, and rate-limited.
   - The API is read-only, except one POST for tokens with the **process** scope: `process-requests/{id}/items/{orderId}/result`, where ALEX (OpenClaw) reports what it did with its own tools. Every other write returns 405. Existing tokens stay read-only.
-- **Send to ALEX** (Logistics Lead / Operations Manager): saves a processing request for pending orders and, when `OPENCLAW_HOOK_URL` / `OPENCLAW_HOOK_TOKEN` are set, notifies the owner's OpenClaw agent ALEX, who books AWBs with its own tools. The app never books anything itself. Setup: docs/DEPLOY.md §5. Not the same as **Ask Alex**, the in-app assistant.
+- **Send to ALEX** (Operations Specialist, Admin / Owner): saves a processing request for pending orders and, when `OPENCLAW_HOOK_URL` / `OPENCLAW_HOOK_TOKEN` are set, notifies the owner's OpenClaw agent ALEX, who books AWBs with its own tools. The app never books anything itself. Setup: docs/DEPLOY.md §5. Not the same as **Ask Alex**, the in-app assistant.
 - **OpenClaw skill**: [`integrations/openclaw/bb-dispatch/SKILL.md`](integrations/openclaw/bb-dispatch/SKILL.md) wraps the agent API, so an OpenClaw agent can answer dispatch questions with the same rules.
 
 ---

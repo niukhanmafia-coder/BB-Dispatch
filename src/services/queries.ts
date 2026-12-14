@@ -13,6 +13,7 @@ import { rollupOrder } from "@/domain/splits";
 import { onTimeKpi } from "@/domain/kpi";
 import { STATUS_LABEL, OPEN_STATUSES } from "@/domain/status";
 import type { Actor } from "./actor";
+import { can } from "@/auth/rbac";
 
 export type StoreFilter = "all" | "me" | "ksa";
 export type Bucket =
@@ -242,7 +243,10 @@ export async function overview(db: DB, actor: Actor, store: StoreFilter, now = n
     .groupBy(s.reviewCases.severity);
   const washers = await washerSummary(db, actor, store);
   const sources = await sourcesStatus(db);
-  const [brief] = await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(1);
+  // The Alex brief: only for roles with Alex, and only a brief within the actor's stores.
+  const brief = can(actor.role, "alex.use")
+    ? ((await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(20)).find((b) => b.scopeStores.every((x) => actor.storeIds.includes(x))) ?? null)
+    : null;
   const runs = await todaysRuns(db, actor, store, now);
   return { counts, cases: Object.fromEntries(cases.map((c) => [c.severity, c.n])) as Record<string, number>, washers, sources, brief: brief ?? null, runs, now };
 }
@@ -543,7 +547,7 @@ export async function adminConfig(db: DB) {
     db.select().from(s.carrierCalendars).orderBy(asc(s.carrierCalendars.carrierAccountId), desc(s.carrierCalendars.version)),
     db.select().from(s.bundleComponents).where(eq(s.bundleComponents.active, true)).orderBy(asc(s.bundleComponents.parentSku)),
     db.select().from(s.skus).orderBy(asc(s.skus.sku)),
-    db.select({ t: s.apiTokens, user: s.users.name }).from(s.apiTokens).innerJoin(s.users, eq(s.users.id, s.apiTokens.userId)).orderBy(desc(s.apiTokens.createdAt)),
+    db.select({ t: s.apiTokens, user: s.users.name, userRole: s.users.role }).from(s.apiTokens).innerJoin(s.users, eq(s.users.id, s.apiTokens.userId)).orderBy(desc(s.apiTokens.createdAt)),
     db.select().from(s.lanes).orderBy(asc(s.lanes.id)),
     db.select().from(s.carrierAccounts),
     db.select().from(s.warehouses),

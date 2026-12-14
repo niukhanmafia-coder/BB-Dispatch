@@ -40,7 +40,7 @@ export default async function ReviewPage({ searchParams }: { searchParams: Promi
       <PageHeader title="Review cases" subtitle="Conflicts, missing evidence and carrier exceptions. Every case has an owner role, a due time and a next action; cases auto-close when verified evidence resolves them." />
 
       {evidence.length > 0 && (
-        <Card title={`Evidence awaiting Lead review (${evidence.length})`} flush>
+        <Card title={`Evidence awaiting review (${evidence.length})`} flush>
           <ul className="divide-y divide-line-2">
             {evidence.map(({ e, by, orderNumber }) => (
               <li key={e.id} className="flex flex-wrap items-start justify-between gap-3 px-5 py-3 text-sm">
@@ -49,7 +49,7 @@ export default async function ReviewPage({ searchParams }: { searchParams: Promi
                   <div className="mt-0.5 text-xs text-muted">by {by ?? "system"} · <Time d={e.submittedAt} />{e.externalUrl && <> · <a className={linkCls} href={e.externalUrl} target="_blank" rel="noreferrer noopener">link</a></>}</div>
                 </div>
                 {e.submittedBy === user.id ? (
-                  <span className="text-xs text-muted">You submitted this — another Lead must review it</span>
+                  <span className="text-xs text-muted">You submitted this — someone else must review it</span>
                 ) : (
                   <ActionForm action={act.reviewEvidenceAction} submit="Save decision" submitClassName={btn.small} className="flex flex-wrap items-center gap-2">
                     <input type="hidden" name="evidenceId" value={e.id} />
@@ -71,7 +71,7 @@ export default async function ReviewPage({ searchParams }: { searchParams: Promi
             ))}
           </nav>
           <nav aria-label="Owner role" className={seg}>
-            {(["", "warehouse", "dispatch", "customer_service", "admin"] as const).map((r) => (
+            {(["", "warehouse", "dispatch", "customer_service", "ops_manager", "admin"] as const).map((r) => (
               <Link key={r || "any"} href={link({ role: r || undefined })} aria-current={(sp.role ?? "") === r ? "page" : undefined} className={segItem((sp.role ?? "") === r)}>{r ? ROLE_LABEL[r] : "Any owner"}</Link>
             ))}
           </nav>

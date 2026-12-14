@@ -82,13 +82,13 @@ describe("team performance on the demo", () => {
     const lead = await actorFor(db, "lead@demo.local");
     const t = await teamPerformance(db, lead, { store: "all", period: "14d" }, ANCHOR);
     const names = (t.people ?? []).map((p) => p.name);
-    for (const n of ["Omar (Warehouse DXB)", "Faisal (Warehouse RUH)", "Priya (Dispatch)", "ALEX (OpenClaw)"]) expect(names).toContain(n);
+    for (const n of ["Omar (Warehouse DXB)", "Faisal (Warehouse RUH)", "Priya (Logistics)", "ALEX (OpenClaw)"]) expect(names).toContain(n);
     const by = (n: string) => t.people!.find((p) => p.name === n)!;
     expect(by("Omar (Warehouse DXB)").awbsRecorded).toBeGreaterThan(0);
     expect(by("Faisal (Warehouse RUH)").awbsRecorded).toBeGreaterThan(0);
-    expect(by("Priya (Dispatch)").awbsRecorded).toBeGreaterThan(0);
+    expect(by("Priya (Logistics)").awbsRecorded).toBeGreaterThan(0);
     expect(by("ALEX (OpenClaw)").processedByOpenClaw).toBeGreaterThan(0);
-    expect(by("Maya (Operations Manager)").sentToOpenClaw).toBeGreaterThan(0);
+    expect(by("Maya (Operations Specialist)").sentToOpenClaw).toBeGreaterThan(0);
     for (const p of t.people!) expect(Object.keys(p).sort()).toEqual(["awbsRecorded", "followUps", "holdsPlaced", "lastActiveAt", "name", "problemsFixed", "processedByOpenClaw", "role", "sentToOpenClaw", "userId"]);
   });
 

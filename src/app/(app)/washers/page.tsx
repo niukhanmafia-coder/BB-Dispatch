@@ -130,7 +130,7 @@ export default async function WashersPage({ searchParams }: { searchParams: Prom
               </table>
             </div>
           )}
-          {pending.length > 0 && !perm("restock.decide") && <p className="border-t border-line-2 px-5 py-3 text-xs text-muted">{pending.length} proposal(s) waiting for Logistics Lead approval.</p>}
+          {pending.length > 0 && !perm("restock.decide") && <p className="border-t border-line-2 px-5 py-3 text-xs text-muted">{pending.length} proposal(s) waiting for approval by the Operations Specialist or Admin / Owner.</p>}
         </Card>
       </div>
 

@@ -24,17 +24,20 @@ import { addAwbsToTracking, createStockNotice, decideRestockProposal, generateRe
 import { audit } from "./audit";
 import { SYSTEM_ACTOR, type Actor } from "./actor";
 import { generateBrief, sopInsights } from "@/alex/alex";
+import { pushTrackingUpdate } from "./tracking";
+import { AWB_RE } from "@/domain/tracking-plan";
 
 export const DEMO_USERS: { email: string; name: string; role: s.Role; stores: string[] }[] = [
-  { email: "lead@demo.local", name: "Lena (Logistics Lead)", role: "admin", stores: [] },
+  { email: "lead@demo.local", name: "Lena (Admin / Owner)", role: "admin", stores: [] },
   { email: "warehouse.me@demo.local", name: "Omar (Warehouse DXB)", role: "warehouse", stores: ["me"] },
   { email: "warehouse.ksa@demo.local", name: "Faisal (Warehouse RUH)", role: "warehouse", stores: ["ksa"] },
-  { email: "dispatch@demo.local", name: "Priya (Dispatch)", role: "dispatch", stores: ["me", "ksa"] },
+  { email: "dispatch@demo.local", name: "Priya (Logistics)", role: "dispatch", stores: ["me", "ksa"] },
   { email: "cs@demo.local", name: "Sara (Customer Service)", role: "customer_service", stores: ["me", "ksa"] },
   { email: "cs.ksa@demo.local", name: "Noura (CS KSA only)", role: "customer_service", stores: ["ksa"] },
-  { email: "ops@demo.local", name: "Maya (Operations Manager)", role: "ops_manager", stores: ["me", "ksa"] },
-  // The owner's OpenClaw agent. Its agent token (process scope) acts as this user.
-  { email: "alex.openclaw@demo.local", name: "ALEX (OpenClaw)", role: "dispatch", stores: ["me", "ksa"] },
+  { email: "ops@demo.local", name: "Maya (Operations Specialist)", role: "ops_manager", stores: ["me", "ksa"] },
+  // The owner's OpenClaw agent: a token-only service account (cannot sign in). Its agent
+  // token (process scope) acts as this user.
+  { email: "alex.openclaw@demo.local", name: "ALEX (OpenClaw)", role: "openclaw_agent", stores: ["me", "ksa"] },
 ];
 
 export interface DemoLoadResult {
@@ -58,7 +61,7 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
     users[u.email] = id;
     for (const st of u.stores) await db.insert(s.userStores).values({ userId: id, storeId: st }).onConflictDoNothing();
   }
-  const lead: Actor = { id: users["lead@demo.local"], name: "Lena (Logistics Lead)", role: "admin", storeIds: ["me", "ksa"] };
+  const lead: Actor = { id: users["lead@demo.local"], name: "Lena (Admin / Owner)", role: "admin", storeIds: ["me", "ksa"] };
   const conns = await db.select().from(s.sourceConnections);
   const conn = (id: string) => conns.find((c) => c.id === id)!;
 
@@ -84,7 +87,7 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
   log(`  ledger: ${l.status} accepted=${l.rowsAccepted} rejected=${l.rowsRejected}`);
 
   // AWBs copied from the day's label PDFs (one orphan, one with an ambiguous bare reference).
-  const dispatchActor: Actor = { id: users["dispatch@demo.local"], name: "Priya (Dispatch)", role: "dispatch", storeIds: ["me", "ksa"] };
+  const dispatchActor: Actor = { id: users["dispatch@demo.local"], name: "Priya (Logistics)", role: "dispatch", storeIds: ["me", "ksa"] };
   await addAwbsToTracking(db, dispatchActor, { carrierAccountId: "smsa-uae", awbs: ["2909999999"] });
   await addAwbsToTracking(db, dispatchActor, { carrierAccountId: "smsa-ksa", awbs: ["3109999001"] });
 
@@ -104,7 +107,7 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
       const [ob] = await db.select().from(s.obligations).where(and(eq(s.obligations.orderId, o.id), eq(s.obligations.componentSku, h.sku)));
       if (!ob) continue;
       if (h.packer === "priya") {
-        // Dispatch records AWBs through a manifest import (dispatch has no packing right).
+        // Logistics records AWBs through a manifest import (no packing right).
         const r = await importManifest(db, dispatchActor, { filename: `demo-dispatch-${h.orderNumber.slice(1)}.csv`, rows: [{ carrierAccountId: h.carrierAccountId, awb: h.awb, pieceId: "", storeId: h.storeId, orderNumber: h.orderNumber, sku: h.sku, qty: 1, packedAt: h.bookedAt }] });
         await db.update(s.auditLog).set({ at: h.bookedAt }).where(and(eq(s.auditLog.action, "import_manifest"), eq(s.auditLog.entityId, r.batchId)));
       } else {
@@ -192,7 +195,7 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
 
   log("Example requests to ALEX (OpenClaw) — demo only, never sent");
   {
-    const maya: Actor = { id: users["ops@demo.local"], name: "Maya (Operations Manager)", role: "ops_manager", storeIds: ["me", "ksa"] };
+    const maya: Actor = { id: users["ops@demo.local"], name: "Maya (Operations Specialist)", role: "ops_manager", storeIds: ["me", "ksa"] };
     const alexUser = { id: users["alex.openclaw@demo.local"], name: "ALEX (OpenClaw)" };
     for (const r of data.openclawRequests) {
       const found = [];
@@ -232,6 +235,27 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
         await audit(db, { actorUserId: alexUser.id, actorLabel: alexUser.name, action: "openclaw_result", entityType: "order", entityId: o.id, storeId: o.storeId, newValue: { requestId: req.id, status: "processed", awb: it.awb ?? null }, reason: "AWB booked" });
         await db.update(s.auditLog).set({ at: it.resultAt ?? r.at }).where(and(eq(s.auditLog.action, "openclaw_result"), eq(s.auditLog.entityId, o.id), inArray(s.auditLog.actorUserId, [alexUser.id])));
       }
+    }
+  }
+  log("Example AWB updates (Logistics) — saved in the app only, never sent to Shopify");
+  {
+    const priya: Actor = { id: users["dispatch@demo.local"], name: "Priya (Logistics)", role: "dispatch", storeIds: ["me", "ksa"] };
+    for (const ex of [
+      { storeId: "me", account: "smsa-uae", carrier: "smsa" as const },
+      { storeId: "ksa", account: "geohaul-ksa", carrier: "geohaul" as const },
+    ]) {
+      const candidates = await db
+        .select({ orderId: s.parcels.orderId, awb: s.parcels.awb })
+        .from(s.parcels)
+        .innerJoin(s.orders, eq(s.orders.id, s.parcels.orderId))
+        .where(and(eq(s.parcels.storeId, ex.storeId), eq(s.parcels.carrierAccountId, ex.account), eq(s.parcels.matchStatus, "matched"), eq(s.parcels.pieceId, ""), eq(s.orders.test, false)))
+        .orderBy(s.parcels.awb);
+      const pick = candidates.find((c) => c.orderId && AWB_RE.test(c.awb));
+      if (!pick?.orderId) continue;
+      // The order already carries this AWB, so saving it changes no stage. Never "sent":
+      // no demo row may claim it reached Shopify.
+      const r = await pushTrackingUpdate(db, priya, { orderId: pick.orderId, carrier: ex.carrier, carrierAccountId: ex.account, awb: pick.awb, saveOnly: true }, { skipReconcile: true });
+      if (r.updateId) await db.update(s.shopifyTrackingUpdates).set({ status: "saved", lastErrorCode: "demo", lastError: "Demo – not sent to Shopify" }).where(eq(s.shopifyTrackingUpdates.id, r.updateId));
     }
   }
   log(`Reconciled: ${summary.obligations} items, ${summary.parcels} parcels, ${summary.casesDetected} open conditions`);

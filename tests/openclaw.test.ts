@@ -106,12 +106,14 @@ describe("who can send", () => {
       const a = await actorFor(db, email);
       await expect(sendOrdersToOpenClaw(db, a, { orderIds: [id] }, { now: ANCHOR }), email).rejects.toBeInstanceOf(ForbiddenError);
       await expect(previewOpenClaw(db, a, { orderIds: [id] }, ANCHOR), email).rejects.toBeInstanceOf(ForbiddenError);
-      await expect(listOpenClawRequests(db, a)).resolves.toBeTruthy(); // everyone can see the requests
+      // Logistics (dispatch) has no openclaw.* at all; the others can see the requests.
+      if (email === "dispatch@demo.local") await expect(listOpenClawRequests(db, a)).rejects.toBeInstanceOf(ForbiddenError);
+      else await expect(listOpenClawRequests(db, a)).resolves.toBeTruthy();
     }
     expect((await db.select().from(s.openclawRequestItems).where(eq(s.openclawRequestItems.orderId, id))).length).toBe(0);
   });
 
-  it("the Logistics Lead and the Operations Manager can", async () => {
+  it("the Admin / Owner and the Operations Specialist can", async () => {
     const lead = await actorFor(db, "lead@demo.local");
     const [a, b] = await ids(["me", "#1026"], ["ksa", "#1016"]);
     expect((await sendOrdersToOpenClaw(db, lead, { orderIds: [a] }, { now: ANCHOR })).sent).toBe(1);
@@ -243,14 +245,14 @@ describe("audit", () => {
     const r = await sendOrdersToOpenClaw(db, maya, { orderIds: [a, b], note: "Rush – VIP" }, { now: ANCHOR });
     const rows = await db.select().from(s.auditLog).where(eq(s.auditLog.entityId, r.requestId));
     const req = rows.find((x) => x.action === "openclaw_request")!;
-    expect(req).toMatchObject({ actorUserId: maya.id, actorLabel: "Maya (Operations Manager)", entityType: "openclaw_request" });
+    expect(req).toMatchObject({ actorUserId: maya.id, actorLabel: "Maya (Operations Specialist)", entityType: "openclaw_request" });
     const nv = req.newValue as { orders: unknown[]; note: unknown; skipped: unknown };
     expect(nv.orders).toHaveLength(2);
     expect(nv.orders).toEqual(expect.arrayContaining([{ store: "me", orderNumber: "#1026" }, { store: "ksa", orderNumber: "#1016" }]));
     expect(nv).toMatchObject({ note: true, skipped: 0 });
     expect(JSON.stringify(rows)).not.toContain("VIP");
     const [reqRow] = await db.select().from(s.openclawRequests).where(eq(s.openclawRequests.id, r.requestId));
-    expect(reqRow).toMatchObject({ requestedBy: maya.id, requestedByName: "Maya (Operations Manager)", note: "Rush – VIP", itemCount: 2, idempotencyKey: `bbd-process-${r.requestId}`, storeIds: ["ksa", "me"], notifyStatus: "not_configured" });
+    expect(reqRow).toMatchObject({ requestedBy: maya.id, requestedByName: "Maya (Operations Specialist)", note: "Rush – VIP", itemCount: 2, idempotencyKey: `bbd-process-${r.requestId}`, storeIds: ["ksa", "me"], notifyStatus: "not_configured" });
   });
 });
 
@@ -280,7 +282,7 @@ describe("notifying ALEX", () => {
     const me = await order(db, "me", "#1026");
     const ksa = await order(db, "ksa", "#1016");
     expect(msg).toContain(`processing request ${r.requestId}`);
-    expect(msg).toContain("Requested by Maya (Operations Manager) at 09 Dec 13:21 GST.");
+    expect(msg).toContain("Requested by Maya (Operations Specialist) at 09 Dec 13:21 GST.");
     expect(msg).toContain(`- ME #1026 | Shopify order ID ${/(\d+)$/.exec(me.shopifyOrderId)![1]} | needs: `);
     expect(msg).toContain(`- KSA #1016 | Shopify order ID ${/(\d+)$/.exec(ksa.shopifyOrderId)![1]} | needs: `);
     expect(msg).toContain(`${BASE}/orders/${me.id}`);

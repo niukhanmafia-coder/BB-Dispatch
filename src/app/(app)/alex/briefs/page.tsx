@@ -9,7 +9,7 @@ import { listNotes, memoryStatus, tencentHealth } from "@/alex/memory";
 import { briefAction, forgetNoteAction } from "@/app/actions";
 import { ActionForm } from "@/components/action-form";
 import { Markdown } from "@/components/markdown";
-import { Badge, Card, Empty, PageHeader, Time, btn } from "@/components/ui";
+import { Badge, Card, Empty, Forbidden, PageHeader, Time, btn } from "@/components/ui";
 
 export const metadata = { title: "Alex · briefs & memory" };
 
@@ -17,7 +17,7 @@ const SCHEDULE = [
   { name: "Morning brief", when: "09:30 GST, Mon–Sat", what: "Overdue, due today, 10:00 run, booked/no pickup, washers, stale sources" },
   { name: "Afternoon brief", when: "14:30 GST, Mon–Fri", what: "What is left for the 15:00 run and the 16:00 cutoff" },
   { name: "Source sync", when: "Every SYNC_INTERVAL_MINUTES (default 15) or the cron tick", what: "Shopify ME/KSA, then carriers, then one reconcile" },
-  { name: "SOP insights", when: "Daily 18:00 GST", what: "Groups repeated causes and proposes a trial for Lead approval" },
+  { name: "SOP insights", when: "Daily 18:00 GST", what: "Groups repeated causes and proposes a trial for Admin / Owner approval" },
 ];
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
@@ -25,6 +25,7 @@ const usd = (n: number) => `$${n.toFixed(2)}`;
 export default async function AlexBriefsPage({ searchParams }: { searchParams: Promise<Record<string, string | undefined>> }) {
   const sp = await searchParams;
   const { user, actor } = await requireActor();
+  if (!can(user.role, "alex.use")) return <Forbidden what="use Alex" />;
   const store = await currentStore(sp.store);
   const db = getDb();
   const status = alexStatus();
@@ -32,7 +33,7 @@ export default async function AlexBriefsPage({ searchParams }: { searchParams: P
   const isLead = user.role === "admin";
   const canUse = can(user.role, "alex.use");
   const mem = memoryStatus();
-  const [activity, briefs, budget, notes, tencent] = await Promise.all([recentActivity(db, 60), recentBriefs(db, 12), budgetStatus(db, user.id), listNotes(db, actor, 50), mem.tencent.configured ? tencentHealth() : Promise.resolve(null)]);
+  const [activity, briefs, budget, notes, tencent] = await Promise.all([recentActivity(db, actor, 60), recentBriefs(db, actor, 12), budgetStatus(db, user.id), listNotes(db, actor, 50), mem.tencent.configured ? tencentHealth() : Promise.resolve(null)]);
   const myBriefs = briefs.filter((b) => b.scopeStores.every((x) => actor.storeIds.includes(x)));
   const myActivity = activity.filter((x) => isLead || x.a.userId === user.id || x.a.userId === null).slice(0, 30);
   const pct = budget.monthlyUsd > 0 ? Math.min(100, (budget.monthUsd / budget.monthlyUsd) * 100) : 100;

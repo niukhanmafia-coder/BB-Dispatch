@@ -16,7 +16,7 @@
 import { and, desc, eq, ne, or, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
-import type { Actor } from "@/services/actor";
+import { requireCan, type Actor } from "@/services/actor";
 import { log } from "@/lib/log";
 
 export interface MemoryHit {
@@ -43,6 +43,7 @@ function ftsQuery(q: string) {
 // ------------------------------------------------------------------ built in
 
 export async function saveNote(db: DB, actor: Actor, input: { content: string; team?: boolean; conversationId?: string | null }) {
+  requireCan(actor, "alex.use");
   const content = maskPersonal(input.content.trim()).slice(0, 600);
   if (content.length < 5) throw new Error("Note too short");
   const scope = input.team && actor.role === "admin" ? "team" : "user";
@@ -52,6 +53,7 @@ export async function saveNote(db: DB, actor: Actor, input: { content: string; t
 }
 
 export async function listNotes(db: DB, actor: Actor, limit = 50) {
+  requireCan(actor, "alex.use");
   return db
     .select()
     .from(s.alexMemories)
@@ -61,6 +63,7 @@ export async function listNotes(db: DB, actor: Actor, limit = 50) {
 }
 
 export async function forgetNote(db: DB, actor: Actor, id: string) {
+  requireCan(actor, "alex.use");
   const [n] = await db.select().from(s.alexMemories).where(eq(s.alexMemories.id, id));
   if (!n) return false;
   if (n.userId !== actor.id && actor.role !== "admin") return false;

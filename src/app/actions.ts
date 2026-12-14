@@ -9,8 +9,8 @@ import { revalidatePath } from "next/cache";
 import { getDb } from "@/db/client";
 import { getCurrentUser, login, logout } from "@/auth/session";
 import { requireActor, toActor } from "@/auth/actor";
-import { ForbiddenError } from "@/auth/rbac";
-import { ValidationError } from "@/services/actor";
+import { can, ForbiddenError } from "@/auth/rbac";
+import { requireCan, ValidationError } from "@/services/actor";
 import * as A from "@/services/actions";
 import { importLedger, importManifest, importShopifyOrdersCsv, manifestRowsFromCsv } from "@/services/imports";
 import { retrySource } from "@/services/sync";
@@ -24,6 +24,7 @@ import { exportOrdersCsv, ordersCsvParams } from "@/exports/orders-export";
 import type { ActionResult } from "@/components/action-form";
 import { cancelOpenClawItem, previewOpenClaw, retryOpenClawNotify, sendOrdersToOpenClaw, type OpenClawPreview } from "@/services/openclaw";
 import type { BoardFilters } from "@/services/board";
+import { previewTrackingUpdate, pushTrackingUpdate, retryTrackingUpdate, type TrackingPreview } from "@/services/tracking";
 
 const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
 const num = (fd: FormData, k: string) => Number(fd.get(k));
@@ -115,7 +116,7 @@ export async function handoverProofAction(_: ActionResult, fd: FormData) {
   return run(async () => {
     const { actor } = await requireActor();
     await A.submitHandoverProof(getDb(), actor, { parcelId: str(fd, "parcelId"), handoverAt: new Date(str(fd, "handoverAt")), summary: str(fd, "summary"), externalUrl: str(fd, "externalUrl") || undefined });
-    return "Submitted for Lead review";
+    return "Submitted for review by the Operations Specialist or Admin / Owner";
   });
 }
 
@@ -123,7 +124,7 @@ export async function closureAction(_: ActionResult, fd: FormData) {
   return run(async () => {
     const { actor } = await requireActor();
     await A.submitClosure(getDb(), actor, { obligationId: str(fd, "obligationId"), units: num(fd, "units"), kind: str(fd, "kind") === "cancellation_confirmation" ? "cancellation_confirmation" : "refund_confirmation", summary: str(fd, "summary"), externalUrl: str(fd, "externalUrl") || undefined });
-    return "Submitted for Lead review";
+    return "Submitted for review by the Operations Specialist or Admin / Owner";
   });
 }
 
@@ -212,7 +213,7 @@ export async function recordSplitAction(_: ActionResult, fd: FormData) {
       .map(String)
       .map((sku) => ({ componentSku: sku, qty: Number(fd.get(`qty:${sku}`) ?? 0) }));
     const r = await A.recordSplit(getDb(), actor, { lineId: str(fd, "lineId"), shipNow, reason: str(fd, "reason"), shipNowAwb: str(fd, "shipNowAwb") || null });
-    return r.plan.needsApproval ? "Split recorded — awaiting Logistics Lead approval" : `Split recorded. ${r.plan.shopifyInstruction}`;
+    return r.plan.needsApproval ? "Split recorded — awaiting Admin / Owner approval" : `Split recorded. ${r.plan.shopifyInstruction}`;
   });
 }
 export async function approveSplitAction(_: ActionResult, fd: FormData) {
@@ -416,6 +417,7 @@ export async function ordersCsvAction(input: { store?: string; bucket?: string }
 export async function briefAction(_: ActionResult, fd: FormData) {
   return run(async () => {
     const { actor } = await requireActor();
+    requireCan(actor, "alex.use");
     const b = await generateBrief(getDb(), actor, { slot: "adhoc", store: (str(fd, "store") || "all") as never });
     return b.mode === "ai" ? "Brief generated" : `Brief generated without AI (${b.error ?? "AI disabled"}) — queues are unaffected`;
   });
@@ -426,6 +428,7 @@ export type AlexChatResult = { ok: true; reply: ChatReply } | { ok: false; error
 export async function alexChatAction(input: { question: string; conversationId?: string | null; store?: string }): Promise<AlexChatResult> {
   try {
     const { actor } = await requireActor();
+    requireCan(actor, "alex.use");
     const q = String(input.question ?? "").trim();
     if (!q) return { ok: false, error: "Ask a question" };
     const store = (["all", "me", "ksa"].includes(String(input.store)) ? input.store : "all") as "all" | "me" | "ksa";
@@ -443,6 +446,7 @@ export async function alexChatAction(input: { question: string; conversationId?:
 export async function alexDecideAction(input: { actionId: string; decision: "confirm" | "cancel" }): Promise<{ ok: boolean; status?: string; message: string }> {
   try {
     const { actor } = await requireActor();
+    requireCan(actor, "alex.use");
     const db = getDb();
     if (input.decision === "cancel") {
       const ok = await cancelAction(db, actor, String(input.actionId));
@@ -461,6 +465,7 @@ export async function alexDecideAction(input: { actionId: string; decision: "con
 
 export async function deleteConversationAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
   const { actor } = await requireActor();
+  if (!can(actor.role, "alex.use")) return { ok: false, message: "You do not have permission for this action." };
   const ok = await deleteConversation(getDb(), actor, str(fd, "id"));
   if (!ok) return { ok: false, message: "Conversation not found" };
   revalidatePath("/alex", "layout");
@@ -470,6 +475,7 @@ export async function deleteConversationAction(_: ActionResult, fd: FormData): P
 export async function forgetNoteAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
   return run(async () => {
     const { actor } = await requireActor();
+    requireCan(actor, "alex.use");
     const ok = await forgetNote(getDb(), actor, str(fd, "id"));
     if (!ok) throw new ValidationError("Note not found");
     return "Forgotten";
@@ -537,4 +543,85 @@ export async function cancelOpenClawItemAction(_: ActionResult, fd: FormData): P
     await cancelOpenClawItem(getDb(), actor, { itemId: str(fd, "itemId"), reason: str(fd, "reason") });
     return "Cancelled – ALEX will not process this order for this request";
   }, OPENCLAW_PATHS);
+}
+
+// ---------------------------------------------------------------- Update AWB → Shopify tracking
+
+const TRACKING_PATHS = ["/", "/needs-action", "/orders/[id]"];
+
+export type TrackingActionResult = { ok: boolean; message: string; status?: string; code?: string | null; updateId?: string | null } | null;
+
+function trackingFields(fd: FormData) {
+  const targets = fd.getAll("targetFulfillmentId").map(String).filter(Boolean);
+  return {
+    plan: (str(fd, "plan") || undefined) as never,
+    planToken: str(fd, "planToken") || undefined,
+    // "targetsChosen=1" means the dialog sent an explicit (possibly empty) choice.
+    targetFulfillmentIds: fd.has("targetsChosen") ? targets : undefined,
+  };
+}
+
+async function runTracking(fn: () => Promise<{ ok: boolean; message: string; status: string; code: string | null; updateId: string | null }>): Promise<TrackingActionResult> {
+  try {
+    const r = await fn();
+    for (const p of TRACKING_PATHS) revalidatePath(p, "layout");
+    return { ok: r.ok, message: r.message, status: r.status, code: r.code, updateId: r.updateId };
+  } catch (e) {
+    if (e instanceof ValidationError) return { ok: false, message: e.message };
+    if (e instanceof ForbiddenError) return { ok: false, message: "You do not have permission for this action." };
+    if (e && typeof e === "object" && "digest" in e) throw e; // redirect()
+    log.error("tracking action failed", { error: e instanceof Error ? e.name : "unknown" });
+    return { ok: false, message: "Something went wrong. The error was logged." };
+  }
+}
+
+/**
+ * Confirm dialog preview: validation, safety gate and one fresh Shopify read (when live).
+ * Writes nothing. Permission and store are checked in the service.
+ */
+export async function previewTrackingUpdateAction(input: { orderId: string; carrier: string; carrierAccountId?: string; awb: string; targetFulfillmentIds?: string[] }): Promise<{ ok: true; preview: TrackingPreview } | { ok: false; message: string }> {
+  try {
+    const { actor } = await requireActor();
+    requireCan(actor, "tracking.update");
+    const preview = await previewTrackingUpdate(getDb(), actor, {
+      orderId: String(input?.orderId ?? ""),
+      carrier: String(input?.carrier ?? "") as never,
+      carrierAccountId: input?.carrierAccountId ? String(input.carrierAccountId) : undefined,
+      awb: String(input?.awb ?? ""),
+      targetFulfillmentIds: Array.isArray(input?.targetFulfillmentIds) ? input.targetFulfillmentIds.map(String).slice(0, 50) : undefined,
+    });
+    return { ok: true, preview };
+  } catch (e) {
+    if (e instanceof ForbiddenError) return { ok: false, message: "You do not have permission to update AWBs." };
+    if (e instanceof ValidationError) return { ok: false, message: e.message };
+    if (e && typeof e === "object" && "digest" in e) throw e;
+    log.error("tracking preview failed", { error: e instanceof Error ? e.name : "unknown" });
+    return { ok: false, message: "Something went wrong. The error was logged." };
+  }
+}
+
+/** Save the AWB and (when live and confirmed) push it to Shopify. fd: orderId, carrier, carrierAccountId?, awb, plan, planToken, targetFulfillmentId*, targetsChosen?, reopen?, saveOnly? */
+export async function pushTrackingUpdateAction(_: TrackingActionResult, fd: FormData): Promise<TrackingActionResult> {
+  return runTracking(async () => {
+    const { actor } = await requireActor();
+    requireCan(actor, "tracking.update");
+    return pushTrackingUpdate(getDb(), actor, {
+      orderId: str(fd, "orderId"),
+      carrier: str(fd, "carrier") as never,
+      carrierAccountId: str(fd, "carrierAccountId") || undefined,
+      awb: str(fd, "awb"),
+      reopen: str(fd, "reopen") === "1",
+      saveOnly: str(fd, "saveOnly") === "1",
+      ...trackingFields(fd),
+    });
+  });
+}
+
+/** Retry a row after a fresh preview. fd: updateId, plan, planToken, targetFulfillmentId*, targetsChosen? */
+export async function retryTrackingUpdateAction(_: TrackingActionResult, fd: FormData): Promise<TrackingActionResult> {
+  return runTracking(async () => {
+    const { actor } = await requireActor();
+    requireCan(actor, "tracking.update");
+    return retryTrackingUpdate(getDb(), actor, { updateId: str(fd, "updateId"), ...trackingFields(fd) });
+  });
 }

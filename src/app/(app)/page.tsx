@@ -73,6 +73,7 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
   const filters = toFilters(p, store);
   const canSend = can(user.role, "openclaw.send");
   const canView = can(user.role, "openclaw.view");
+  const canTrack = can(user.role, "tracking.update");
   // Open orders are derived once per request (shared with the sidebar badge and this list).
   const [board, needs, recent] = await Promise.all([
     orderBoard(db, actor, filters, now),
@@ -83,22 +84,24 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
   const range = board.range;
   const active = filters.stage ?? "all";
   const cards = actionCards(board);
-  const filtered = !!(p.q || p.alex || p.late);
+  const filtered = !!(p.q || (canView && p.alex) || p.late);
   const sendFilters = { store, q: filters.q, from: filters.from, to: filters.to, withOpenClaw: filters.withOpenClaw, alexState: filters.alexState };
   const showSplit = store === "all" && user.storeIds.length > 1;
   const red = "font-semibold text-[#a1231f]";
 
-  return (
-    <OpenClawProvider canSend={canSend} filters={sendFilters} scopeNote="Every New order (any date) that matches your filters and that ALEX does not have yet, oldest first.">
+  const body = (
+    <>
       <PageHeader
         title="Orders"
         subtitle={user.storeIds.length > 1 ? "Every ME and KSA order and where it is right now." : `Every ${user.storeIds[0] === "ksa" ? "KSA (Saudi)" : "ME (UAE)"} order and where it is right now.`}
         actions={
-          <div className="flex flex-col items-start gap-2 sm:items-end">
-            <AlexPill mode={board.openclaw.mode} reason={canSend ? board.openclaw.reason : undefined} />
-            <SendPendingButton />
-            {!canSend && <p className="max-w-[20rem] text-xs text-muted sm:text-right">The Operations Manager or Lead can send orders to ALEX for processing.</p>}
-          </div>
+          canView ? (
+            <div className="flex flex-col items-start gap-2 sm:items-end">
+              <AlexPill mode={board.openclaw.mode} reason={canSend ? board.openclaw.reason : undefined} />
+              {canSend && <SendPendingButton />}
+              {!canSend && <p className="max-w-[20rem] text-xs text-muted sm:text-right">Only the Operations Specialist (or the Admin / Owner) can send orders to ALEX.</p>}
+            </div>
+          ) : undefined
         }
       />
 
@@ -129,7 +132,7 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
             <ActionCard
               title="Not processed"
               n={cards.notProcessed.n}
-              explain="Paid orders with no AWB yet. Send them to ALEX or create the AWB."
+              explain={canView ? "Paid orders with no AWB yet. Send them to ALEX or create the AWB." : "Paid orders with no AWB yet. Add the AWB on the order once it exists."}
               href={href({ stage: "new", alex: undefined, late: undefined })}
               icon="Inbox"
               tone="amber"
@@ -139,7 +142,7 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
                     {cards.notProcessed.late} late
                   </Link>
                 ),
-                cards.notProcessed.n > 0 && (
+                canView && cards.notProcessed.n > 0 && (
                   <span key="a" className="tabular flex flex-wrap gap-x-1 text-ink-3">
                     <Link href={href({ stage: "new", alex: "with", late: undefined })} className="hover:underline">
                       {cards.notProcessed.withAlex} with ALEX
@@ -216,8 +219,8 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
           }
           flush
         >
-          <p className="border-b border-line-2 px-5 py-2 text-xs text-muted">Late orders first, then problems, then orders nobody has sent to ALEX or processed yet. Oldest first.</p>
-          <NeedsActionList rows={needs.rows} now={now} canSend={canSend} />
+          <p className="border-b border-line-2 px-5 py-2 text-xs text-muted">{canView ? "Late orders first, then problems, then orders nobody has sent to ALEX or processed yet. Oldest first." : "Late orders first, then problems, then New orders with no AWB yet. Oldest first."}</p>
+          <NeedsActionList rows={needs.rows} now={now} canSend={canSend} canView={canView} canTrack={canTrack} />
         </Card>
 
         {/* 4. Secondary: every stage and the full list */}
@@ -228,7 +231,7 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
             </h2>
           </div>
           <StageLegend />
-          <StageTiles counts={board.stageCounts} active={active} showSplit={showSplit} hrefFor={(st) => href({ stage: st })} newAlex={board.newAlex} alexHref={(a) => href({ stage: "new", alex: a })} />
+          <StageTiles counts={board.stageCounts} active={active} showSplit={showSplit} hrefFor={(st) => href({ stage: st })} newAlex={canView ? board.newAlex : undefined} alexHref={canView ? (a) => href({ stage: "new", alex: a }) : undefined} />
           <p className="text-xs text-muted">
             {range ? (
               <>
@@ -250,8 +253,8 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
             </h2>
             {canSend && <p className="text-xs text-muted">Tick New orders to send only those to ALEX, or use “Send New orders to ALEX” for all of them.</p>}
           </div>
-          <OrdersFilters base="/" p={p} defaults={range ?? { from: "", to: "" }} />
-          <OrdersTable rows={board.rows} now={now} canSend={canSend} empty="No orders match these filters." caption="Orders" />
+          <OrdersFilters base="/" p={p} defaults={range ?? { from: "", to: "" }} alex={canView} />
+          <OrdersTable rows={board.rows} now={now} canSend={canSend} canView={canView} canTrack={canTrack} empty="No orders match these filters." caption="Orders" />
           {board.total > 0 && <Pagination total={board.total} page={board.page} pageSize={board.pageSize} hrefFor={(n) => href({ page: String(n) })} />}
         </section>
 
@@ -261,6 +264,13 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
           </Card>
         )}
       </div>
+    </>
+  );
+  // Send to ALEX (selection, dialog) exists only for roles that may send.
+  if (!canSend) return body;
+  return (
+    <OpenClawProvider canSend={canSend} filters={sendFilters} scopeNote="Every New order (any date) that matches your filters and that ALEX does not have yet, oldest first.">
+      {body}
     </OpenClawProvider>
   );
 }

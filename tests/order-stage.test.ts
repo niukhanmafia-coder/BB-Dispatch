@@ -163,7 +163,7 @@ describe("AWB created outside the app, what to do, and ready dates", () => {
     expect(stage(input([ob("blocked", { blockedReasons: ["Consignee ID missing"] })])).nextStep).toBe("Customer service: get the customer's ID number and add it to the Shopify order.");
     expect(stage(input([ob("carrier_exception")], [parcel("delivery_failed")])).nextStep).toBe("Customer service: call the customer and book a new delivery with SMSA.");
     expect(stage(input([ob("carrier_exception")], [parcel("returned")])).nextStep).toBe("Warehouse: expect this parcel back. Customer service: tell the customer.");
-    expect(stage(input([ob("booked_no_pickup", { dueBy: ago(2 * H) })], [parcel("label_created", { handoverAt: null })])).nextStep).toBe("Dispatch: call SMSA to collect today.");
+    expect(stage(input([ob("booked_no_pickup", { dueBy: ago(2 * H) })], [parcel("label_created", { handoverAt: null })])).nextStep).toBe("Logistics: call SMSA to collect today.");
     expect(stage(input([ob("handed_over")], [parcel("in_transit", { handoverAt: ago(6 * DAY) })])).nextStep).toBe("Customer service: chase SMSA with the AWB.");
     expect(stage(input([ob("ready")])).nextStep).toMatch(/send it to ALEX/);
     expect(stage(input([ob("handed_over")], [parcel("in_transit")])).nextStep).toBeNull();
@@ -186,5 +186,17 @@ describe("AWB created outside the app, what to do, and ready dates", () => {
     const r = stage(input([ob("handed_over")], [parcel("in_transit", { handoverAt: new Date("2026-12-08T11:10:00Z") })]));
     expect(r.reason).toBe("Picked up yesterday 15:10");
     expect(STAGE_META.waiting.label).toBe("Waiting (hold / pre-order / out of stock)");
+  });
+});
+
+describe("next-step role prefix", () => {
+  it("every role prefix is bolded, including 'Admin / Owner'", async () => {
+    const { splitRole } = await import("@/components/orders/what-to-do");
+    const { NEXT_STEP } = await import("@/domain/order-stage");
+    for (const v of Object.values(NEXT_STEP)) {
+      const text = typeof v === "function" ? v("GeoHaul") : v;
+      expect(splitRole(text), text).not.toBeNull();
+    }
+    expect(splitRole(NEXT_STEP.hold)).toEqual(["Admin / Owner", "release the hold when it is OK to ship."]);
   });
 });

@@ -57,7 +57,7 @@ export function Shell({
     { href: "/queue", label: "Line-by-line queue", icon: "queue", badge: { n: counts.overdue, tone: "neutral", label: "overdue item lines", title: `${counts.overdue} overdue item lines (lines, not orders)` } },
     { href: "/washers", label: "Washer recovery", icon: "washers" },
     { href: "/preorders", label: "Preorders", icon: "preorders" },
-    { href: "/review", label: "Review cases", icon: "review", badge: { n: counts.review, tone: "neutral", label: "open review cases", title: `${counts.review} open review cases for the Logistics Lead` } },
+    { href: "/review", label: "Review cases", icon: "review", badge: { n: counts.review, tone: "neutral", label: "open review cases", title: `${counts.review} open review cases for the Operations Specialist or Admin / Owner` } },
     ...(can(user.role, "docs.download") ? [{ href: "/batches", label: "Runs & documents", icon: "batches" } as NavItem] : []),
     { href: "/sources", label: "Carriers & data sources", icon: "sources" },
     { href: "/weekly", label: "Weekly on-time review", icon: "weekly" },
@@ -174,10 +174,12 @@ export function Shell({
           {sidebarBody}
         </MobileMenu>
         <div className="min-w-0 flex-1">{brand}</div>
-        <Link href="/alex" className="inline-flex size-9 items-center justify-center rounded-lg hover:bg-hover" title="New chat">
-          <SquarePen className="size-5" aria-hidden="true" />
-          <span className="sr-only">New chat with Alex</span>
-        </Link>
+        {chats !== null && (
+          <Link href="/alex" className="inline-flex size-9 items-center justify-center rounded-lg hover:bg-hover" title="New chat">
+            <SquarePen className="size-5" aria-hidden="true" />
+            <span className="sr-only">New chat with Alex</span>
+          </Link>
+        )}
       </header>
 
       {/* Pane 2 — workspace */}
@@ -193,7 +195,7 @@ export function Shell({
           )}
           <div className="no-print sticky top-0 z-20 hidden bg-pane/95 backdrop-blur lg:block">
             <Suspense fallback={<div className="h-12 border-b border-line" />}>
-              <TabBar />
+              <TabBar hidden={[...(can(user.role, "alex.use") ? [] : ["/alex"]), ...(can(user.role, "openclaw.view") ? [] : ["/openclaw"])]} />
             </Suspense>
           </div>
           <main id="main" className="mx-auto w-full max-w-[1240px] flex-1 px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
@@ -202,12 +204,12 @@ export function Shell({
         </div>
       </div>
 
-      <StatusBar status={status} store={store} demo={demo} />
+      <StatusBar status={status} store={store} demo={demo} canChat={can(user.role, "alex.use")} />
     </div>
   );
 }
 
-function StatusBar({ status, store, demo }: { status: ShellStatus; store: string; demo: boolean }) {
+function StatusBar({ status, store, demo, canChat }: { status: ShellStatus; store: string; demo: boolean; canChat: boolean }) {
   const chip = "inline-flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-0.5";
   const scope = store === "all" ? "ME + KSA" : store.toUpperCase();
   const ok = status.problems.length === 0;
@@ -221,9 +223,11 @@ function StatusBar({ status, store, demo }: { status: ShellStatus; store: string
         {ok ? `Data sources OK (${status.sourcesOk} of ${status.sourcesTotal})` : `⚠ ${status.problems.length} data source${status.problems.length > 1 ? "s need" : " needs"} attention`}
         {status.lastSync && <span className="text-subtle">· last update {status.lastSync}</span>}
       </Link>
-      <span className={chip} title="How the Ask Alex chat assistant answers (not ALEX the order processor)">
-        {status.ai === "rule-based" ? "Ask Alex: basic mode (no AI)" : `Ask Alex: ${status.ai}`}
-      </span>
+      {canChat && (
+        <span className={chip} title="How the Ask Alex chat assistant answers (not ALEX the order processor)">
+          {status.ai === "rule-based" ? "Ask Alex: basic mode (no AI)" : `Ask Alex: ${status.ai}`}
+        </span>
+      )}
     </footer>
   );
 }

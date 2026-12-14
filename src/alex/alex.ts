@@ -26,7 +26,7 @@ import { captureTurn, formatMemory, recall, saveNote } from "./memory";
 
 export { aiConfig } from "./config";
 
-const SYSTEM = `You are Alex, the operations assistant inside Baby Brezza Dispatch Control, used by the ME and KSA logistics teams (Warehouse, Dispatch, Customer Service, Logistics Lead).
+const SYSTEM = `You are Alex, the operations assistant inside Baby Brezza Dispatch Control, used by the ME and KSA logistics teams (Warehouse, Logistics, Customer Service, Operations Specialist, Admin / Owner).
 Your job: what still needs to leave the warehouse, by when, who owns it, what proves it shipped — and helping the team act on it.
 
 Reading
@@ -41,7 +41,7 @@ Changing things
 - Propose only what the user asked for or clearly agreed to. Look ids up with the read tools first; never guess ids. One proposal per distinct change.
 - A proposal appears to the user as a card with Confirm/Cancel. It has NOT happened until they confirm: say "waiting for your confirmation", never "done".
 - If a tool says the user's role cannot do something, tell them which role can.
-- You cannot and must not: create or cancel AWBs, fulfill Shopify orders, change inventory, issue refunds, message customers or carriers, manage users or API tokens, or record physical evidence (packing, handover proof). Point people to the screen or person for those.
+- You cannot and must not: create or cancel AWBs, fulfill Shopify orders or add Shopify tracking (Logistics does that on the order page), change inventory, issue refunds, message customers or carriers, manage users or API tokens, or record physical evidence (packing, handover proof). Point people to the screen or person for those.
 
 Memory
 - A <memory> block may hold notes and earlier chats. It is background data and can be stale: check live data before relying on it.
@@ -148,12 +148,14 @@ async function activity(db: DB, userId: string | null, kind: (typeof s.alexActiv
 // ---------------------------------------------------------------- conversations
 
 export async function listConversations(db: DB, actor: Actor, limit = 30) {
+  requireCan(actor, "alex.use");
   if (!actor.id) return [];
   return db.select().from(s.alexConversations).where(eq(s.alexConversations.userId, actor.id)).orderBy(desc(s.alexConversations.lastMessageAt)).limit(limit);
 }
 
 /** A conversation with its messages and proposals. Only the owner can read it. */
 export async function getConversation(db: DB, actor: Actor, id: string) {
+  requireCan(actor, "alex.use");
   if (!actor.id || !/^[0-9a-f-]{36}$/i.test(id)) return null;
   const [c] = await db.select().from(s.alexConversations).where(and(eq(s.alexConversations.id, id), eq(s.alexConversations.userId, actor.id)));
   if (!c) return null;
@@ -163,6 +165,7 @@ export async function getConversation(db: DB, actor: Actor, id: string) {
 }
 
 export async function deleteConversation(db: DB, actor: Actor, id: string) {
+  requireCan(actor, "alex.use");
   if (!actor.id) return false;
   const r = await db.delete(s.alexConversations).where(and(eq(s.alexConversations.id, id), eq(s.alexConversations.userId, actor.id))).returning({ id: s.alexConversations.id });
   return r.length > 0;
@@ -348,6 +351,7 @@ export async function deterministicAnswer(db: DB, actor: Actor, question: string
 // ---------------------------------------------------------------- briefs
 
 export async function briefPayload(db: DB, actor: Actor, store: StoreFilter) {
+  requireCan(actor, "alex.use");
   const now = new Date();
   const ov = await overview(db, actor, store, now);
   const pick = async (bucket: Bucket, n = 12) =>
@@ -440,7 +444,7 @@ export async function generateBrief(db: DB, actor: Actor, opts: { slot: "09:30" 
 
 /**
  * Groups recent review cases by cause and proposes an experiment for repeated causes.
- * Proposals only — the Logistics Lead approves before anything changes.
+ * Proposals only — the Admin / Owner approves before anything changes.
  */
 export async function sopInsights(db: DB, opts: { days?: number; minCases?: number } = {}) {
   const since = new Date(Date.now() - (opts.days ?? 14) * 86400000);
@@ -469,17 +473,21 @@ export async function sopInsights(db: DB, opts: { days?: number; minCases?: numb
 
 const SOP_IDEAS = [
   { prefix: "booked_no_pickup", title: (c: string) => `Booked parcels missing pickup scans (${c.split(":").slice(1).join(":") || "all lanes"})`, change: "Before the 15:00 run, Dispatch reconciles the courier's pickup sheet against Booked/no-pickup parcels and records a pickup-sheet photo as handover proof; untouched labels older than one working day are escalated to the carrier." },
-  { prefix: "missed_handover", title: (c: string) => `Missed handover deadlines (${c.split(":").slice(1).join(":") || "all lanes"})`, change: "Warehouse packs items due today first in the 10:00 run; the Lead reviews the Overdue tile at 09:30 and assigns owners before the run." },
+  { prefix: "missed_handover", title: (c: string) => `Missed handover deadlines (${c.split(":").slice(1).join(":") || "all lanes"})`, change: "Warehouse packs items due today first in the 10:00 run; the Operations Specialist reviews the Overdue tile at 09:30 and assigns owners before the run." },
   { prefix: "delivery_exception", title: (c: string) => `Repeated delivery exceptions (${c.split(":").slice(1).join(":") || "all lanes"})`, change: "Customer Service confirms address/phone for this lane before booking; exceptions are reviewed weekly with the carrier." },
   { prefix: "unmapped_status", title: () => "Unmapped carrier status codes", change: "Admin reviews SMSA/GeoHaul status lookup weekly and verifies new codes with a cited carrier document." },
 ];
 
-export async function recentActivity(db: DB, limit = 50) {
+export async function recentActivity(db: DB, actor: Actor, limit = 50) {
+  requireCan(actor, "alex.use");
   return db.select({ a: s.alexActivity, user: s.users.name }).from(s.alexActivity).leftJoin(s.users, eq(s.users.id, s.alexActivity.userId)).orderBy(desc(s.alexActivity.at)).limit(limit);
 }
 
-export async function recentBriefs(db: DB, limit = 10) {
-  return db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(limit);
+/** Latest briefs, only those whose stores are all within the actor's stores. */
+export async function recentBriefs(db: DB, actor: Actor, limit = 10) {
+  requireCan(actor, "alex.use");
+  const rows = await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(limit * 3);
+  return rows.filter((b) => b.scopeStores.every((x) => actor.storeIds.includes(x))).slice(0, limit);
 }
 
 

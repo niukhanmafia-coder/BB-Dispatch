@@ -99,6 +99,12 @@ function requireProcessScope(auth: { scopes: s.ApiTokenScope[] }, actor: Actor) 
   if (!can(actor.role, "openclaw.report")) throw new AgentError(403, "Token user cannot report processing results");
 }
 
+/** Drops every openclaw* field for a token whose user cannot see ALEX requests (e.g. Logistics). */
+export function withoutOpenClaw<T extends Record<string, unknown>>(payload: T, actor: Actor): T {
+  if (can(actor.role, "openclaw.view")) return payload;
+  return Object.fromEntries(Object.entries(payload).filter(([k]) => !/^openclaw/i.test(k))) as T;
+}
+
 const mapOpenClawError = (e: unknown) => (e instanceof OpenClawApiError ? new AgentError(e.status, e.message) : e);
 
 /**
@@ -159,9 +165,22 @@ export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchP
     }
     case "skus":
       return T.toolSkuSummary(db, actor, { store: store(q.get("store")) });
-    case "orders":
+    case "orders": {
       if (!arg || arg.length > 40) throw new AgentError(400, "Order number required");
-      return T.toolGetOrder(db, actor, { orderNumber: arg, store: q.get("store") === "me" || q.get("store") === "ksa" ? (q.get("store") as "me" | "ksa") : undefined });
+      const r = await T.toolGetOrder(db, actor, { orderNumber: arg, store: q.get("store") === "me" || q.get("store") === "ksa" ? (q.get("store") as "me" | "ksa") : undefined });
+      const out: Record<string, unknown> = { ...r };
+      // Read-only: the latest Shopify tracking update the app recorded for this order.
+      if (r.found && "orderId" in r && typeof r.orderId === "string") {
+        const [u] = await db
+          .select({ status: s.shopifyTrackingUpdates.status, awb: s.shopifyTrackingUpdates.awb, carrier: s.shopifyTrackingUpdates.carrier })
+          .from(s.shopifyTrackingUpdates)
+          .where(eq(s.shopifyTrackingUpdates.orderId, r.orderId))
+          .orderBy(desc(s.shopifyTrackingUpdates.createdAt))
+          .limit(1);
+        out.shopifyTracking = u ?? null;
+      }
+      return withoutOpenClaw(out, actor);
+    }
     case "cases":
       return T.toolReviewCases(db, actor, { store: store(q.get("store")), type: q.get("type") ?? undefined, limit: limit(q.get("limit")) });
     case "washers":
@@ -173,6 +192,8 @@ export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchP
       return T.toolAwb(db, actor, { awb: arg });
     case "brief": {
       if (arg !== "latest") throw new AgentError(404, "Not found");
+      // Briefs belong to Alex: roles with Alex, and the ALEX agent service account.
+      if (!can(actor.role, "alex.use") && !can(actor.role, "openclaw.report")) throw new AgentError(403, "Token user cannot read Alex briefs");
       const rows = await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(20);
       const b = rows.find((r) => r.scopeStores.every((x) => actor.storeIds.includes(x)));
       return b ? { generatedAt: b.generatedAt, slot: b.runSlot, mode: b.mode, stores: b.scopeStores, summary: b.summary } : { brief: null };

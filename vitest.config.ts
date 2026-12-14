@@ -2,6 +2,8 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  // tsconfig keeps jsx "preserve" for Next; tests that load page loaders need JSX compiled.
+  oxc: { jsx: { runtime: "automatic" } },
   resolve: {
     tsconfigPaths: true,
     // `server-only` throws outside React Server Components; tests run server code directly.

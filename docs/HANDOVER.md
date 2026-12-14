@@ -6,7 +6,8 @@ Branch: `claude/awesome-franklin-8hjw9u`
 Baby Brezza Dispatch Control is a working application:
 
 - database and migrations;
-- sign-in with four roles and store scope;
+- sign-in with roles (Admin / Owner, Operations Specialist, Logistics, Warehouse, Customer Service) and store scope; the ALEX agent is a token-only service account;
+- "Update AWB" on the order page: Logistics records an existing AWB and the app puts it on the Shopify order as tracking (Shopify emails the customer). Off until the owner switches it on (below, §1b);
 - queue, order, washer, preorder, review, documents, carrier-health, weekly and Alex screens;
 - background worker;
 - agent API (read-only, plus process-request results for process-scope tokens) and OpenClaw skill;
@@ -32,11 +33,11 @@ It has **not** been deployed and **no live credentials** have been used. The sta
 | Shopify Orders CSV import (historical) | **Simulated** | Tested on synthetic CSV; never overwrites API data. Check with a real export. |
 | SMSA tracking (UAE, KSA) | **Source-verified / coverage incomplete** | Built to SMSA's published tracking API shape. Base URL, auth and scan codes are not confirmed by SMSA. Handover cannot be established from SMSA scans until the pickup code is mapped and verified. |
 | SMSA AWB label PDFs | **Blocked** | No verified read-only label endpoint, and the app must not create AWBs. Labels stay in the SMSA portal; AWB numbers are tracked by paste or manifest import. |
-| GeoHaul | **Blocked** | No API documentation. Shows *Not connected*; consignment creation is never treated as pickup. Handover via Lead-reviewed evidence only. GeoHaul calendar is a labelled placeholder. |
+| GeoHaul | **Blocked** | No API documentation. Shows *Not connected*; consignment creation is never treated as pickup. Handover via reviewed evidence only (Operations Specialist or Admin / Owner). GeoHaul calendar is a labelled placeholder. |
 | Warehouse packing manifest | **Simulated** | CSV import with row-level errors and idempotent re-import. Map the column names to the real manifest. |
 | Washer sheet comparison | **Simulated** | Reference-only import with typo/stale-row reporting. Never written back. |
 | Reconciliation (line, SKU, order bases) | **Simulated** | Exercised by the scenario tests and the demo dataset. |
-| Split fulfilment for 1-unit/2-SKU bundles | **Simulated** | FPA + washer pre-approved; washer + tablets has no exception; other bundles need Lead approval. |
+| Split fulfilment for 1-unit/2-SKU bundles | **Simulated** | FPA + washer pre-approved; washer + tablets has no exception; other bundles need approval by the Operations Specialist or Admin / Owner. |
 | SLA calendars | **Simulated** | SMSA SOP times encoded and versioned. **Saturday cutoff is assumed 13:00. Confirm it.** |
 | Documents | **Simulated** | Orders CSV, packing list and Kuwait invoice (KWD, HS codes, origin China). HS codes and SKUs in the catalogue are placeholders. |
 | Alex (AI) | **Simulated** | Deterministic answers and briefs work with no key. With `ANTHROPIC_API_KEY` set it uses the Claude API through the read-only tools. Not run against the live API in this build. |
@@ -85,9 +86,31 @@ Screenshots of every screen, at desktop and phone width, are in `docs/screenshot
 ### 1. Shopify, per store
 
 - A custom-app Admin API access token, **or** the client ID and secret of a Dev Dashboard app installed on the store.
-- Scopes: `read_orders`, `read_all_orders`, `read_products`; nothing else.
+- Scopes: `read_orders`, `read_all_orders`, `read_products`, plus the four fulfillment scopes in §1b for "Update AWB".
 - Put them in the server's `.env` or secret store as `SHOPIFY_ME_*` / `SHOPIFY_KSA_*`. **Do not send them by chat or email.**
 - Confirm the COD-approved order tag.
+
+### 1b. Switching on "Update AWB" → Shopify tracking (owner steps)
+
+Until these steps are done, an AWB entered on an order is **saved in the app only** and the card says why. Full design: docs/ROLES_AND_TRACKING.md (§I has the owner decisions).
+
+1. **Add the scopes, once.** In the Shopify Dev Dashboard open the app, create a new **version**, and add these as **required** scopes (not optional – approving a version grants only its required scopes):
+   - `read_merchant_managed_fulfillment_orders`, `write_merchant_managed_fulfillment_orders`
+   - `read_third_party_fulfillment_orders`, `write_third_party_fulfillment_orders`
+   - keep `read_orders`, `read_all_orders`, `read_products`. Never add `write_orders`, `write_fulfillments`, inventory, refund or cancel scopes.
+   Then **Release** the version.
+2. **Approve on both stores.** On the ME and the KSA store: Settings → Apps → the app → "New access requested" → Review access → **Update**. No reinstall; the client ID and secret stay the same. A redeploy picks up the new token at once (otherwise the app refreshes it by itself within minutes).
+3. **Check.** Settings → "Check live credentials" should say *Tracking updates: allowed* for ME and KSA. Settings also shows a "Shopify tracking updates" line per store.
+4. **Avoid double emails.** Switch off any other app (SMSA, GeoHaul, AfterShip-style) that fulfils orders or sends its own tracking emails. ALEX pushes its own AWBs to Shopify; the app never re-sends an AWB that Shopify already shows, so the customer is not emailed twice.
+5. **Vercel env (Production scope only).**
+   - `DATABASE_URL` set to the real Postgres; `DEMO_MODE` and `DEMO_EMBEDDED_DB` unset or `false` (the app never writes in demo or on the embedded demo database).
+   - `SHOPIFY_TRACKING_WRITE_ENABLED=true` – set it **only in the Production environment scope**, never Preview or Development (the app also refuses on a non-production deployment). Redeploy.
+   - Optional: `SMSA_PUBLIC_TRACK_URL` (https) once SMSA gives an official tracking link. Without it SMSA tracking goes to Shopify with no link; GeoHaul always gets its public link.
+   - **To switch it off instantly:** set `SHOPIFY_TRACKING_WRITE_ENABLED=false` and redeploy.
+6. **First live test.** Make one order per store to your own email, wait for it to sync, then enter an AWB on it as the Logistics user. Check the customer email, the tracking link, and that a correction replaces the number.
+7. **Accounts.** In Settings → Users: create the Operations Specialist and the Logistics user (stores ME + KSA). Change the ALEX user to "ALEX agent (service account)" and issue its **process** token there (a process token on any other role shows a warning and can no longer report results).
+
+What the team sees: Logistics gets an **Add AWB** button on New orders without an AWB (Orders and Needs action) that opens the order's **AWB & Shopify tracking** card. "Review & send to Shopify" opens a dialog that says in plain words what Shopify will do (items marked shipped, a hold released, a scheduled order opened, how many emails the customer may get) before anything is sent. Every attempt is in the card's History with its status; failed or unconfirmed sends have **Retry**, which checks Shopify again first.
 
 ### 2. SMSA
 
@@ -121,9 +144,9 @@ Screenshots of every screen, at desktop and phone width, are in `docs/screenshot
    - Log every difference as a review case with a cause.
 2. **Verify carrier codes.** Once SMSA confirms the codes, mark pickup codes verified. Handover then flows from scans instead of manual proof.
 3. **Week 2, the app leads.**
-   - Warehouse and Dispatch work from the queue and packing list.
+   - Warehouse and Logistics work from the queue and packing list.
    - CS uses order detail for customer questions.
-   - The Lead reviews evidence and restock proposals daily.
+   - The Operations Specialist or Admin / Owner reviews evidence and restock proposals daily.
 4. **Exit criteria:**
    - counts match the sheet, or every difference is explained;
    - no open item without an owner;

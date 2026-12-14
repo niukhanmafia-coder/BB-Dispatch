@@ -1,5 +1,7 @@
 /**
- * Shopify Admin GraphQL adapter (read-only). One instance per store (ME, KSA).
+ * Shopify Admin GraphQL adapter (read-only). One instance per store (ME, KSA). `gql` refuses
+ * any document containing a mutation. The app's one Shopify write (tracking on fulfilment,
+ * docs/ROLES_AND_TRACKING.md) lives only in ./tracking-write.ts.
  *
  * Auth: either a static Admin API access token (legacy admin-created custom app) or the
  * client-credentials grant (Dev Dashboard app installed on a store in your organization:
@@ -14,6 +16,15 @@ import type { ConnectionCheck, OrdersPage, ShopifySource } from "../types";
 import { normalizeShopifyOrder, type ShopifyNormalizeConfig } from "./normalize";
 import { IDENTITY_QUERY, ORDERS_QUERY } from "./query";
 import { identityResponse, ordersResponse, rawOrder } from "./schema";
+import { requestShopifyToken } from "./token";
+
+/** Scopes the tracking writer needs (owner-approved, docs/ROLES_AND_TRACKING.md §I.5). */
+export const TRACKING_SCOPE = "write_merchant_managed_fulfillment_orders";
+
+/** True when a GraphQL document contains a mutation anywhere (also after a leading # comment). */
+export function isMutationDocument(doc: string): boolean {
+  return /\bmutation\b/i.test(doc);
+}
 
 export interface ShopifyLiveConfig {
   storeId: string;
@@ -46,21 +57,14 @@ export class ShopifyGraphqlSource implements ShopifySource {
   private async getToken(): Promise<string> {
     if (this.cfg.accessToken) return this.cfg.accessToken;
     if (this.token && this.token.expiresAt - 300_000 > Date.now()) return this.token.value;
-    if (!this.cfg.clientId || !this.cfg.clientSecret) throw new SourceHttpError("No Shopify credentials configured", null, false);
-    const { data } = await httpJson<{ access_token: string; expires_in: number; scope?: string }>({
-      url: `https://${this.cfg.shopDomain}/admin/oauth/access_token`,
-      method: "POST",
-      body: { client_id: this.cfg.clientId, client_secret: this.cfg.clientSecret, grant_type: "client_credentials" },
-      fetchImpl: this.cfg.fetchImpl,
-      sleep: this.cfg.sleep,
-      maxRetries: 2,
-    });
-    if (!data?.access_token) throw new SourceHttpError("Token endpoint returned no access_token", null, false);
-    this.token = { value: data.access_token, expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000 };
+    const r = await requestShopifyToken(this.cfg, { maxRetries: 2 });
+    this.token = { value: r.token, expiresAt: Date.now() + r.expiresInS * 1000 };
     return this.token.value;
   }
 
   private async gql(query: string, variables: Record<string, unknown>) {
+    // The read adapter can never send a write, whatever a caller passes.
+    if (isMutationDocument(query)) throw new Error("The Shopify read adapter refuses mutations");
     const token = await this.getToken();
     const res = await httpJson<unknown>({
       url: `https://${this.cfg.shopDomain}/admin/api/${this.cfg.apiVersion}/graphql.json`,
@@ -93,6 +97,7 @@ export class ShopifyGraphqlSource implements ShopifySource {
         identity: { shop: parsed.data.data.shop.name, domain: parsed.data.data.shop.myshopifyDomain, currency: parsed.data.data.shop.currencyCode, timezone: parsed.data.data.shop.ianaTimezone },
         scopes,
         missingScopes: missing,
+        trackingUpdates: scopes.includes(TRACKING_SCOPE) ? "allowed" : "missing",
         coverageNotes: notes,
         endpointVerified: true,
         error: missing.length ? `Missing scopes: ${missing.join(", ")}` : undefined,

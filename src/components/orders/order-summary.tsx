@@ -9,8 +9,11 @@ import { StageBadge } from "./stage-badge";
 import { TrackingCell } from "./tracking-cell";
 import { WhatToDo, whatToDo } from "./what-to-do";
 
-/** Plain summary at the top of the order page: stage, tracking, a simple timeline and ALEX. */
-export function OrderSummaryPanel({ s, now, canSend }: { s: OrderSummary; now: Date; canSend: boolean }) {
+/**
+ * Plain summary at the top of the order page: stage, tracking, a simple timeline and ALEX.
+ * The ALEX block renders only with `canView` (openclaw.view); Logistics never sees it.
+ */
+export function OrderSummaryPanel({ s, now, canSend, canView, canTrack = false }: { s: OrderSummary; now: Date; canSend: boolean; canView: boolean; canTrack?: boolean }) {
   const r = s.row;
   return (
     <Card title="Where is this order?" className="mb-6">
@@ -28,7 +31,7 @@ export function OrderSummaryPanel({ s, now, canSend }: { s: OrderSummary; now: D
             {r.late && r.lateText && <p className="mt-1 text-sm font-medium text-[#a1231f]">{r.lateText}</p>}
             <div className="mt-2.5 rounded-lg border border-line-2 bg-pane px-3 py-2">
               <h3 className="text-xs font-medium text-muted">What to do</h3>
-              {whatToDo(r, canSend) ? <WhatToDo r={r} canSend={canSend} className="mt-1 text-sm" /> : <p className="mt-1 text-sm text-ink-3">Nothing to do right now.</p>}
+              {whatToDo(r, canSend, canTrack) ? <WhatToDo r={r} canSend={canSend} canTrack={canTrack} className="mt-1 text-sm" /> : <p className="mt-1 text-sm text-ink-3">Nothing to do right now.</p>}
             </div>
           </div>
           <div>
@@ -41,12 +44,13 @@ export function OrderSummaryPanel({ s, now, canSend }: { s: OrderSummary; now: D
             <h3 className="mb-1 text-xs font-medium text-muted">Items</h3>
             <p className="text-sm text-ink-3">{r.items || "—"}</p>
           </div>
+          {canView && (
           <div className="space-y-2 border-t border-line-2 pt-4">
             <h3 className="flex items-center gap-1 text-xs font-medium text-muted">
               ALEX (OpenClaw) <Help k="openclaw" />
             </h3>
             {s.openclawItems.length === 0 ? (
-              <p className="text-sm text-muted">{r.stage === "new" ? (canSend ? "Not sent to ALEX yet." : "Not sent to ALEX yet. Ask the Operations Manager to send it.") : "Not sent to ALEX."}</p>
+              <p className="text-sm text-muted">{r.stage === "new" ? (canSend ? "Not sent to ALEX yet." : "Not sent to ALEX yet. Ask the Operations Specialist to send it.") : "Not sent to ALEX."}</p>
             ) : (
               <ul className="space-y-1.5">
                 {s.openclawItems.map((i) => (
@@ -65,6 +69,7 @@ export function OrderSummaryPanel({ s, now, canSend }: { s: OrderSummary; now: D
             )}
             <LastSendResult />
           </div>
+          )}
         </div>
 
         <div className="min-w-0">

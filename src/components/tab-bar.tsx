@@ -26,15 +26,19 @@ function cleanTitle(t: string) {
 
 /**
  * Recently opened pages as tabs (kept in this browser only), plus order/AWB search.
- * Purely a navigation aid: nothing here changes data.
+ * Purely a navigation aid: nothing here changes data. `hidden`: path prefixes this user's
+ * role cannot use (e.g. /alex for Logistics) – never shown or recorded, even when another
+ * user of the same browser opened them.
  */
-export function TabBar() {
+export function TabBar({ hidden = [] }: { hidden?: string[] }) {
   const path = usePathname();
   const params = useSearchParams();
   const router = useRouter();
   const [tabs, setTabs] = useState<Tab[]>([]);
   const searchRef = useRef<HTMLInputElement>(null);
   const qs = params.toString();
+  const hiddenKey = hidden.join("|");
+  const isHidden = (p: string) => hidden.some((h) => p === h || p.startsWith(`${h}/`));
 
   useEffect(() => {
     try {
@@ -47,7 +51,7 @@ export function TabBar() {
 
   // Record the current page once its <title> has been updated by the navigation.
   useEffect(() => {
-    if (path === "/login") return;
+    if (path === "/login" || isHidden(path)) return;
     const href = qs ? `${path}?${qs}` : path;
     const t = setTimeout(() => {
       setTabs((prev) => {
@@ -66,7 +70,7 @@ export function TabBar() {
       });
     }, 60);
     return () => clearTimeout(t);
-  }, [path, qs]);
+  }, [path, qs, hiddenKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -95,7 +99,7 @@ export function TabBar() {
   return (
     <div className="flex h-12 items-center gap-2 border-b border-line px-3">
       <nav aria-label="Open pages" className="quiet-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        {tabs.map((t) => {
+        {tabs.filter((t) => !isHidden(t.path)).map((t) => {
           const active = t.path === path;
           const Icon = iconFor(t.path);
           return (

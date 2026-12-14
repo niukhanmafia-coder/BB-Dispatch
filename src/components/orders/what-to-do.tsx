@@ -2,33 +2,42 @@ import { ArrowRight, ExternalLink } from "lucide-react";
 import type { BoardRow } from "@/services/board";
 import type { TrackingLink } from "@/lib/tracking-links";
 import { cx } from "@/components/ui";
+import { NEW_ORDER_STEP } from "@/domain/order-stage";
 
 /**
  * The plain "what to do next" sentence for an order (role first, then the action).
- * New orders depend on who is looking: people who may send get "Send it to ALEX", others are
- * told who to ask.
+ * New orders depend on who is looking: people who may send get "Send it to ALEX"; Logistics
+ * (may add AWBs, no ALEX) waits for the Operations Specialist's AWB; others are told who to ask.
  */
-export function whatToDo(r: Pick<BoardRow, "stage" | "withAlex" | "nextStep" | "storeId">, canSend: boolean): string | null {
+export function whatToDo(r: Pick<BoardRow, "stage" | "withAlex" | "nextStep" | "storeId">, canSend: boolean, canTrack = false): string | null {
   if (r.stage === "new" && !r.withAlex) {
     const portal = r.storeId === "ksa" ? "GeoHaul or SMSA portal" : "SMSA portal";
-    return canSend ? `Send it to ALEX, or create the AWB in the ${portal}.` : `Ask the Operations Manager to send it to ALEX, or create the AWB in the ${portal}.`;
+    if (canSend) return `Send it to ALEX, or create the AWB in the ${portal}.`;
+    if (canTrack) return `${NEW_ORDER_STEP.logistics}.`;
+    return `Ask the Operations Specialist to send it to ALEX, or create the AWB in the ${portal}.`;
   }
   return r.nextStep;
 }
 
+/** "Admin / Owner: release the hold…" → ["Admin / Owner", "release the hold…"]; null when no role prefix. */
+export function splitRole(text: string): [string, string] | null {
+  const m = /^([A-Z][A-Za-z /]{2,30}):\s(.+)$/.exec(text);
+  return m ? [m[1], m[2]] : null;
+}
+
 /** "Next step – Customer service: call the customer…" (the role in bold). */
-export function WhatToDo({ r, canSend, className }: { r: Pick<BoardRow, "stage" | "withAlex" | "nextStep" | "storeId">; canSend: boolean; className?: string }) {
-  const text = whatToDo(r, canSend);
+export function WhatToDo({ r, canSend, canTrack = false, className }: { r: Pick<BoardRow, "stage" | "withAlex" | "nextStep" | "storeId">; canSend: boolean; canTrack?: boolean; className?: string }) {
+  const text = whatToDo(r, canSend, canTrack);
   if (!text) return null;
-  const m = /^([A-Z][A-Za-z ]{2,30}):\s(.+)$/.exec(text);
+  const role = splitRole(text);
   return (
     <p className={cx("flex items-start gap-1 text-xs leading-snug text-ink-3", className)}>
       <ArrowRight aria-hidden="true" className="mt-[2px] size-3.5 shrink-0 text-accent" strokeWidth={2.2} />
       <span className="min-w-0">
         <span className="sr-only">What to do: </span>
-        {m ? (
+        {role ? (
           <>
-            <strong className="font-semibold text-ink">{m[1]}:</strong> {m[2]}
+            <strong className="font-semibold text-ink">{role[0]}:</strong> {role[1]}
           </>
         ) : (
           text

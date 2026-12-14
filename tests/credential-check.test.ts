@@ -274,7 +274,7 @@ describe("check live credentials", () => {
     const { fetchImpl, calls } = recorder(() => json(200, [{ Code: "PU" }]));
     const { checkLiveCredentials, liveCheckAvailability, resetLiveCredentialCheckThrottle } = await load();
     resetLiveCredentialCheckThrottle();
-    const admin: Actor = { id: null, name: "Lena (Logistics Lead)", role: "admin", storeIds: ["me", "ksa"] };
+    const admin: Actor = { id: null, name: "Lena (Admin / Owner)", role: "admin", storeIds: ["me", "ksa"] };
 
     // No opt-in, no DEMO_PASSWORD (README password in use).
     expect(liveCheckAvailability()).toMatchObject({ allowed: false, reason: expect.stringMatching(/DEMO_PASSWORD.*LIVE_CREDENTIAL_CHECK=true/) });

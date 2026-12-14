@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { requireActor } from "@/auth/actor";
-import { can, ROLE_LABEL } from "@/auth/rbac";
+import { can, ROLE_LABEL, SIGN_IN_ROLES } from "@/auth/rbac";
+import { staticGate } from "@/services/tracking";
 import { getDb } from "@/db/client";
 import { adminConfig, recentAudit, usersList } from "@/services/queries";
 import { formatInZone } from "@/domain/time";
@@ -12,7 +13,17 @@ import type { Role } from "@/db/schema";
 
 export const metadata = { title: "Admin" };
 const summaryCls = "cursor-pointer text-sm font-medium text-link hover:underline";
-const ROLES: Role[] = ["warehouse", "dispatch", "customer_service", "ops_manager", "admin"];
+/** People's roles, then the ALEX service account (token only, cannot sign in). */
+const ROLES: Role[] = [...SIGN_IN_ROLES, "openclaw_agent"];
+const roleOption = (r: Role) => (r === "openclaw_agent" ? "ALEX agent (service account – cannot sign in)" : ROLE_LABEL[r]);
+
+/** Plain status of "Update AWB → Shopify tracking" per store (no Shopify call; scopes are checked on send). */
+const TRACKING_STATUS: Record<string, string> = {
+  demo: "Demo – never sends to Shopify",
+  disabled: "Off – SHOPIFY_TRACKING_WRITE_ENABLED is not true (AWBs are saved in the app only)",
+  not_production: "Off – only the production deployment sends to Shopify",
+  connection_not_live: "Off – this store's Shopify connection is not live",
+};
 
 export default async function AdminPage() {
   const { user, actor } = await requireActor();
@@ -21,6 +32,12 @@ export default async function AdminPage() {
   const db = getDb();
   const [users, cfg, audit] = await Promise.all([usersList(db), adminConfig(db), recentAudit(db, actor, 60)]);
   const parents = [...new Set(cfg.components.map((c) => c.parentSku))];
+  const trackingStatus = await Promise.all(
+    (["me", "ksa"] as const).map(async (storeId) => {
+      const g = await staticGate(db, { storeId, importedVia: "api", shopifyOrderId: "gid://shopify/Order/1" });
+      return { storeId, live: g.live, text: g.live ? "On – sends tracking to Shopify (the fulfillment scopes are checked before every send; see Check live credentials)" : (TRACKING_STATUS[g.code] ?? g.message) };
+    }),
+  );
 
   return (
     <div className="space-y-6">
@@ -45,7 +62,7 @@ export default async function AdminPage() {
                         <ActionForm action={act.updateUserAction} submit="Save" submitClassName={btn.small} className="mt-2 w-60 space-y-2 rounded-lg border border-line bg-pane p-3 text-xs">
                           <input type="hidden" name="userId" value={u.id} />
                           <input type="hidden" name="storeScope" value="1" />
-                          <select name="role" defaultValue={u.role} className={input} aria-label="Role">{ROLES.map((r) => <option key={r} value={r}>{ROLE_LABEL[r]}</option>)}</select>
+                          <select name="role" defaultValue={u.role} className={input} aria-label="Role">{ROLES.map((r) => <option key={r} value={r}>{roleOption(r)}</option>)}</select>
                           <div className="flex gap-3 text-ink-3">{["me", "ksa"].map((st) => <label key={st} className="flex items-center gap-1"><input type="checkbox" name="storeIds" value={st} defaultChecked={u.storeIds.includes(st)} className="accent-accent" /> {st.toUpperCase()}</label>)}</div>
                           <select name="active" defaultValue={u.active ? "1" : "0"} className={input} aria-label="Active"><option value="1">Active</option><option value="0">Deactivated</option></select>
                         </ActionForm>
@@ -63,21 +80,38 @@ export default async function AdminPage() {
             <ActionForm action={act.createUserAction} submit="Create user" submitClassName={btn.primary} className="mt-3 grid gap-3 sm:grid-cols-2">
               <div className="space-y-1"><label className={label} htmlFor="nu-name">Name</label><input id="nu-name" name="name" required className={input} /></div>
               <div className="space-y-1"><label className={label} htmlFor="nu-email">Email</label><input id="nu-email" name="email" type="email" required className={input} autoComplete="off" /></div>
-              <div className="space-y-1"><label className={label} htmlFor="nu-role">Role</label><select id="nu-role" name="role" className={input}>{ROLES.map((r) => <option key={r} value={r}>{ROLE_LABEL[r]}</option>)}</select></div>
-              <div className="space-y-1"><label className={label} htmlFor="nu-pw">Initial password (12+ characters)</label><input id="nu-pw" name="password" type="password" minLength={12} required className={input} autoComplete="new-password" /></div>
+              <div className="space-y-1"><label className={label} htmlFor="nu-role">Role</label><select id="nu-role" name="role" className={input}>{ROLES.map((r) => <option key={r} value={r}>{roleOption(r)}</option>)}</select></div>
+              <div className="space-y-1"><label className={label} htmlFor="nu-pw">Initial password (12+ characters; not used for the ALEX agent)</label><input id="nu-pw" name="password" type="password" minLength={12} required className={input} autoComplete="new-password" /></div>
               <fieldset className="flex gap-3 text-sm text-ink-3 sm:col-span-2"><legend className={cx(label, "mb-1")}>Stores</legend>{["me", "ksa"].map((st) => <label key={st} className="flex items-center gap-1"><input type="checkbox" name="storeIds" value={st} className="accent-accent" /> {st.toUpperCase()}</label>)}</fieldset>
             </ActionForm>
           </details>
         )}
       </Card>
 
+      {isAdmin && (
+        <Card title="Shopify tracking updates (Update AWB)">
+          <p className="mb-3 text-xs text-muted">Logistics, the Operations Specialist and the Admin / Owner can put an AWB on a Shopify order as tracking; Shopify then emails the customer. This is the app&apos;s only Shopify write. Setup steps: docs/HANDOVER.md.</p>
+          <ul className="space-y-1.5 text-sm">
+            {trackingStatus.map((t) => (
+              <li key={t.storeId} className="flex flex-wrap items-center gap-2">
+                <span className="w-10 font-mono text-xs font-semibold text-ink">{t.storeId.toUpperCase()}</span>
+                <Badge tone={t.live ? "green" : "neutral"}>{t.live ? "On" : "Off"}</Badge>
+                <span className="text-ink-3">{t.text}</span>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
       {can(user.role, "admin.tokens") && (
         <Card title="Agent API tokens">
           <p className="mb-3 text-xs text-muted">For OpenClaw or other agents calling <code className="rounded bg-chip px-1 py-0.5 font-mono text-[11.5px] text-ink-3">/api/agent/v1</code>. A token acts with its user’s role and stores and is shown once; only its hash is stored. Tokens are read-only, except a token with the <strong className="font-medium text-ink-3">process</strong> scope, which lets ALEX (OpenClaw) collect “Send to ALEX” requests and report results for its user’s stores.</p>
           <ul className={cx("divide-y divide-line-2 text-sm", cfg.tokens.length > 0 && "rounded-lg border border-line")}>
-            {cfg.tokens.map(({ t, user: owner }) => (
+            {cfg.tokens.map(({ t, user: owner, userRole }) => (
               <li key={t.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-                <span className="min-w-0"><span className="font-medium text-ink">{t.label}</span> · <span className="text-xs text-muted">acts as {owner} · created <Time d={t.createdAt} /> · last used <Time d={t.lastUsedAt} /></span> {(t.scopes ?? ["read"]).map((sc) => <Badge key={sc} tone={sc === "process" ? "violet" : "neutral"}>{sc === "process" ? "process (ALEX results)" : "read"}</Badge>)} {t.revokedAt && <Badge tone="red">revoked</Badge>}</span>
+                <span className="min-w-0"><span className="font-medium text-ink">{t.label}</span> · <span className="text-xs text-muted">acts as {owner} · created <Time d={t.createdAt} /> · last used <Time d={t.lastUsedAt} /></span> {(t.scopes ?? ["read"]).map((sc) => <Badge key={sc} tone={sc === "process" ? "violet" : "neutral"}>{sc === "process" ? "process (ALEX results)" : "read"}</Badge>)} {t.revokedAt && <Badge tone="red">revoked</Badge>}
+                  {!t.revokedAt && (t.scopes ?? []).includes("process") && !can(userRole, "openclaw.report") && <span className="mt-1 block text-xs font-medium text-[#8a5300]">This token can no longer report results – change its user&apos;s role to ALEX agent.</span>}
+                </span>
                 {!t.revokedAt && <ActionForm action={act.revokeTokenAction} submit="Revoke" submitClassName={btn.danger} confirm="Revoke this token? Agents using it stop working immediately."><input type="hidden" name="tokenId" value={t.id} /></ActionForm>}
               </li>
             ))}
@@ -85,7 +119,7 @@ export default async function AdminPage() {
           <ActionForm action={act.createTokenAction} submit="Create token" submitClassName={btn.primary} className="mt-4 flex flex-wrap items-end gap-3">
             <div className="min-w-0 space-y-1"><label className={label} htmlFor="tk-label">Label</label><input id="tk-label" name="label" required className={input} placeholder="OpenClaw – ops channel" /></div>
             <div className="min-w-0 space-y-1"><label className={label} htmlFor="tk-user">Acts as</label><select id="tk-user" name="userId" className={input}>{users.filter((u) => u.active).map((u) => <option key={u.id} value={u.id}>{u.name} · {ROLE_LABEL[u.role]}</option>)}</select></div>
-            <label className="flex basis-full items-start gap-2 text-sm text-ink-3"><input type="checkbox" name="scopeProcess" value="1" className="mt-0.5 size-4 accent-accent" /> <span>Allow ALEX to collect processing requests and report results (process scope). Use only for the “ALEX (OpenClaw)” user.</span></label>
+            <label className="flex basis-full items-start gap-2 text-sm text-ink-3"><input type="checkbox" name="scopeProcess" value="1" className="mt-0.5 size-4 accent-accent" /> <span>Allow ALEX to collect processing requests and report results (process scope). Only for a user with the role “ALEX agent (service account)”.</span></label>
           </ActionForm>
         </Card>
       )}
@@ -142,7 +176,7 @@ export default async function AdminPage() {
               <ActionForm action={act.bundleAction} submit="Save map" submitClassName={btn.primary} className="mt-3 space-y-2">
                 <input name="parentSku" required className={input} placeholder="Sold SKU, e.g. BND-FPA-BWP-W" aria-label="Sold SKU" />
                 <textarea name="components" rows={3} required className={`${input} font-mono text-xs`} placeholder={"FPA-0001:1\nBRZ0103:1"} aria-label="Components (SKU:qty per line)" />
-                <select name="policy" className={input} aria-label="Policy"><option value="partial_release">Partial release (parent stays unfulfilled in Shopify)</option><option value="fpa_washer_split">FPA + washer exception</option><option value="none">No split without Lead approval</option></select>
+                <select name="policy" className={input} aria-label="Policy"><option value="partial_release">Partial release (parent stays unfulfilled in Shopify)</option><option value="fpa_washer_split">FPA + washer exception</option><option value="none">No split without approval</option></select>
               </ActionForm>
             </details>
           )}

@@ -43,6 +43,11 @@ function Scopes({ s }: { s: NonNullable<LiveCheckResult["shopify"]> }) {
           missing {x}{required ? " (required)" : " (recommended)"}
         </Badge>
       ))}
+      {s.scopesGranted.length > 0 && (
+        <Badge tone={s.scopesGranted.includes("write_merchant_managed_fulfillment_orders") ? "green" : "amber"} title="Needed for Update AWB → Shopify tracking">
+          Tracking updates: {s.scopesGranted.includes("write_merchant_managed_fulfillment_orders") ? "allowed" : "missing"}
+        </Badge>
+      )}
     </div>
   );
 }

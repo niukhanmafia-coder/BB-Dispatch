@@ -108,6 +108,8 @@ export default async function DispatchOverviewPage() {
           </Card>
         </div>
 
+        {/* The whole brief (heading link, AI badge, button) only for roles with the assistant; never Logistics. */}
+        {can(user.role, "alex.use") && (
         <section aria-label="Alex brief" className="selected-wash min-w-0 self-start rounded-xl p-5">
           <div className="mb-4 flex items-start gap-3">
             <Avatar text="A" size={36} />
@@ -143,6 +145,7 @@ export default async function DispatchOverviewPage() {
             </div>
           )}
         </section>
+        )}
       </div>
     </>
   );

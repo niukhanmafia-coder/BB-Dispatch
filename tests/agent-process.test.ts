@@ -69,7 +69,11 @@ describe("tokens and scopes", () => {
   it("a process token for a warehouse user is refused (no openclaw.report)", async () => {
     const lead = await actorFor(db, "lead@demo.local");
     const omar = await actorFor(db, "warehouse.me@demo.local");
-    const t = await A.createApiToken(db, lead, { label: "wh", userId: omar.id!, scopes: ["process"] });
+    // Only the ALEX agent service account can get a process token at all…
+    await expect(A.createApiToken(db, lead, { label: "wh", userId: omar.id!, scopes: ["process"] })).rejects.toThrow("Only the ALEX agent (service account) user can get a process token");
+    // …and a process token whose user lost openclaw.report (role changed later) is refused by the API.
+    const t = await A.createApiToken(db, lead, { label: "wh", userId: omar.id!, scopes: ["read"] });
+    await db.update(s.apiTokens).set({ scopes: ["read", "process"] }).where(eq(s.apiTokens.id, t.id));
     const auth = await authenticate(db, `Bearer ${t.token}`);
     await expect(handle(db, auth.actor, ["process-requests"], new URLSearchParams(), auth)).rejects.toMatchObject({ status: 403, message: "Token user cannot report processing results" });
   });

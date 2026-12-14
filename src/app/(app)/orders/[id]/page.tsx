@@ -13,9 +13,11 @@ import { Badge, Card, DueBadge, KV, PageHeader, SeverityBadge, StatusBadge, Stor
 import { formatInZone } from "@/domain/time";
 import { publicTrackingUrl } from "@/lib/tracking-links";
 import { TrackLink } from "@/components/orders/what-to-do";
+import { UpdateAwbCard, type UpdateAwbData } from "@/components/orders/update-awb";
+import { listTrackingUpdates } from "@/services/tracking";
 
 export const metadata = { title: "Order detail" };
-/** "Send to ALEX" runs as a server action on this route. */
+/** "Send to ALEX" and "Update AWB" (one Shopify read + write, 50 s deadline) run as server actions on this route. */
 export const maxDuration = 60;
 
 const H3 = "mt-5 text-[13px] font-semibold text-ink";
@@ -40,8 +42,45 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
   if (!d) notFound();
   const o = d.order;
   const now = requestNow();
-  const [users, summary] = await Promise.all([assignableUsers(db, [o.storeId]), orderSummary(db, actor, id, now)]);
   const canSend = can(user.role, "openclaw.send");
+  const canView = can(user.role, "openclaw.view");
+  const canTrack = can(user.role, "tracking.update");
+  const [users, summary, tracking] = await Promise.all([
+    assignableUsers(db, [o.storeId]),
+    orderSummary(db, actor, id, now),
+    canTrack ? listTrackingUpdates(db, actor, id, now) : Promise.resolve(null),
+  ]);
+  const iso = (x: Date | null) => (x ? x.toISOString() : null);
+  const awbCard: UpdateAwbData | null = tracking && {
+    orderId: o.id,
+    orderNumber: o.orderNumber,
+    storeId: o.storeId,
+    now: now.toISOString(),
+    mode: tracking.mode,
+    gate: tracking.gate,
+    defaultCarrier: tracking.defaultCarrier,
+    accounts: tracking.accounts,
+    onShopify: tracking.onShopify,
+    history: tracking.history.map((h) => ({
+      id: h.id,
+      at: h.at.toISOString(),
+      by: h.by,
+      carrier: h.carrier,
+      carrierAccountId: h.carrierAccountId,
+      awb: h.awb,
+      status: h.status,
+      result: h.result,
+      customerNotified: h.customerNotified,
+      attempts: h.attempts,
+      lockedUntil: iso(h.lockedUntil),
+      reason: h.reason,
+      code: h.code,
+      pushedAt: iso(h.pushedAt),
+      pushedBy: h.pushedBy,
+      canRetry: h.canRetry,
+      retryAfter: iso(h.retryAfter),
+    })),
+  };
   const accounts = ["smsa-uae", "smsa-ksa", "geohaul-ksa"];
   const perm = (p: Parameters<typeof can>[1]) => can(user.role, p);
 
@@ -64,7 +103,8 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
         }
       />
 
-      {summary && <OrderSummaryPanel s={summary} now={now} canSend={canSend} />}
+      {summary && <OrderSummaryPanel s={summary} now={now} canSend={canSend} canView={canView} canTrack={canTrack} />}
+      {awbCard && <UpdateAwbCard data={awbCard} />}
       <h2 className="mb-3 mt-2 font-display text-[24px] font-medium tracking-tight text-ink">Full details (advanced)</h2>
 
       <div className="grid gap-4 lg:grid-cols-2">
@@ -98,7 +138,7 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
               ))}
             </ul>
           )}
-          <p className="mt-4 rounded-lg bg-pane px-3 py-2 text-xs text-muted">A Shopify fulfillment is not proof of shipment. Handover needs a verified carrier pickup scan or lead-reviewed proof.</p>
+          <p className="mt-4 rounded-lg bg-pane px-3 py-2 text-xs text-muted">A Shopify fulfillment is not proof of shipment. Handover needs a verified carrier pickup scan or reviewed proof.</p>
         </Card>
 
         <Card title="Physical evidence (packing · carrier)">
@@ -129,7 +169,7 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
                       {p.declaredValue && <> · declared {p.declaredValue} {p.declaredCurrency}</>}
                       {pieces.length > 0 && <> · {pieces.length} piece(s): {pieces.map((x) => x.pieceId).join(", ")}</>}
                     </div>
-                    {p.handoverAt && <div className="mt-1 text-xs text-[#17663a]">Handover <Time d={p.handoverAt} /> · basis: {p.handoverBasis === "carrier_scan" ? "verified carrier scan" : "lead-reviewed proof"}</div>}
+                    {p.handoverAt && <div className="mt-1 text-xs text-[#17663a]">Handover <Time d={p.handoverAt} /> · basis: {p.handoverBasis === "carrier_scan" ? "verified carrier scan" : "reviewed proof"}</div>}
                     <details className="mt-2">
                       <summary className={SUMMARY_LINK}>Scan timeline ({evs.length})</summary>
                       <ol className="mt-2 space-y-2 border-l-2 border-line pl-3 text-xs">
@@ -146,7 +186,7 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
                     {perm("evidence.handover.submit") && !p.handoverAt && (
                       <details className="mt-2">
                         <summary className={SUMMARY_LINK}>Submit handover proof</summary>
-                        <ActionForm action={act.handoverProofAction} submit="Submit for Lead review" submitClassName={btn.primary} className="mt-2 max-w-sm space-y-2">
+                        <ActionForm action={act.handoverProofAction} submit="Submit for review" submitClassName={btn.primary} className="mt-2 max-w-sm space-y-2">
                           <input type="hidden" name="parcelId" value={p.id} />
                           <div><label className={label} htmlFor={`ho-${p.id}`}>Handover time</label><input id={`ho-${p.id}`} name="handoverAt" type="datetime-local" required className={input} /></div>
                           <div><label className={label} htmlFor={`hs-${p.id}`}>Proof</label><input id={`hs-${p.id}`} name="summary" required className={input} placeholder="Signed SMSA pickup sheet, 15:00 run" /></div>
@@ -172,7 +212,7 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
             return (
               <div key={l.id} className="overflow-hidden rounded-lg border border-line">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-2 bg-pane px-4 py-2.5 text-sm">
-                  <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1"><span className="font-mono text-xs font-semibold text-ink">{l.sku}</span> <span className="tabular">× {l.currentQuantity}</span> {isBundle && <Badge tone="violet">Bundle · {obs[0].ob.bundlePolicy === "fpa_washer_split" ? "FPA exception allowed" : obs[0].ob.bundlePolicy === "partial_release" ? "partial release (parent stays unfulfilled)" : "lead approval"}</Badge>}</span>
+                  <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1"><span className="font-mono text-xs font-semibold text-ink">{l.sku}</span> <span className="tabular">× {l.currentQuantity}</span> {isBundle && <Badge tone="violet">Bundle · {obs[0].ob.bundlePolicy === "fpa_washer_split" ? "FPA exception allowed" : obs[0].ob.bundlePolicy === "partial_release" ? "partial release (parent stays unfulfilled)" : "needs approval"}</Badge>}</span>
                   <span className="text-xs text-muted">1 sold unit → {obs.map((x) => `${x.ob.qtyPerUnit}× ${x.ob.componentSku}`).join(" + ")}</span>
                 </div>
                 <ul className="divide-y divide-line-2">

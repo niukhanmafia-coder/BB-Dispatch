@@ -12,7 +12,7 @@ import { WhatToDo } from "./what-to-do";
  * Each row: order, store, the reason in plain words, how long it has waited, what to do next
  * (who + action), and ONE button that fits the case.
  */
-export function NeedsActionList({ rows, now, canSend }: { rows: BoardRow[]; now: Date; canSend: boolean }) {
+export function NeedsActionList({ rows, now, canSend, canView = false, canTrack = false }: { rows: BoardRow[]; now: Date; canSend: boolean; canView?: boolean; canTrack?: boolean }) {
   if (!rows.length) return <p className="px-5 py-6 text-center text-sm text-muted">Nothing to do right now 🎉</p>;
   return (
     <ul className="divide-y divide-line-2">
@@ -33,15 +33,15 @@ export function NeedsActionList({ rows, now, canSend }: { rows: BoardRow[]; now:
             </div>
             {r.late && r.reason && r.lateText && <div className="text-xs leading-snug text-muted">{r.reason}</div>}
             {r.readyNote && <div className="text-xs leading-snug text-muted">{r.readyNote}</div>}
-            <WhatToDo r={r} canSend={canSend} />
-            {r.openclaw && (
+            <WhatToDo r={r} canSend={canSend} canTrack={canTrack} />
+            {canView && r.openclaw && (
               <div>
                 <OpenClawBadge item={r.openclaw} now={now} />
               </div>
             )}
           </div>
           <div className="shrink-0">
-            <ActionCell r={r} canSend={canSend} wide />
+            <ActionCell r={r} canSend={canSend} canTrack={canTrack} wide />
           </div>
         </li>
       ))}

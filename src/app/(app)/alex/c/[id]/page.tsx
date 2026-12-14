@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { BookOpen } from "lucide-react";
 import { requireActor } from "@/auth/actor";
+import { can } from "@/auth/rbac";
 import { getDb } from "@/db/client";
 import { currentStore } from "@/lib/view";
 import { alexStatus, getConversation } from "@/alex/alex";
@@ -9,7 +10,7 @@ import { modelLabel } from "@/alex/config";
 import { alexChatAction, alexDecideAction, deleteConversationAction } from "@/app/actions";
 import { AlexChat } from "@/components/alex-chat";
 import { ActionForm } from "@/components/action-form";
-import { btn } from "@/components/ui";
+import { Forbidden, btn } from "@/components/ui";
 import { toTurns } from "../../turns";
 
 export const metadata = { title: "Alex" };
@@ -17,6 +18,7 @@ export const metadata = { title: "Alex" };
 export default async function ConversationPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | undefined>> }) {
   const [{ id }, sp] = await Promise.all([params, searchParams]);
   const { user, actor } = await requireActor();
+  if (!can(user.role, "alex.use")) return <Forbidden what="use Alex" />;
   const data = await getConversation(getDb(), actor, id);
   if (!data) notFound();
   const store = await currentStore(sp.store);

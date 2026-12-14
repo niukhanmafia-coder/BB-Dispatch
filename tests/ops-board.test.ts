@@ -209,7 +209,7 @@ describe("orders board", () => {
     expect(gh.tracking.link).toEqual({ url: "https://app.geohaulexpress.com/public/track?awb=GH7002", label: "Track on GeoHaul", carrier: "GeoHaul" });
     expect(rows.find((r) => r.storeId === "me" && r.orderNumber === "#1023")!.tracking.link).toBeNull();
     // Problems and late orders say what to do next.
-    for (const r of rows.filter((x) => x.stage === "problem")) expect(r.nextStep, `${r.storeId} ${r.orderNumber}`).toMatch(/^[A-Z][A-Za-z ]+: /);
+    for (const r of rows.filter((x) => x.stage === "problem")) expect(r.nextStep, `${r.storeId} ${r.orderNumber}`).toMatch(/^[A-Z][A-Za-z /]+: /);
     const json = JSON.stringify(rows);
     expect(json).not.toMatch(/Synthetic address|\+000000000|Dubai|Riyadh|Muscat|Jeddah|12345678|1199\.00|599\.00/);
   });

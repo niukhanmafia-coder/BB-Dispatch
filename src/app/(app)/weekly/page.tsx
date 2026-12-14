@@ -97,7 +97,7 @@ export default async function WeeklyPage({ searchParams }: { searchParams: Promi
         )}
       </Card>
 
-      <Card title="SOP experiments (proposed by Alex, approved by the Logistics Lead)">
+      <Card title="SOP experiments (proposed by Alex, approved by the Admin / Owner)">
         {w.experiments.length === 0 ? <Empty>No proposals yet. Alex proposes one when a cause repeats.</Empty> : (
           <ul className="space-y-3">
             {w.experiments.map((e) => (

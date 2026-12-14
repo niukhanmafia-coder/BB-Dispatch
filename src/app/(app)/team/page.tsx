@@ -24,6 +24,8 @@ export default async function TeamPage({ searchParams }: { searchParams: Promise
   const db = getDb();
   const t = await teamPerformance(db, actor, { store, period }, new Date());
   const all = store === "all" && user.storeIds.length > 1;
+  // ALEX columns only for roles that may see ALEX (never Logistics).
+  const seesAlex = can(user.role, "openclaw.view");
   const split = (x: StoreSplit) => (all ? `ME ${x.me} · KSA ${x.ksa}` : null);
   // Store splits use the headline's unit, so ME and KSA compare at a glance.
   const durSplit = (d: DurationKpi) => (all && d.n ? `ME ${formatDuration(d.me, durationUnit(d.avgMs))} · KSA ${formatDuration(d.ksa, durationUnit(d.avgMs))}` : null);
@@ -97,7 +99,7 @@ export default async function TeamPage({ searchParams }: { searchParams: Promise
         <div className="space-y-4">
           <Card title="Who did what" flush>
             {t.people == null ? (
-              <p className="p-5 text-sm text-muted">Team totals only. The per-person table is visible to the Operations Manager and the Logistics Lead.</p>
+              <p className="p-5 text-sm text-muted">Team totals only. The per-person table is visible to the Operations Specialist and the Admin / Owner.</p>
             ) : t.people.length === 0 ? (
               <p className="p-5 text-sm text-muted">Nobody recorded any work in this app in this period.</p>
             ) : (
@@ -106,8 +108,12 @@ export default async function TeamPage({ searchParams }: { searchParams: Promise
                   {t.people.map((r) => {
                     const items = [
                       ["AWB lines entered or uploaded", r.awbsRecorded],
-                      ["Sent to ALEX", r.sentToOpenClaw],
-                      ["Processed by ALEX", r.processedByOpenClaw],
+                      ...(seesAlex
+                        ? [
+                            ["Sent to ALEX", r.sentToOpenClaw],
+                            ["Processed by ALEX", r.processedByOpenClaw],
+                          ]
+                        : []),
                       ["Problems fixed", r.problemsFixed],
                       ["Follow-ups", r.followUps],
                       ["Holds placed", r.holdsPlaced],
@@ -135,8 +141,8 @@ export default async function TeamPage({ searchParams }: { searchParams: Promise
                             AWB lines entered or uploaded <Help k="awb_lines" align="right" />
                           </span>
                         </th>
-                        <th scope="col" className={cx(tbl.th, "text-right")}>Sent to ALEX</th>
-                        <th scope="col" className={cx(tbl.th, "text-right")}>Processed by ALEX</th>
+                        {seesAlex && <th scope="col" className={cx(tbl.th, "text-right")}>Sent to ALEX</th>}
+                        {seesAlex && <th scope="col" className={cx(tbl.th, "text-right")}>Processed by ALEX</th>}
                         <th scope="col" className={cx(tbl.th, "text-right")}>Problems fixed</th>
                         <th scope="col" className={cx(tbl.th, "text-right")}>Follow-ups</th>
                         <th scope="col" className={cx(tbl.th, "text-right")}>Holds placed</th>
@@ -153,8 +159,8 @@ export default async function TeamPage({ searchParams }: { searchParams: Promise
                               <div className="text-xs text-muted">{ROLE_LABEL[r.role]}</div>
                             </td>
                             {n(r.awbsRecorded)}
-                            {n(r.sentToOpenClaw)}
-                            {n(r.processedByOpenClaw)}
+                            {seesAlex && n(r.sentToOpenClaw)}
+                            {seesAlex && n(r.processedByOpenClaw)}
                             {n(r.problemsFixed)}
                             {n(r.followUps)}
                             {n(r.holdsPlaced)}

@@ -242,7 +242,7 @@ export function Forbidden({ what }: { what: string }) {
   return (
     <div role="alert" className="rounded-xl border border-line bg-surface p-6 text-sm">
       <h1 className="font-display text-2xl font-medium">Not permitted</h1>
-      <p className="mt-1 text-muted">Your role cannot {what}. Ask the Logistics Lead if you need access.</p>
+      <p className="mt-1 text-muted">Your role cannot {what}. Ask the Admin / Owner if you need access.</p>
     </div>
   );
 }

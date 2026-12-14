@@ -7,14 +7,14 @@ import { alexStatus } from "@/alex/alex";
 import { modelLabel } from "@/alex/config";
 import { alexChatAction, alexDecideAction } from "@/app/actions";
 import { AlexChat } from "@/components/alex-chat";
-import { Empty, btn } from "@/components/ui";
+import { Forbidden, btn } from "@/components/ui";
 
 export const metadata = { title: "Ask Alex" };
 
 export default async function NewChatPage({ searchParams }: { searchParams: Promise<Record<string, string | undefined>> }) {
   const sp = await searchParams;
   const { user } = await requireActor();
-  if (!can(user.role, "alex.use")) return <Empty>Your role cannot use Alex.</Empty>;
+  if (!can(user.role, "alex.use")) return <Forbidden what="use Alex" />;
   const store = await currentStore(sp.store);
   const status = alexStatus();
   return (
@@ -25,7 +25,7 @@ export default async function NewChatPage({ searchParams }: { searchParams: Prom
           <Link href="/" className="font-medium text-link hover:underline">
             Send to ALEX (OpenClaw)
           </Link>{" "}
-          on the Orders page (Operations Manager and Lead).
+          on the Orders page (Operations Specialist and Admin / Owner).
         </p>
         <Link href="/alex/briefs" className={btn.ghost}>
           <BookOpen className="size-4" strokeWidth={1.75} aria-hidden="true" /> Briefs, memory &amp; usage

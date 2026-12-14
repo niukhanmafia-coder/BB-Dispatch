@@ -8,7 +8,7 @@ export function BoardBanners({ banners, capped = false, staleWhat = "Orders" }: 
     <>
       {banners.demo && (
         <p role="note" className="rounded-xl border border-[#cfd8fb] bg-[#eef1fd] px-4 py-2.5 text-sm text-[#2a41ad]">
-          <strong>Demo data – not your real orders.</strong> Nothing here is sent to Shopify, SMSA or ALEX.
+          <strong>Demo data – not your real orders.</strong> Nothing here is sent to Shopify, SMSA or GeoHaul.
         </p>
       )}
       {banners.trackingUnverified && (

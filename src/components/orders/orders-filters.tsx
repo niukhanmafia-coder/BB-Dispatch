@@ -24,8 +24,8 @@ export function StoreSwitch({ store, storeIds }: { store: string; storeIds: stri
  * Filters as a plain GET form: the URL holds all state and it works without JavaScript.
  * `dates=false` on Needs action (that list ignores the date range).
  */
-export function OrdersFilters({ base, p, defaults, dates = true, stage = true }: { base: string; p: BoardParams; defaults: { from: string; to: string }; dates?: boolean; stage?: boolean }) {
-  const active = !!(p.q || p.late || p.alex || (p.stage && p.stage !== "all") || (dates && (p.from || p.to)));
+export function OrdersFilters({ base, p, defaults, dates = true, stage = true, alex = true }: { base: string; p: BoardParams; defaults: { from: string; to: string }; dates?: boolean; stage?: boolean; /** ALEX filter (openclaw.view only). */ alex?: boolean }) {
+  const active = !!(p.q || p.late || (alex && p.alex) || (p.stage && p.stage !== "all") || (dates && (p.from || p.to)));
   return (
     <form action={base} method="get" role="search" aria-label="Filter orders" className="rounded-xl border border-line bg-surface p-4">
       {p.store && <input type="hidden" name="store" value={p.store} />}
@@ -77,6 +77,7 @@ export function OrdersFilters({ base, p, defaults, dates = true, stage = true }:
           <label className="flex items-center gap-2 text-sm text-ink-3">
             <input type="checkbox" name="late" value="1" defaultChecked={p.late === "1"} className="size-4 accent-accent" /> Late only
           </label>
+          {alex && (
           <label className="flex min-w-0 items-center gap-2 text-sm text-ink-3">
             <span className="sr-only">ALEX</span>
             <select name="alex" defaultValue={p.alex ?? ""} aria-label="ALEX (OpenClaw)" className={cx(input, "w-auto py-1.5")}>
@@ -86,6 +87,7 @@ export function OrdersFilters({ base, p, defaults, dates = true, stage = true }:
               <option value="1">Ever sent to ALEX</option>
             </select>
           </label>
+          )}
         </div>
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
