@@ -56,7 +56,7 @@ export interface LiveCheckResult {
     missingRequired: string[];
     missingRecommended: string[];
   };
-  smsa?: { statusCodes: number; endpointVerified: boolean };
+  smsa?: { statusCodes: number; endpointVerified: boolean; /** Kind of reply when it was not a status list (no values). */ reply?: string };
 }
 
 export interface LiveCheckReport {
@@ -87,6 +87,52 @@ interface Observation {
   failure?: "timeout" | "deadline" | "network";
   /** OAuth error code from the token endpoint (e.g. shop_not_permitted); never the body. */
   code?: string;
+  /**
+   * SMSA status lookup only: what kind of reply came back (content type, JSON kind, top-level
+   * key names, and a short message/error field if present). Never other values.
+   */
+  reply?: string;
+}
+
+const SAFE_KEY = /^[A-Za-z0-9_]{1,40}$/;
+
+/** A secret-free description of a reply body, to tell a wrong address from a wrong key. */
+export async function describeReply(res: Response): Promise<string> {
+  const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase() || "no content type";
+  let text = "";
+  try {
+    text = (await res.text()).slice(0, 200_000);
+  } catch {
+    return `${type}, unreadable body`;
+  }
+  const t = text.trim();
+  if (!t) return `${type}, empty body`;
+  if (/^<(!doctype|html|\?xml|head|body)/i.test(t)) {
+    const title = /<title[^>]*>([^<]{1,80})<\/title>/i.exec(t)?.[1]?.replace(/\s+/g, " ").trim();
+    return `${type}, an HTML page${title ? ` titled "${title}"` : ""} (not an API response)`;
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(t);
+  } catch {
+    return `${type}, plain text of ${t.length} characters (not JSON)`;
+  }
+  if (Array.isArray(data)) {
+    const first = data[0];
+    const keys = first && typeof first === "object" && !Array.isArray(first) ? Object.keys(first).filter((k) => SAFE_KEY.test(k)).slice(0, 8) : [];
+    return `JSON list of ${data.length} item(s)${keys.length ? ` with fields ${keys.join(", ")}` : ""}`;
+  }
+  if (data && typeof data === "object") {
+    const obj = data as Record<string, unknown>;
+    const keys = Object.keys(obj).filter((k) => SAFE_KEY.test(k)).slice(0, 10);
+    const parts = [`JSON object with keys ${keys.join(", ") || "(none)"}`];
+    const lists = keys.filter((k) => Array.isArray(obj[k])).map((k) => `${k} (${(obj[k] as unknown[]).length} items)`);
+    if (lists.length) parts.push(`lists under ${lists.join(", ")}`);
+    const msgKey = keys.find((k) => /^(message|msg|error|errors|title|detail|description|errormessage|status)$/i.test(k) && typeof obj[k] === "string");
+    if (msgKey) parts.push(`${msgKey}: "${String(obj[msgKey]).replace(/\s+/g, " ").slice(0, 120)}"`);
+    return parts.join("; ");
+  }
+  return `JSON ${typeof data}`;
 }
 
 class BlockedRequestError extends Error {
@@ -145,6 +191,8 @@ function instrumentedFetch(base: FetchLike, deadline: AbortSignal, seen: Observa
       const res = await base(url, { ...init, signal, redirect: "manual" });
       const o: Observation = { stage, status: res.status };
       if (stage === "token" && !res.ok) o.code = await oauthErrorCode(res.clone());
+      // Only a 2xx reply is described (a 4xx/5xx is explained by its status alone).
+      if (stage === "statuslookup" && res.ok) o.reply = await describeReply(res.clone()).catch(() => undefined);
       seen.push(o);
       return res;
     } catch (e) {
@@ -344,7 +392,11 @@ async function checkSmsa(accountId: "smsa-uae" | "smsa-ksa", opts: Required<Pick
         return { ...base, configured: true, ok: true, status: "connected" as const, message: `SMSA accepted the API key: the status lookup returned ${statusCodes} status code(s).${verified}`, smsa };
       }
       const o = lastFailure(seen);
-      let message = `SMSA answered, but not with a status list: ${baseVar} may point at a different service.`;
+      const reply = [...seen].reverse().find((x) => x.stage === "statuslookup" && x.reply)?.reply;
+      const smsaWithReply = reply ? { ...smsa, reply } : smsa;
+      let message = reply
+        ? `SMSA answered, but not with the expected list of status codes. It sent: ${reply}. ${baseVar} may point at a different service, or the key may be for another SMSA API.`
+        : `SMSA answered, but not with a status list: ${baseVar} may point at a different service.`;
       let error = "unexpected_response";
       if (o?.failure === "timeout") (message = `No answer from ${base.target ?? "SMSA"} in time. Try again in a minute.`), (error = "timeout");
       else if (o?.failure === "network") (message = `Could not reach ${base.target ?? "SMSA"} (DNS, TLS or connection error). Check ${baseVar}, then try again.`), (error = "network");
@@ -358,7 +410,7 @@ async function checkSmsa(accountId: "smsa-uae" | "smsa-ksa", opts: Required<Pick
         else if (st === 429 || st >= 500) message = o.gaveUp ? `SMSA is busy or unavailable (HTTP ${st}) and did not recover within ${Math.round(opts.timeoutMs / 1000)} s. Try again in a minute.` : `SMSA is busy or unavailable (HTTP ${st}). Try again in a minute.`;
         else message = `SMSA returned HTTP ${st}.`;
       }
-      return { ...base, configured: true, ok: false, status: "error" as const, message, error, smsa };
+      return { ...base, configured: true, ok: false, status: "error" as const, message, error, smsa: smsaWithReply };
     },
     () => ({ ...base, configured: true, ok: false, status: "error" as const, message: `No answer from ${base.target ?? "SMSA"} in time. Try again in a minute.`, error: "timeout" }),
   );
@@ -404,7 +456,7 @@ export async function runLiveCredentialCheck(opts: LiveCheckOptions = {}): Promi
   ]);
   const clean = scrub(results, secretValues());
   for (const r of clean) {
-    const line = { source: r.source, ok: r.ok, status: r.status, scopesGranted: r.shopify?.scopesGranted, missingRequired: r.shopify?.missingRequired, missingRecommended: r.shopify?.missingRecommended, error: r.error ?? null, durationMs: r.durationMs };
+    const line = { source: r.source, ok: r.ok, status: r.status, scopesGranted: r.shopify?.scopesGranted, missingRequired: r.shopify?.missingRequired, missingRecommended: r.shopify?.missingRecommended, reply: r.smsa?.reply, error: r.error ?? null, durationMs: r.durationMs };
     (r.ok || !r.configured ? log.info : log.warn)("live_credential_check", line);
   }
   const configured = clean.filter((r) => r.configured);
