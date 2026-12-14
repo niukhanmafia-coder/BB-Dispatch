@@ -22,6 +22,8 @@ import { forgetNote } from "@/alex/memory";
 import { log } from "@/lib/log";
 import { exportOrdersCsv, ordersCsvParams } from "@/exports/orders-export";
 import type { ActionResult } from "@/components/action-form";
+import { cancelOpenClawItem, previewOpenClaw, retryOpenClawNotify, sendOrdersToOpenClaw, type OpenClawPreview } from "@/services/openclaw";
+import type { BoardFilters } from "@/services/board";
 
 const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
 const num = (fd: FormData, k: string) => Number(fd.get(k));
@@ -366,8 +368,9 @@ export async function updateUserAction(_: ActionResult, fd: FormData) {
 export async function createTokenAction(_: ActionResult, fd: FormData) {
   return run(async () => {
     const { actor } = await requireActor();
-    const t = await A.createApiToken(getDb(), actor, { label: str(fd, "label"), userId: str(fd, "userId") });
-    return `Token (shown once — store it in the agent's secret store): ${t.token}`;
+    const process = ["1", "on", "true"].includes(str(fd, "scopeProcess"));
+    const t = await A.createApiToken(getDb(), actor, { label: str(fd, "label"), userId: str(fd, "userId"), scopes: process ? ["read", "process"] : ["read"] });
+    return `Token (${t.scopes.join(" + ")}; shown once — store it in the agent's secret store): ${t.token}`;
   });
 }
 export async function revokeTokenAction(_: ActionResult, fd: FormData) {
@@ -471,4 +474,67 @@ export async function forgetNoteAction(_: ActionResult, fd: FormData): Promise<A
     if (!ok) throw new ValidationError("Note not found");
     return "Forgotten";
   }, ["/alex"]);
+}
+
+// ---------------------------------------------------------------- Send to ALEX (OpenClaw)
+
+const OPENCLAW_PATHS = ["/", "/needs-action", "/openclaw", "/orders"];
+
+function boardFiltersFrom(v: unknown): BoardFilters {
+  const f = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+  const sv = (k: string, max = 60) => (typeof f[k] === "string" ? (f[k] as string).slice(0, max) : undefined);
+  const stage = sv("stage");
+  return {
+    store: (["all", "me", "ksa"].includes(sv("store") ?? "") ? sv("store") : "all") as BoardFilters["store"],
+    stage: stage as BoardFilters["stage"],
+    q: sv("q"),
+    from: sv("from", 10),
+    to: sv("to", 10),
+    lateOnly: f.lateOnly === true,
+    withOpenClaw: f.withOpenClaw === true,
+    needsAction: f.needsAction === true,
+  };
+}
+
+/** Preview for the "Send to ALEX" dialog: exactly which orders would be sent, and why others are skipped. */
+export async function previewOpenClawAction(input: { orderIds?: string[]; filters?: BoardFilters }): Promise<{ ok: true; preview: OpenClawPreview } | { ok: false; message: string }> {
+  try {
+    const { actor } = await requireActor();
+    const orderIds = Array.isArray(input?.orderIds) ? input.orderIds.map(String).slice(0, 500) : undefined;
+    const preview = await previewOpenClaw(getDb(), actor, { orderIds, filters: boardFiltersFrom(input?.filters) });
+    return { ok: true, preview };
+  } catch (e) {
+    if (e instanceof ForbiddenError) return { ok: false, message: "You do not have permission to send orders to ALEX." };
+    if (e instanceof ValidationError) return { ok: false, message: e.message };
+    log.error("openclaw preview failed", { error: e instanceof Error ? e.message : String(e) });
+    return { ok: false, message: "Something went wrong. The error was logged." };
+  }
+}
+
+/** Confirm in the dialog: fd orderId (repeated, the exact ids from the preview), note. */
+export async function sendToOpenClawAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
+  return run(async () => {
+    const { actor } = await requireActor();
+    const r = await sendOrdersToOpenClaw(getDb(), actor, { orderIds: fd.getAll("orderId").map(String).filter(Boolean), note: str(fd, "note") });
+    return r.message;
+  }, OPENCLAW_PATHS);
+}
+
+export async function retryOpenClawAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
+  let failed: string | null = null;
+  const res = await run(async () => {
+    const { actor } = await requireActor();
+    const r = await retryOpenClawNotify(getDb(), actor, { requestId: str(fd, "requestId") });
+    if (r.notifyStatus !== "sent") failed = r.message; // attempt recorded; show it as a failure
+    return r.message;
+  }, OPENCLAW_PATHS);
+  return failed ? { ok: false, message: failed } : res;
+}
+
+export async function cancelOpenClawItemAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
+  return run(async () => {
+    const { actor } = await requireActor();
+    await cancelOpenClawItem(getDb(), actor, { itemId: str(fd, "itemId"), reason: str(fd, "reason") });
+    return "Cancelled – ALEX will not process this order for this request";
+  }, OPENCLAW_PATHS);
 }

@@ -6,7 +6,7 @@ import type { CurrentUser } from "@/auth/session";
 import { can, ROLE_LABEL } from "@/auth/rbac";
 import { logoutAction, setStoreAction } from "@/app/actions";
 import { Avatar, cx } from "./ui";
-import { NavLinks, type NavItem } from "./nav-links";
+import { NavGroups, type NavItem } from "./nav-links";
 import { ChatList, type ChatListItem } from "./chat-list";
 import { TabBar } from "./tab-bar";
 import { MobileMenu } from "./mobile-menu";
@@ -40,22 +40,29 @@ export function Shell({
   demo: boolean;
   /** Demo running on the embedded in-memory database (resets on server restart). */
   embeddedDb?: boolean;
-  counts: { review: number; overdue: number };
+  counts: { review: number; overdue: number; needsAction: number };
   chats: ChatListItem[] | null;
   status: ShellStatus;
   children: React.ReactNode;
 }) {
-  const nav: NavItem[] = [
-    { href: "/", label: "Overview", icon: "overview" },
-    { href: "/queue", label: "Dispatch queue", icon: "queue", badge: { n: counts.overdue, tone: "red", label: "overdue" } },
+  const main: NavItem[] = [
+    { href: "/", label: "Orders", icon: "orders", also: ["/orders"] },
+    { href: "/needs-action", label: "Needs action", icon: "needs", badge: { n: counts.needsAction, tone: "red", label: "orders need action" } },
+    ...(can(user.role, "kpi.team") ? [{ href: "/team", label: "Team performance", icon: "team" } as NavItem] : []),
+    ...(can(user.role, "openclaw.view") ? [{ href: "/openclaw", label: "Requests to ALEX", icon: "openclaw" } as NavItem] : []),
+    ...(can(user.role, "alex.use") ? [{ href: "/alex", label: "Ask Alex (assistant)", icon: "alex" } as NavItem] : []),
+  ];
+  const advanced: NavItem[] = [
+    { href: "/overview", label: "Dispatch overview", icon: "overview" },
+    { href: "/queue", label: "Line-by-line queue", icon: "queue", badge: { n: counts.overdue, tone: "neutral", label: "overdue item lines", title: `${counts.overdue} overdue item lines (lines, not orders)` } },
     { href: "/washers", label: "Washer recovery", icon: "washers" },
     { href: "/preorders", label: "Preorders", icon: "preorders" },
-    { href: "/review", label: "Review cases", icon: "review", badge: { n: counts.review, tone: "violet", label: "open" } },
+    { href: "/review", label: "Review cases", icon: "review", badge: { n: counts.review, tone: "neutral", label: "open review cases", title: `${counts.review} open review cases for the Logistics Lead` } },
     ...(can(user.role, "docs.download") ? [{ href: "/batches", label: "Runs & documents", icon: "batches" } as NavItem] : []),
-    { href: "/sources", label: "Carriers & sources", icon: "sources" },
-    { href: "/weekly", label: "Weekly review", icon: "weekly" },
+    { href: "/sources", label: "Carriers & data sources", icon: "sources" },
+    { href: "/weekly", label: "Weekly on-time review", icon: "weekly" },
   ];
-  const stores = [{ v: "all", l: "All" }, ...user.storeIds.map((s) => ({ v: s, l: s.toUpperCase() }))];
+  const stores = [{ v: "all", l: "All" }, ...user.storeIds.map((s) => ({ v: s, l: s === "me" ? "ME (UAE)" : s === "ksa" ? "KSA (Saudi)" : s.toUpperCase() }))];
   const initials = user.name
     .replace(/\(.*\)/, "")
     .split(/\s+/)
@@ -79,7 +86,7 @@ export function Shell({
   const switcher = (
     <form action={setStoreAction} className="flex rounded-lg bg-chip p-0.5" aria-label="Store view">
       {stores.map((s) => (
-        <button key={s.v} name="store" value={s.v} aria-pressed={store === s.v} className={cx("flex-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors", store === s.v ? "bg-surface text-ink shadow-sm" : "text-muted hover:text-ink")}>
+        <button key={s.v} name="store" value={s.v} aria-pressed={store === s.v} className={cx("flex-1 whitespace-nowrap rounded-md px-1.5 py-1 text-xs font-semibold transition-colors", store === s.v ? "bg-surface text-ink shadow-sm" : "text-muted hover:text-ink")}>
           {s.l}
         </button>
       ))}
@@ -90,16 +97,16 @@ export function Shell({
     <section aria-labelledby="chats-h" className="flex min-h-0 flex-col rounded-2xl border border-line bg-surface p-2">
       <div className="flex items-center justify-between px-2 pb-1 pt-1.5">
         <Link id="chats-h" href="/alex" className="font-display text-[22px] font-medium tracking-tight text-ink hover:underline">
-          Chats
+          Ask Alex chats
         </Link>
         <Link href="/alex" className="inline-flex size-8 items-center justify-center rounded-lg text-ink-3 hover:bg-hover" title="New chat">
           <SquarePen className="size-4" aria-hidden="true" />
-          <span className="sr-only">New chat with Alex</span>
+          <span className="sr-only">New chat with Ask Alex</span>
         </Link>
       </div>
       <Link href="/alex" className="mx-1 mb-2 flex items-center gap-2 rounded-lg border border-line bg-pane px-3 py-2 text-[14px] text-ink hover:bg-hover/60">
         <Plus className="size-4" aria-hidden="true" />
-        <span className="flex-1">New chat with Alex</span>
+        <span className="flex-1">New Ask Alex chat</span>
       </Link>
       <div className="flex items-center justify-between px-3 pb-1 text-[13px] text-muted">
         <span>Recent</span>
@@ -140,9 +147,10 @@ export function Shell({
   const sidebarBody = (
     <>
       <div className="px-1 pb-3">{switcher}</div>
-      <NavLinks items={nav} />
-      {chatsCard && <div className="mt-4 flex min-h-0 flex-1 flex-col">{chatsCard}</div>}
-      {!chatsCard && <div className="flex-1" />}
+      <div className="quiet-scroll -mx-1 flex min-h-0 flex-1 flex-col overflow-y-auto px-1">
+        <NavGroups main={main} advanced={advanced} />
+        {chatsCard && <div className="mt-4 flex max-h-[420px] min-h-[180px] flex-1 flex-col">{chatsCard}</div>}
+      </div>
       {footer}
     </>
   );
@@ -210,13 +218,12 @@ function StatusBar({ status, store, demo }: { status: ShellStatus; store: string
         ▢ {scope}
       </span>
       <Link href="/sources" className={cx(chip, !ok && "border-[#f1d58c] bg-[#fdf3dc] text-[#6b4100]", "hover:border-zinc-300")} title={ok ? "All sources up to date" : status.problems.join(", ")}>
-        {ok ? `⟳ sources ${status.sourcesOk}/${status.sourcesTotal}` : `⚠ ${status.problems.length} source${status.problems.length > 1 ? "s" : ""} need attention`}
-        {status.lastSync && <span className="text-subtle">· {status.lastSync}</span>}
+        {ok ? `Data sources OK (${status.sourcesOk} of ${status.sourcesTotal})` : `⚠ ${status.problems.length} data source${status.problems.length > 1 ? "s need" : " needs"} attention`}
+        {status.lastSync && <span className="text-subtle">· last update {status.lastSync}</span>}
       </Link>
-      <span className={chip} title="Alex mode">
-        ✦ {status.ai}
+      <span className={chip} title="How the Ask Alex chat assistant answers (not ALEX the order processor)">
+        {status.ai === "rule-based" ? "Ask Alex: basic mode (no AI)" : `Ask Alex: ${status.ai}`}
       </span>
-      <span className={chip}># v{status.version}</span>
     </footer>
   );
 }

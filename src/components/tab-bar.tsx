@@ -15,13 +15,13 @@ const KEY = "bbd.tabs.v1";
 const MAX = 6;
 
 function iconFor(path: string) {
-  const seg = path.split("/")[1] || "overview";
-  const key = seg === "docs" ? "batches" : seg === "search" ? "orders" : seg;
+  const seg = path.split("/")[1] || "orders";
+  const key = ({ docs: "batches", search: "orders", "needs-action": "needs" } as Record<string, string>)[seg] ?? seg;
   return NAV_ICONS[key] ?? NAV_ICONS.overview;
 }
 
 function cleanTitle(t: string) {
-  return t.replace(/\s*·\s*Dispatch Control$/, "").replace(/^Dispatch Control · Baby Brezza$/, "Overview").trim() || "Untitled";
+  return t.replace(/\s*·\s*Dispatch Control$/, "").replace(/^Dispatch Control · Baby Brezza$/, "Orders").trim() || "Untitled";
 }
 
 /**

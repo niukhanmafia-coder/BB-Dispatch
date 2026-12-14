@@ -30,6 +30,15 @@ plan and Vercel cannot reach it.
 | `ALEX_MODEL` | `claude-sonnet-5-5` | already set; only Sonnet ids are accepted |
 | `ALEX_MONTHLY_BUDGET_USD` / `ALEX_DAILY_BUDGET_USD` / `ALEX_USER_DAILY_BUDGET_USD` | `80` / `8` / `3` | already set |
 | `TDAI_MEMORY_URL`, `TDAI_API_KEY` | Memory Core URL and key | optional, see docs/ALEX.md |
+| `APP_BASE_URL` | `https://bb-dispatch.vercel.app` | links in briefs and in messages to ALEX (OpenClaw) |
+| `OPENCLAW_HOOK_URL` | `https://<your-gateway>` or `https://<your-gateway>/hooks/agent` | optional; see §5. https only, no query string; a bare gateway address gets `/hooks/agent` added |
+| `OPENCLAW_HOOK_TOKEN` | the gateway's `hooks.token` | **secret** — mark Sensitive; optional, see §5 |
+| `OPENCLAW_AGENT_ID` / `OPENCLAW_DELIVER` / `OPENCLAW_TIMEOUT_SECONDS` | e.g. `alex` / `false` / `900` | optional |
+| `GEOHAUL_PUBLIC_TRACK_URL` | default `https://app.geohaulexpress.com/public/track?awb=` | optional override (https only) for the "Track on GeoHaul" link |
+| `SMSA_PUBLIC_TRACK_URL` | SMSA's public tracking page, AWB appended | optional; no default – without it SMSA parcels get no tracking link |
+
+Never create `NEXT_PUBLIC_` variables for OpenClaw: the hook token is read only on the
+server, inside one function, right before the POST.
 
 Then **Deployments → … → Redeploy**. The build (`npm run vercel-build`) applies the
 migrations and, because the database is empty and demo mode is allowed, loads the demo
@@ -61,6 +70,11 @@ first request on a cold instance waits a few seconds for this.
 - It only applies inside the web server and only while none of `DATABASE_URL`,
   `POSTGRES_URL`, `DIRECT_URL` or `POSTGRES_URL_NON_POOLING` is set; a real database always
   wins (a warning is logged). The build and the worker never create the embedded database.
+- "Send to ALEX" requests, agent tokens and ALEX's results live in the instance that
+  handled them: the pages and the agent API use **different databases**, so on an embedded
+  demo they do not persist or connect. Nothing is sent to a real ALEX in demo mode
+  (`OPENCLAW_ALLOW_IN_DEMO` stays false); the button saves the request and says
+  "demo – not sent". Real use needs `DATABASE_URL` (Supabase) and `DEMO_MODE=false`.
 - Remove `DEMO_EMBEDDED_DB` once `DATABASE_URL` is set.
 
 ## Check live credentials
@@ -115,3 +129,98 @@ long-lived worker (`npm run worker`) on a small server.
 Set `DEMO_MODE=false`, remove `ALLOW_DEMO_IN_PRODUCTION`, use a fresh database, set
 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` and run `npm run db:seed -- --live`
 once, then add the read-only Shopify and carrier credentials (see docs/CONNECTORS.md).
+
+## 5. Connecting ALEX (OpenClaw) — order processing
+
+"Send to ALEX" (Orders dashboard, Needs action, order page; Logistics Lead and Operations
+Manager only) lets the operations manager hand pending orders to the owner's own OpenClaw
+agent **ALEX**. The app itself still never books or cancels AWBs, fulfils Shopify orders,
+changes stock, refunds or messages customers. It only:
+
+1. saves a processing request (who, when, which orders, what is still to ship) and shows it
+   on **Requests to ALEX** (`/openclaw`), audited;
+2. if `OPENCLAW_HOOK_URL` and `OPENCLAW_HOOK_TOKEN` are set, POSTs one short message to
+   ALEX's gateway (`/hooks/agent`) so ALEX does the work with **its own** carrier/Shopify
+   tools; ALEX then reports each result back through the agent API.
+
+The message contains only: store, order number, numeric Shopify order ID, SKU × quantity
+still owed, a link to the order in this app and the request ID. Never customer names,
+phones, emails, addresses, cities, prices, payment data, consignee IDs, the operator's note
+or secrets. An order already in an open request is not sent again; requests with no answer
+in 24 hours expire and the order can be sent again. Without the two settings, the button
+still saves the request and the UI says "ALEX is not connected yet — requests are saved and
+ALEX can collect them" (ALEX can poll `process-requests` with its token).
+
+This is separate from **Ask Alex**, the in-app assistant (docs/ALEX.md).
+
+### On the OpenClaw side (owner)
+
+1. In `~/.openclaw/openclaw.json` enable hooks with a **dedicated** long random token
+   (different from the gateway token):
+   ```json5
+   hooks: { enabled: true, token: "<long random hooks token>", path: "/hooks",
+            allowedAgentIds: ["<alex agent id>"], allowRequestSessionKey: false }
+   ```
+2. `openclaw config validate && openclaw gateway restart`.
+3. Expose **only** `/hooks/*` over public HTTPS — for example Tailscale Funnel (OpenClaw
+   requires password auth on the gateway for Funnel) or a reverse proxy. The loopback
+   address `127.0.0.1:18789` is not reachable from Vercel.
+4. Smoke-test from outside (token from your shell environment, never pasted in chat):
+   ```bash
+   curl -sS -X POST "$OPENCLAW_HOOK_URL" -H "Authorization: Bearer $OPENCLAW_HOOK_TOKEN" \
+     -H 'Content-Type: application/json' \
+     -d '{"message":"BB Dispatch connection test - reply OK, do nothing else","name":"BB Dispatch test","wakeMode":"now","deliver":false}'
+   ```
+   Expect `200` with `{"ok":true,...}`.
+5. In Dispatch Control → Admin: create a user **"ALEX (OpenClaw)"** (role Dispatch, both
+   stores) and an agent token for it with **"Can report processing results (process
+   scope)"** ticked. Put the token in ALEX's skill config:
+   `skills.entries["bb-dispatch"].apiKey` and `env.BBD_BASE_URL=https://bb-dispatch.vercel.app`
+   (see `integrations/openclaw/bb-dispatch/SKILL.md`).
+6. Confirm ALEX's agent id (`OPENCLAW_AGENT_ID`) and that ALEX has its own AWB and Shopify
+   tools — this app does not provide them.
+
+### In Vercel
+
+Set `OPENCLAW_HOOK_URL` (the gateway address, or the full URL ending in `/hooks/agent`; any
+other path is shown as "settings need fixing" before anything is sent), `OPENCLAW_HOOK_TOKEN`
+(Sensitive), optionally `OPENCLAW_AGENT_ID`, `OPENCLAW_DELIVER`, `OPENCLAW_TIMEOUT_SECONDS`,
+and `APP_BASE_URL`. Redeploy. Migrations `0004_ops_dashboard_openclaw` and
+`0005_obligation_hold_indexes` are applied by `vercel-build` (and by the embedded demo at
+instance start).
+
+| What you see on Requests to ALEX | Meaning / fix |
+|---|---|
+| Wrong ALEX hook token | `OPENCLAW_HOOK_TOKEN` ≠ the gateway's `hooks.token` |
+| ALEX hooks are not enabled, or the URL path is wrong | hooks disabled or URL not `/hooks/agent` |
+| ALEX rejected the request format | agent id not in `allowedAgentIds`, or old gateway |
+| OpenClaw redirected – check the URL | the URL redirects (redirects are never followed) |
+| ALEX is busy / rate-limiting / gateway error | retried automatically by the worker (≤ 5 tries, 24 h); or "Retry sending" |
+| Could not reach ALEX | gateway not publicly reachable over HTTPS |
+| ALEX settings are not valid: … | fix the named `OPENCLAW_*` setting |
+
+One POST per click, 20-second timeout, `Idempotency-Key: bbd-process-<requestId>` (also in
+the body), so a retry does not create a second run.
+
+### Not verified yet (stated plainly)
+
+- No live call to a real OpenClaw gateway was made while building this; the request shape
+  follows the OpenClaw hooks documentation and is covered by tests with a fake gateway.
+- Funnel/reverse-proxy routing to `/hooks/*` must be smoke-tested by the owner (step 4).
+- SMSA live tracking stays unverified until `SMSA_ENDPOINT_VERIFIED=true` and the status
+  mappings are verified. Until then live orders show "AWB created" with the carrier's own
+  words in quotes.
+
+### Security checklist (reviewers)
+
+- The hook token is read only inside `notifyOpenClaw` (`src/services/openclaw.ts`); it is
+  never logged, stored, put in a URL or sent to the browser. No `NEXT_PUBLIC_` OpenClaw vars.
+- Redirects are not followed (`redirect: "manual"`); error bodies are never read or stored.
+- One open item per order: partial unique index `openclaw_items_one_open_per_order_uq`.
+- RLS is enabled (no policies) on `openclaw_requests` and `openclaw_request_items`.
+- The agent API accepts POST only on `process-requests/{id}/items/{orderId}/result`, only
+  for tokens with the `process` scope whose user may report results; strict Zod body,
+  4 KB cap, `application/json` only. Existing tokens stay read-only (`["read"]`).
+- Audit rows: `openclaw_request`, `openclaw_notify`, `openclaw_result`, `openclaw_cancel`,
+  `openclaw_auto_close`.
+- Tests prove the outbound message has no customer data (`tests/openclaw.test.ts`).

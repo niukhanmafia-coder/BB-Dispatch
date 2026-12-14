@@ -112,6 +112,12 @@ Consignment creation is **never** treated as pickup. The GeoHaul calendar in Set
 
 Until then, GeoHaul handover can be recorded as evidence: a manifest, or a signed pickup sheet. The submitter cannot review their own evidence; a Lead reviews it.
 
+**Public tracking link (for people).** KSA parcels show a "Track on GeoHaul ↗" link to
+`https://app.geohaulexpress.com/public/track?awb=<AWB>` (override with `GEOHAUL_PUBLIC_TRACK_URL`,
+https only). The app never fetches or scrapes that page; the in-app stage still comes only from
+data the app has. The agent API order payload includes `trackingUrl` per parcel. SMSA parcels get
+a "Track on SMSA ↗" link only when `SMSA_PUBLIC_TRACK_URL` is set (no default; none is guessed).
+
 ---
 
 ## Warehouse records
@@ -135,4 +141,12 @@ Optional. Set `ANTHROPIC_API_KEY` to enable AI answers and briefs; leave it empt
 - Auth: `Authorization: Bearer bbd_…`.
 - Tokens are created by Lead/Admin, stored as SHA-256 hashes and scoped to the stores of the user they are issued for. They can be revoked.
 - Rate limit: `AGENT_RATE_LIMIT_PER_MINUTE` per token.
-- Write methods return 405.
+- Write methods return 405, except `POST process-requests/{id}/items/{orderId}/result` for tokens with the **process** scope (created with "Can report processing results" ticked). Existing tokens are read-only.
+- Process-scope endpoints: `GET process-requests`, `GET process-requests/{id}`, the POST above. See integrations/openclaw/bb-dispatch/SKILL.md.
+
+## ALEX (OpenClaw) — order processing hand-off
+
+Two different things share the name:
+
+- **Ask Alex** — the in-app assistant (Claude API, `/alex`, docs/ALEX.md).
+- **ALEX (OpenClaw)** — the owner's own OpenClaw agent that processes orders and AWBs with its own tools. "Send to ALEX" saves a processing request and, when `OPENCLAW_HOOK_URL` and `OPENCLAW_HOOK_TOKEN` are set, POSTs a short message (no customer data) to ALEX's gateway `/hooks/agent`. ALEX reports results back through the agent API. In code, DB tables, permissions and env this side is called `openclaw`. Setup: docs/DEPLOY.md §5.

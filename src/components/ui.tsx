@@ -12,10 +12,10 @@ export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(" ");
 }
 
-type Tone = "neutral" | "teal" | "blue" | "red" | "amber" | "green" | "violet" | "dark";
-const TONE: Record<Tone, string> = {
+export type Tone = "neutral" | "teal" | "blue" | "red" | "amber" | "green" | "violet" | "dark";
+export const TONE: Record<Tone, string> = {
   neutral: "bg-chip text-ink-3",
-  teal: "bg-[#eef1fd] text-[#2a41ad]",
+  teal: "bg-[#e2f4f1] text-[#0f625a]",
   blue: "bg-[#eef1fd] text-[#2a41ad]",
   red: "bg-[#fdecec] text-[#a1231f]",
   amber: "bg-[#fdf3dc] text-[#8a5300]",
@@ -157,8 +157,14 @@ export function age(d: Date, now = new Date()) {
   return `${Math.round(days / 7)}w`;
 }
 
-export function StoreTag({ storeId }: { storeId: string }) {
-  return <Badge tone={storeId === "me" ? "blue" : "dark"}>{storeId.toUpperCase()}</Badge>;
+/** Store chip. `long` adds the country ("ME · UAE" / "KSA · Saudi") for the plain-language pages. */
+export function StoreTag({ storeId, long = false }: { storeId: string; long?: boolean }) {
+  const text = long ? (storeId === "me" ? "ME · UAE" : storeId === "ksa" ? "KSA · Saudi" : storeId.toUpperCase()) : storeId.toUpperCase();
+  return (
+    <Badge tone={storeId === "me" ? "blue" : "dark"} title={long ? undefined : storeId === "me" ? "ME store (UAE)" : storeId === "ksa" ? "KSA store (Saudi Arabia)" : undefined}>
+      {text}
+    </Badge>
+  );
 }
 
 export function FreshPill({ label, title }: { label: string; title?: string }) {

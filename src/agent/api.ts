@@ -1,11 +1,14 @@
 /**
- * Read-only agent API (for OpenClaw or any other agent runtime).
+ * Agent API (for the owner's OpenClaw agent ALEX or any other agent runtime).
  *
  *   Authorization: Bearer bbd_…   (created in Settings → Agent API tokens; only the hash is stored)
  *
- * A token acts with its user's role and store scope. Every endpoint is GET and returns the
+ * A token acts with its user's role and store scope. Read endpoints are GET and return the
  * same minimised payloads Alex uses: no customer contact data, addresses, payment details
- * or consignee ID values. Requests are rate-limited per token and logged without secrets.
+ * or consignee ID values. Tokens with the "process" scope may also collect processing
+ * requests ("Send to ALEX") and POST the result of work the agent did with its own tools —
+ * the only write, and it records a result; it never books, fulfils or changes anything
+ * outside this app. Requests are rate-limited per token and logged without secrets.
  */
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
@@ -16,6 +19,7 @@ import { can } from "@/auth/rbac";
 import type { Actor } from "@/services/actor";
 import type { Bucket, StoreFilter } from "@/services/queries";
 import * as T from "@/alex/tools";
+import { agentListProcessRequests, agentReportResult, OpenClawApiError } from "@/services/openclaw";
 
 const BUCKETS = new Set(["open", "overdue", "due_today", "due_later", "booked_no_pickup", "blocked", "on_hold", "needs_review", "carrier_exception", "preorder", "handed_over_today"]);
 const WINDOW_MS = 60_000;
@@ -41,7 +45,13 @@ export class AgentError extends Error {
   }
 }
 
-export async function authenticate(db: DB, header: string | null): Promise<{ actor: Actor; tokenId: string }> {
+export interface AgentAuth {
+  actor: Actor;
+  tokenId: string;
+  scopes: s.ApiTokenScope[];
+}
+
+export async function authenticate(db: DB, header: string | null): Promise<AgentAuth> {
   const m = /^Bearer\s+(bbd_[A-Za-z0-9_-]{20,})$/.exec(header ?? "");
   if (!m) throw new AgentError(401, "Missing or malformed bearer token");
   const [t] = await db.select().from(s.apiTokens).where(and(eq(s.apiTokens.tokenHash, hashToken(m[1])), isNull(s.apiTokens.revokedAt)));
@@ -53,7 +63,8 @@ export async function authenticate(db: DB, header: string | null): Promise<{ act
   if (!t.lastUsedAt || now - t.lastUsedAt.getTime() > 60_000) await db.update(s.apiTokens).set({ lastUsedAt: new Date() }).where(eq(s.apiTokens.id, t.id));
   const actor = toActor(user);
   if (!can(actor.role, "queue.view")) throw new AgentError(403, "Token user cannot view the queue");
-  return { actor, tokenId: t.id };
+  const scopes = (Array.isArray(t.scopes) ? t.scopes : ["read"]).filter((x): x is s.ApiTokenScope => x === "read" || x === "process");
+  return { actor, tokenId: t.id, scopes: scopes.length ? scopes : ["read"] };
 }
 
 const store = (v: string | null): StoreFilter => (v === "me" || v === "ksa" ? v : "all");
@@ -69,15 +80,76 @@ export const ENDPOINTS = [
   { path: "weekly", description: "On-time handover KPIs and causes. ?store=" },
   { path: "awb/{awb}", description: "Carrier scan history for one AWB" },
   { path: "brief/latest", description: "Most recent Alex brief within the token's stores" },
+  { path: "process-requests", description: "Processing requests sent to ALEX (process scope). ?status=open|all &store= &limit≤50" },
+  { path: "process-requests/{id}", description: "One processing request with its orders (process scope)" },
+  { path: "process-requests/{id}/items/{orderId}/result", method: "POST", description: 'Report the result of your own work on one order (process scope). JSON {"status":"acknowledged"|"processed"|"failed","awb"?,"note"?}' },
 ];
 
-export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchParams): Promise<unknown> {
+export const WRITES = ["process-requests/{id}/items/{orderId}/result (process scope)"];
+export const RESULT_BODY_MAX = 4096;
+const RESULT_PATH = /^process-requests\/([^/]+)\/items\/([^/]+)\/result$/;
+
+/** True for the only path that accepts POST. */
+export function isResultPath(path: string[]) {
+  return RESULT_PATH.test(path.join("/"));
+}
+
+function requireProcessScope(auth: { scopes: s.ApiTokenScope[] }, actor: Actor) {
+  if (!auth.scopes.includes("process")) throw new AgentError(403, "This token does not have the process scope");
+  if (!can(actor.role, "openclaw.report")) throw new AgentError(403, "Token user cannot report processing results");
+}
+
+const mapOpenClawError = (e: unknown) => (e instanceof OpenClawApiError ? new AgentError(e.status, e.message) : e);
+
+/**
+ * POST process-requests/{id}/items/{orderId}/result. The route passes the raw body (read
+ * with a size cap) so validation is the same in tests and in production.
+ */
+export async function handlePost(
+  db: DB,
+  auth: AgentAuth,
+  path: string[],
+  req: { contentType: string | null; contentLength: string | null; bodyText: string },
+): Promise<unknown> {
+  const m = RESULT_PATH.exec(path.join("/"));
+  if (!m) throw new AgentError(405, "This API is read-only except process-request results");
+  requireProcessScope(auth, auth.actor);
+  if (!/^application\/json(\s*;.*)?$/i.test((req.contentType ?? "").trim())) throw new AgentError(415, "Content-Type must be application/json");
+  const declared = Number(req.contentLength ?? 0);
+  if ((Number.isFinite(declared) && declared > RESULT_BODY_MAX) || Buffer.byteLength(req.bodyText, "utf8") > RESULT_BODY_MAX) throw new AgentError(413, `Body must be at most ${RESULT_BODY_MAX} bytes`);
+  let body: unknown;
+  try {
+    body = JSON.parse(req.bodyText);
+  } catch {
+    throw new AgentError(400, "Body must be valid JSON");
+  }
+  try {
+    return await agentReportResult(db, auth.actor, auth.tokenId, { requestId: m[1], orderId: m[2], body });
+  } catch (e) {
+    throw mapOpenClawError(e);
+  }
+}
+
+export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchParams, auth: { scopes: s.ApiTokenScope[] } = { scopes: ["read"] }): Promise<unknown> {
   const [head, arg, ...rest] = path;
+  if (head === "process-requests") {
+    if (rest.length) throw new AgentError(404, "Not found");
+    requireProcessScope(auth, actor);
+    const st = q.get("status") ?? "open";
+    if (st !== "open" && st !== "all") throw new AgentError(400, "status must be open or all");
+    try {
+      const out = await agentListProcessRequests(db, actor, { status: st, store: store(q.get("store")), limit: limit(q.get("limit")), id: arg });
+      if (out === null) throw new AgentError(404, "Unknown processing request");
+      return out;
+    } catch (e) {
+      throw mapOpenClawError(e);
+    }
+  }
   if (rest.length) throw new AgentError(404, "Not found");
   switch (head) {
     case undefined:
     case "":
-      return { name: "Baby Brezza Dispatch Control agent API", version: "v1", readOnly: true, endpoints: ENDPOINTS };
+      return { name: "Baby Brezza Dispatch Control agent API", version: "v1", readOnly: false, writes: WRITES, scopes: auth.scopes, endpoints: ENDPOINTS };
     case "summary":
       return T.toolQueueSummary(db, actor, store(q.get("store")));
     case "queue": {

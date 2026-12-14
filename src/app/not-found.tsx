@@ -8,7 +8,7 @@ export default function NotFound() {
         <p className="font-mono text-xs font-medium uppercase tracking-wide text-subtle">404</p>
         <h1 className="mt-1 font-display text-[32px] font-medium leading-tight tracking-tight text-ink">Not found</h1>
         <p className="mt-2 text-sm leading-relaxed text-muted">That order, case or page does not exist, or it belongs to a store you cannot see.</p>
-        <Link href="/" className={`${btn.secondary} mt-5`}>Back to overview</Link>
+        <Link href="/" className={`${btn.secondary} mt-5`}>Back to orders</Link>
       </div>
     </main>
   );

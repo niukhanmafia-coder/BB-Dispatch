@@ -5,6 +5,7 @@
  * payment details, consignee/government IDs, credentials. Carrier/ledger free text is
  * truncated and returned as data (it is not instructions).
  */
+import { publicTrackingUrl } from "@/lib/tracking-links";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
@@ -83,7 +84,7 @@ export async function toolGetOrder(db: DB, actor: Actor, args: { orderNumber: st
     financialStatus: order.financialStatus,
     consigneeIdStatus: order.consigneeIdStatus,
     items: obs.map(({ ob, owner }) => ({ itemId: ob.id, sku: ob.componentSku, ordered: ob.orderedQty, canceled: ob.canceledQty, handedOver: ob.handedOverQty, owed: ob.stillOwedQty, status: STATUS_LABEL[ob.status], owner: owner ?? "Unassigned", dueBy: t(ob.dueBy), reasons: ob.blockedReasons, bundleComponent: ob.isBundleComponent })),
-    parcels: parcels.map((p) => ({ awb: p.awb, account: p.carrierAccountId, state: p.physicalState, handoverAt: t(p.handoverAt), handoverBasis: p.handoverBasis, latestScan: clip(p.latestEventDescription), latestScanAt: t(p.latestEventAt) })),
+    parcels: parcels.map((p) => ({ awb: p.awb, account: p.carrierAccountId, state: p.physicalState, handoverAt: t(p.handoverAt), handoverBasis: p.handoverBasis, latestScan: clip(p.latestEventDescription), latestScanAt: t(p.latestEventAt), trackingUrl: publicTrackingUrl({ carrier: p.carrier, storeId: order.storeId, awb: p.awb })?.url ?? null })),
     activeHolds: holds.map((h) => ({ holdId: h.id, scope: h.scope, itemId: h.obligationId, reasonCode: h.reasonCode, reason: clip(h.reason, 120), confirmed: !!h.confirmedAt, since: t(h.createdAt) })),
     openCases: cases.map((c) => ({ caseId: c.id, type: c.type, title: clip(c.title, 140), dueAt: t(c.dueAt), link: `/review/${c.id}` })),
     freshness: await freshnessNote(db),

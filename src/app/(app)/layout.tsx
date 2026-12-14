@@ -13,6 +13,7 @@ import { isDemoMode, isEmbeddedDemoDb } from "@/lib/demo";
 import { appVersion } from "@/lib/version";
 import { currentStore } from "@/lib/view";
 import { queueCount, sourcesStatus } from "@/services/queries";
+import { needsActionCount, requestNow } from "@/services/board";
 
 export const dynamic = "force-dynamic";
 
@@ -22,7 +23,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   const store = await currentStore();
   const actor = toActor(user);
   const canChat = can(user.role, "alex.use");
-  const [sources, overdue, [review], convs] = await Promise.all([
+  const [sources, overdue, [review], convs, needsAction] = await Promise.all([
     sourcesStatus(db),
     queueCount(db, actor, { store, bucket: "overdue" }),
     db
@@ -37,19 +38,20 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           .orderBy(desc(s.alexConversations.lastMessageAt))
           .limit(30)
       : Promise.resolve(null),
+    needsActionCount(db, actor, store, requestNow()),
   ]);
   const external = sources.filter((x) => x.kind !== "warehouse");
   const problems = external.filter((x) => !["Live", "Demo"].includes(x.fresh.label)).map((x) => `${x.label}: ${x.fresh.label}`);
   const last = external.map((x) => x.lastSuccessAt).filter((d): d is Date => !!d).sort((a, b) => b.getTime() - a.getTime())[0];
   const ai = alexStatus();
-  const now = new Date();
+  const now = requestNow();
   return (
     <Shell
       user={user}
       store={store}
       demo={isDemoMode()}
       embeddedDb={isEmbeddedDemoDb()}
-      counts={{ review: review.n, overdue: overdue.lines }}
+      counts={{ review: review.n, overdue: overdue.lines, needsAction }}
       chats={convs ? convs.map((c) => ({ id: c.id, title: c.title, age: age(c.at, now) })) : null}
       status={{
         sourcesOk: external.length - problems.length,

@@ -3,9 +3,12 @@
  * fixture adapters → sync engine → single writer; manifest/ledger import services;
  * workflow actions (holds, notices, ETAs, restock proposals); reconciliation.
  * Only historical split records are inserted directly (they predate the shipments, which
- * the live "record split" action would correctly refuse once units are already shipped).
+ * the live "record split" action would correctly refuse once units are already shipped),
+ * plus — demo only — the example "Send to ALEX" requests and the backdating of the
+ * 14-day history's packing audit rows to their fixture booking times (so the Team page
+ * shows who processed what, when).
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
@@ -17,7 +20,8 @@ import { runCarrierSync, runShopifySync } from "@/sync/engine";
 import { reconcile, withDeferredReconcile } from "@/reconcile/engine";
 import { bootstrapConfig } from "./bootstrap";
 import { importLedger, importManifest } from "./imports";
-import { addAwbsToTracking, createStockNotice, decideRestockProposal, generateRestockProposals, placeHold, releasePreorder, updatePreorderEta } from "./actions";
+import { addAwbsToTracking, createStockNotice, decideRestockProposal, generateRestockProposals, placeHold, recordPacking, releasePreorder, updatePreorderEta } from "./actions";
+import { audit } from "./audit";
 import { SYSTEM_ACTOR, type Actor } from "./actor";
 import { generateBrief, sopInsights } from "@/alex/alex";
 
@@ -28,6 +32,9 @@ export const DEMO_USERS: { email: string; name: string; role: s.Role; stores: st
   { email: "dispatch@demo.local", name: "Priya (Dispatch)", role: "dispatch", stores: ["me", "ksa"] },
   { email: "cs@demo.local", name: "Sara (Customer Service)", role: "customer_service", stores: ["me", "ksa"] },
   { email: "cs.ksa@demo.local", name: "Noura (CS KSA only)", role: "customer_service", stores: ["ksa"] },
+  { email: "ops@demo.local", name: "Maya (Operations Manager)", role: "ops_manager", stores: ["me", "ksa"] },
+  // The owner's OpenClaw agent. Its agent token (process scope) acts as this user.
+  { email: "alex.openclaw@demo.local", name: "ALEX (OpenClaw)", role: "dispatch", stores: ["me", "ksa"] },
 ];
 
 export interface DemoLoadResult {
@@ -85,6 +92,26 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
   for (const id of ["smsa-uae", "smsa-ksa", "geohaul-ksa"]) {
     const r = await runCarrierSync(db, carrierSourceFor(conn(id), data), { kind: "backfill" });
     log(`  ${id}: ${r.status} seen=${r.recordsSeen} notes=${r.notes.length}`);
+  }
+
+  log("14-day history: packing recorded per person (Omar, Priya, Faisal)");
+  {
+    const omar = whActor;
+    const faisal: Actor = { id: users["warehouse.ksa@demo.local"], name: "Faisal (Warehouse RUH)", role: "warehouse", storeIds: ["ksa"] };
+    for (const h of data.history) {
+      const [o] = await db.select().from(s.orders).where(and(eq(s.orders.storeId, h.storeId), eq(s.orders.orderNumber, h.orderNumber)));
+      if (!o) continue;
+      const [ob] = await db.select().from(s.obligations).where(and(eq(s.obligations.orderId, o.id), eq(s.obligations.componentSku, h.sku)));
+      if (!ob) continue;
+      if (h.packer === "priya") {
+        // Dispatch records AWBs through a manifest import (dispatch has no packing right).
+        const r = await importManifest(db, dispatchActor, { filename: `demo-dispatch-${h.orderNumber.slice(1)}.csv`, rows: [{ carrierAccountId: h.carrierAccountId, awb: h.awb, pieceId: "", storeId: h.storeId, orderNumber: h.orderNumber, sku: h.sku, qty: 1, packedAt: h.bookedAt }] });
+        await db.update(s.auditLog).set({ at: h.bookedAt }).where(and(eq(s.auditLog.action, "import_manifest"), eq(s.auditLog.entityId, r.batchId)));
+      } else {
+        await recordPacking(db, h.packer === "omar" ? omar : faisal, { obligationId: ob.id, carrierAccountId: h.carrierAccountId, awb: h.awb, qty: 1 });
+        await db.update(s.auditLog).set({ at: h.bookedAt }).where(and(eq(s.auditLog.action, "record_packing"), eq(s.auditLog.entityId, ob.id)));
+      }
+    }
   }
 
   log("Historical split records");
@@ -162,6 +189,51 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
     .where(eq(s.sourceConnections.id, "shopify-ksa"));
 
   const summary = await reconcile(db);
+
+  log("Example requests to ALEX (OpenClaw) — demo only, never sent");
+  {
+    const maya: Actor = { id: users["ops@demo.local"], name: "Maya (Operations Manager)", role: "ops_manager", storeIds: ["me", "ksa"] };
+    const alexUser = { id: users["alex.openclaw@demo.local"], name: "ALEX (OpenClaw)" };
+    for (const r of data.openclawRequests) {
+      const found = [];
+      for (const it of r.items) {
+        const [o] = await db.select().from(s.orders).where(and(eq(s.orders.storeId, it.storeId), eq(s.orders.orderNumber, it.orderNumber)));
+        if (!o) continue;
+        const obs = await db.select().from(s.obligations).where(eq(s.obligations.orderId, o.id));
+        const pending = obs.filter((x) => x.status === "ready" || it.status === "processed").map((x) => `${x.componentSku} ×${Math.max(1, x.orderedQty - x.canceledQty)}`).join(", ") || "see order";
+        found.push({ it, o, pending });
+      }
+      if (!found.length) continue;
+      const [req] = await db
+        .insert(s.openclawRequests)
+        .values({ createdAt: r.at, requestedBy: maya.id, requestedByName: maya.name, storeIds: [...new Set(found.map((f) => f.o.storeId))].sort(), itemCount: found.length, idempotencyKey: `bbd-process-demo-${r.at.getTime()}`, notifyStatus: r.notify })
+        .returning();
+      await db.update(s.openclawRequests).set({ idempotencyKey: `bbd-process-${req.id}` }).where(eq(s.openclawRequests.id, req.id));
+      await db.insert(s.openclawRequestItems).values(
+        found.map(({ it, o, pending }) => ({
+          requestId: req.id,
+          orderId: o.id,
+          storeId: o.storeId,
+          orderNumber: o.orderNumber,
+          pendingSummary: pending,
+          status: it.status,
+          resultAwb: it.awb ?? null,
+          resultNote: it.status === "processed" ? "AWB booked" : null,
+          resultAt: it.resultAt ?? null,
+          resultSource: it.status === "processed" ? ("openclaw" as const) : null,
+          acknowledgedAt: it.status === "processed" ? r.at : null,
+          createdAt: r.at,
+          updatedAt: it.resultAt ?? r.at,
+        })),
+      );
+      await audit(db, { actorUserId: maya.id, actorLabel: maya.name, action: "openclaw_request", entityType: "openclaw_request", entityId: req.id, storeId: found.length === 1 ? found[0].o.storeId : null, newValue: { orders: found.map((f) => ({ store: f.o.storeId, orderNumber: f.o.orderNumber })), note: false, demo: true } });
+      await db.update(s.auditLog).set({ at: r.at }).where(and(eq(s.auditLog.action, "openclaw_request"), eq(s.auditLog.entityId, req.id)));
+      for (const { it, o } of found.filter((f) => f.it.status === "processed")) {
+        await audit(db, { actorUserId: alexUser.id, actorLabel: alexUser.name, action: "openclaw_result", entityType: "order", entityId: o.id, storeId: o.storeId, newValue: { requestId: req.id, status: "processed", awb: it.awb ?? null }, reason: "AWB booked" });
+        await db.update(s.auditLog).set({ at: it.resultAt ?? r.at }).where(and(eq(s.auditLog.action, "openclaw_result"), eq(s.auditLog.entityId, o.id), inArray(s.auditLog.actorUserId, [alexUser.id])));
+      }
+    }
+  }
   log(`Reconciled: ${summary.obligations} items, ${summary.parcels} parcels, ${summary.casesDetected} open conditions`);
   const brief = await generateBrief(db, SYSTEM_ACTOR, { slot: "adhoc", store: "all" });
   log(`Brief generated (${brief.mode})`);

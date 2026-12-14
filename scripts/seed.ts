@@ -40,7 +40,7 @@ async function main() {
       const t0 = Date.now();
       const r = await loadDemo(db, { password, log: (m) => console.log(m) });
       console.log(`\nDemo loaded in ${((Date.now() - t0) / 1000).toFixed(1)}s (anchor ${r.anchor.toISOString()}).`);
-      console.log(`Sign in as lead@demo.local, dispatch@demo.local, warehouse.me@demo.local, warehouse.ksa@demo.local, cs@demo.local or cs.ksa@demo.local — password from DEMO_PASSWORD (default shown in README).`);
+      console.log(`Sign in as lead@demo.local, dispatch@demo.local, warehouse.me@demo.local, warehouse.ksa@demo.local, cs@demo.local, cs.ksa@demo.local or ops@demo.local (Operations Manager) — password from DEMO_PASSWORD (default shown in README).`);
     } else {
       await bootstrapConfig(db, { mode: "live" });
       const email = process.env.BOOTSTRAP_ADMIN_EMAIL;

@@ -1,149 +1,266 @@
 import Link from "next/link";
+import { CircleCheck, PauseCircle } from "lucide-react";
 import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import { getDb } from "@/db/client";
 import { currentStore } from "@/lib/view";
-import { overview } from "@/services/queries";
-import { alexStatus } from "@/alex/alex";
-import { briefAction } from "@/app/actions";
-import { ActionForm } from "@/components/action-form";
-import { Markdown } from "@/components/markdown";
-import { Avatar, Badge, Card, FreshPill, PageHeader, StatTile, Time, btn } from "@/components/ui";
-import { WASHER_BUCKET_LABEL, type WasherBucket } from "@/domain/washers";
-import { formatInZone } from "@/domain/time";
+import { actionCards, orderBoard, requestNow } from "@/services/board";
+import { listOpenClawRequests } from "@/services/openclaw";
+import { STAGE_META } from "@/domain/order-stage";
+import { Card, PageHeader, cx, link } from "@/components/ui";
+import { AlexPill, AllRequestsLink } from "@/components/orders/alex-status";
+import { BoardBanners, FreshnessLine } from "@/components/orders/board-banners";
+import { NeedsActionList } from "@/components/orders/needs-action-list";
+import { OrdersFilters, StoreSwitch } from "@/components/orders/orders-filters";
+import { OrdersTable, Pagination } from "@/components/orders/orders-table";
+import { boardHref, readParams, toFilters } from "@/components/orders/params";
+import { RecentRequests } from "@/components/orders/recent-requests";
+import { OpenClawProvider, SendPendingButton } from "@/components/orders/send-to-openclaw";
+import { StageLegend } from "@/components/orders/stage-legend";
+import { StageTiles } from "@/components/orders/stage-tiles";
+import { STAGE_ICONS, TONE_SOFT } from "@/components/orders/stage-badge";
 
-export const metadata = { title: "Overview" };
+export const metadata = { title: "Orders" };
+/** "Send to ALEX" runs as a server action on this route (one notify attempt, 20 s timeout). */
+export const maxDuration = 60;
 
-export default async function OverviewPage() {
+const niceDate = (d: string) => new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(`${d}T12:00:00Z`));
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** One of the three big "what do we need to do" cards (§K). */
+function ActionCard({
+  title,
+  n,
+  explain,
+  href,
+  icon,
+  tone,
+  lines,
+}: {
+  title: string;
+  n: number;
+  explain: string;
+  href: string;
+  icon: keyof typeof STAGE_ICONS;
+  tone: keyof typeof TONE_SOFT;
+  lines: React.ReactNode[];
+}) {
+  const Icon = STAGE_ICONS[icon];
+  return (
+    <div className="flex min-w-0 flex-col rounded-2xl border border-line bg-surface p-4 sm:p-5">
+      <Link href={href} className="group block min-w-0 rounded-lg" aria-label={`${title}: ${n} orders. ${explain} Show these orders`}>
+        <span className="flex items-center gap-2">
+          <span aria-hidden="true" className={cx("inline-flex size-8 shrink-0 items-center justify-center rounded-lg", TONE_SOFT[tone])}>
+            <Icon className="size-[18px]" strokeWidth={2} />
+          </span>
+          <span className="text-[15px] font-semibold text-ink group-hover:underline">{title}</span>
+        </span>
+        <span className="tabular mt-3 block font-display text-[48px] font-medium leading-none text-ink">{n}</span>
+        <span className="mt-2 block text-[13px] leading-snug text-ink-3">{explain}</span>
+      </Link>
+      {lines.filter(Boolean).length > 0 && <div className="mt-2.5 space-y-0.5 border-t border-line-2 pt-2.5 text-[13px]">{lines.filter(Boolean)}</div>}
+    </div>
+  );
+}
+
+export default async function OrdersHome({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  const sp = await searchParams;
+  const p = readParams(sp);
   const { user, actor } = await requireActor();
-  const store = await currentStore();
+  const store = await currentStore(p.store);
   const db = getDb();
-  const o = await overview(db, actor, store);
-  const c = o.counts;
-  const q = (b: string) => `/queue?bucket=${b}`;
-  const sub = (x: { lines: number; orders: number; units: number }) => `${x.units} units · ${x.orders} orders · ${x.lines} lines`;
-  const ai = alexStatus();
-  const washerOrder: WasherBucket[] = ["release_needed", "booked_no_pickup", "held", "needs_review", "handed_over"];
+  const now = requestNow();
+  const filters = toFilters(p, store);
+  const canSend = can(user.role, "openclaw.send");
+  const canView = can(user.role, "openclaw.view");
+  // Open orders are derived once per request (shared with the sidebar badge and this list).
+  const [board, needs, recent] = await Promise.all([
+    orderBoard(db, actor, filters, now),
+    orderBoard(db, actor, { store, needsAction: true, pageSize: 8 }, now),
+    canView ? listOpenClawRequests(db, actor, { pageSize: 5 }) : Promise.resolve(null),
+  ]);
+  const href = (over: Parameters<typeof boardHref>[2]) => boardHref("/", p, over);
+  const range = board.range;
+  const active = filters.stage ?? "all";
+  const cards = actionCards(board);
+  const filtered = !!(p.q || p.alex || p.late);
+  const sendFilters = { store, q: filters.q, from: filters.from, to: filters.to, withOpenClaw: filters.withOpenClaw, alexState: filters.alexState };
+  const showSplit = store === "all" && user.storeIds.length > 1;
+  const red = "font-semibold text-[#a1231f]";
 
   return (
-    <>
+    <OpenClawProvider canSend={canSend} filters={sendFilters} scopeNote="Every New order (any date) that matches your filters and that ALEX does not have yet, oldest first.">
       <PageHeader
-        title="What still needs to leave the warehouse"
-        subtitle={
-          <>
-            {store === "all" ? "ME + KSA combined" : `${store.toUpperCase()} only`} · as of {formatInZone(o.now)} · deadlines in Asia/Dubai time
-          </>
-        }
+        title="Orders"
+        subtitle={user.storeIds.length > 1 ? "Every ME and KSA order and where it is right now." : `Every ${user.storeIds[0] === "ksa" ? "KSA (Saudi)" : "ME (UAE)"} order and where it is right now.`}
         actions={
-          <Link href="/queue" className={btn.primary}>
-            Open dispatch queue
-          </Link>
+          <div className="flex flex-col items-start gap-2 sm:items-end">
+            <AlexPill mode={board.openclaw.mode} reason={canSend ? board.openclaw.reason : undefined} />
+            <SendPendingButton />
+            {!canSend && <p className="max-w-[20rem] text-xs text-muted sm:text-right">The Operations Manager or Lead can send orders to ALEX for processing.</p>}
+          </div>
         }
       />
 
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-5">
-        <StatTile label="Overdue" value={c.overdue.units} sub={sub(c.overdue)} href={q("overdue")} tone="red" />
-        <StatTile label="Due today" value={c.due_today.units} sub={sub(c.due_today)} href={q("due_today")} tone="amber" />
-        <StatTile label="Booked, no pickup" value={c.booked_no_pickup.units} sub={sub(c.booked_no_pickup)} href={q("booked_no_pickup")} tone="amber" hint="Label ≠ shipped" />
-        <StatTile label="Ready — due later" value={c.due_later.units} sub={sub(c.due_later)} href={q("due_later")} tone="teal" />
-        <StatTile label="Handed over today" value={c.handed_over_today.units} sub={`${c.handed_over_today.lines} lines with verified scan/proof`} href={q("handed_over_today")} tone="green" />
-        <StatTile label="Needs review" value={c.needs_review.lines} sub={`${c.needs_review.units} units blocked by a case`} href={q("needs_review")} tone="red" />
-        <StatTile label="Blocked" value={c.blocked.units} sub={sub(c.blocked)} href={q("blocked")} />
-        <StatTile label="On hold" value={c.on_hold.units} sub={sub(c.on_hold)} href={q("on_hold")} tone="violet" />
-        <StatTile label="Carrier exception" value={c.carrier_exception.lines} sub="After pickup — not owed" href={q("carrier_exception")} />
-        <StatTile label="Preorders" value={c.preorder.units} sub="Separate queue, not in SLA" href="/preorders" tone="violet" />
-      </div>
+      <div className="space-y-5">
+        <BoardBanners banners={board.banners} capped={board.capped} />
 
-      <div className="mt-6 grid gap-4 xl:grid-cols-3">
-        <div className="min-w-0 space-y-4 xl:col-span-2">
-          <Card title="Today's carrier runs" actions={<Link href="/batches" className={btn.small}>Runs &amp; documents</Link>}>
-            {o.runs.length === 0 ? (
-              <p className="text-sm text-muted">No eligible items assigned to a run today.</p>
-            ) : (
-              <ul className="grid gap-3 sm:grid-cols-2">
-                {o.runs.map((r) => (
-                  <li key={`${r.account}-${r.slot}`} className="rounded-lg border border-line bg-pane p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono text-[13px] font-semibold text-ink">{r.account}</span>
-                      <Badge tone={r.slot === "carry-over" ? "red" : "teal"}>{r.slot === "carry-over" ? "Carry-over (missed run)" : `${r.slot} run`}</Badge>
-                    </div>
-                    <div className="tabular mt-1.5 text-sm text-muted">
-                      {r.ready} unit(s) to pack · {r.booked} booked awaiting pickup
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Card>
-
-          <Card title="Bottle Washer Pro recovery" actions={<Link href="/washers" className={btn.small}>Open</Link>}>
-            <p className="mb-4 text-sm text-muted">
-              <strong className="tabular font-semibold text-ink">{o.washers.owedUnits}</strong> washer unit(s) still owed (<span className="font-mono text-[12.5px]">BRZ0103</span> White / <span className="font-mono text-[12.5px]">BRZ0190</span> Black), from Shopify lines, bundles and verified carrier evidence — not from the ledger.
-            </p>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-              {washerOrder.map((b) => (
-                <Link key={b} href={`/washers#${b}`} className="rounded-lg border border-line bg-surface p-3 transition-colors hover:border-zinc-300 hover:bg-pane">
-                  <div className="text-xs text-muted">{WASHER_BUCKET_LABEL[b]}</div>
-                  <div className="tabular mt-1 font-display text-[28px] font-medium leading-none text-ink">{o.washers.buckets[b].units}</div>
-                  <div className="tabular mt-1.5 text-[11px] text-muted">
-                    {o.washers.buckets[b].white} W · {o.washers.buckets[b].black} B
-                  </div>
-                </Link>
-              ))}
-            </div>
-          </Card>
-
-          <Card title="Data sources" actions={<Link href="/sources" className={btn.small}>Carrier health</Link>} flush>
-            <ul className="divide-y divide-line-2 text-sm">
-              {o.sources.map((s) => (
-                <li key={s.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5">
-                  <span className="font-medium text-ink">{s.label}</span>
-                  <span className="flex items-center gap-2 text-xs text-muted">
-                    last good <Time d={s.lastSuccessAt} />
-                    <FreshPill label={s.fresh.label} />
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </Card>
-        </div>
-
-        <section aria-label="Alex brief" className="selected-wash min-w-0 self-start rounded-xl p-5">
-          <div className="mb-4 flex items-start gap-3">
-            <Avatar text="A" size={36} />
-            <div className="min-w-0 flex-1">
-              <h2 className="text-[15px] font-semibold leading-tight text-ink">
-                <Link href="/alex" className="hover:underline">
-                  Alex · latest brief
-                </Link>
+        {/* 1. One status sentence */}
+        <section aria-labelledby="status-h" className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {needs.total > 0 ? (
+              <h2 id="status-h" className="font-display text-[30px] font-medium leading-tight tracking-tight text-[#a1231f] sm:text-[34px]">
+                {plural(needs.total, "order")} need{needs.total === 1 ? "s" : ""} attention
               </h2>
-              {o.brief && (
-                <div className="mt-1 text-xs text-muted">
-                  {o.brief.runSlot} · <Time d={o.brief.generatedAt} /> · {o.brief.mode === "ai" ? `AI (${o.brief.model})` : "deterministic"}
-                </div>
-              )}
-              <div className="mt-2">
-                <Badge tone={ai.aiEnabled ? "violet" : "neutral"}>{ai.aiEnabled ? "AI on" : "AI off — deterministic"}</Badge>
-              </div>
-            </div>
+            ) : (
+              <h2 id="status-h" className="inline-flex items-center gap-2 font-display text-[30px] font-medium leading-tight tracking-tight text-[#17663a] sm:text-[34px]">
+                All clear – every order is moving <CircleCheck aria-hidden="true" className="size-7" />
+              </h2>
+            )}
+            <StoreSwitch store={store} storeIds={user.storeIds} />
           </div>
-          {o.brief ? (
-            <Markdown text={o.brief.summary} className="quiet-scroll max-h-[560px] overflow-y-auto pr-1 text-sm leading-relaxed text-ink-3" />
-          ) : (
-            <p className="text-sm text-muted">No brief yet. Briefs run at 09:30 and 14:30 GST.</p>
-          )}
-          {can(user.role, "alex.use") && (
-            <div className="mt-4 flex flex-wrap items-start gap-2 border-t border-accent-line/60 pt-4">
-              <ActionForm action={briefAction} submit="Generate brief now" submitClassName={btn.primary}>
-                <input type="hidden" name="store" value={store} />
-              </ActionForm>
-              <Link href="/alex" className={`${btn.secondary} mt-2`}>
-                Ask Alex
-              </Link>
-            </div>
-          )}
+          <FreshnessLine items={board.banners.freshness} now={now} />
         </section>
+
+        {/* 2. Exactly three action cards */}
+        <section aria-label="What needs doing" className="space-y-2">
+          {filtered && <p className="text-xs text-muted">These numbers follow your filters below. <Link href={store === "all" ? "/" : `/?store=${store}`} className={link}>Show all orders</Link></p>}
+          <div className="grid gap-3 sm:grid-cols-3">
+            <ActionCard
+              title="Not processed"
+              n={cards.notProcessed.n}
+              explain="Paid orders with no AWB yet. Send them to ALEX or create the AWB."
+              href={href({ stage: "new", alex: undefined, late: undefined })}
+              icon="Inbox"
+              tone="amber"
+              lines={[
+                cards.notProcessed.late > 0 && (
+                  <Link key="l" href={href({ stage: "new", late: "1", alex: undefined })} className={cx("block hover:underline", red)}>
+                    {cards.notProcessed.late} late
+                  </Link>
+                ),
+                cards.notProcessed.n > 0 && (
+                  <span key="a" className="tabular flex flex-wrap gap-x-1 text-ink-3">
+                    <Link href={href({ stage: "new", alex: "with", late: undefined })} className="hover:underline">
+                      {cards.notProcessed.withAlex} with ALEX
+                    </Link>
+                    ·
+                    <Link href={href({ stage: "new", alex: "none", late: undefined })} className={cx("hover:underline", cards.notProcessed.notSent > 0 && "font-semibold text-[#8a5300]")}>
+                      {cards.notProcessed.notSent} not sent yet
+                    </Link>
+                  </span>
+                ),
+              ]}
+            />
+            <ActionCard
+              title="Waiting for pickup"
+              n={cards.waitingPickup.n}
+              explain="Label made but the carrier hasn't collected it."
+              href={href({ stage: "awb_created", alex: undefined, late: undefined })}
+              icon="Tag"
+              tone="violet"
+              lines={[
+                cards.waitingPickup.late > 0 && (
+                  <Link key="l" href={href({ stage: "awb_created", late: "1", alex: undefined })} className={cx("block hover:underline", red)}>
+                    {cards.waitingPickup.late} late – pickup missed
+                  </Link>
+                ),
+              ]}
+            />
+            <ActionCard
+              title="Not delivered yet"
+              n={cards.notDelivered.n}
+              explain="Shipped but not delivered. Check tracking."
+              href={href({ stage: "not_delivered", alex: undefined, late: undefined })}
+              icon="Truck"
+              tone="blue"
+              lines={[
+                cards.notDelivered.problem > 0 && (
+                  <Link key="p" href={href({ stage: "problem", alex: undefined, late: undefined })} className={cx("block hover:underline", red)}>
+                    {cards.notDelivered.problem} with a problem
+                  </Link>
+                ),
+                cards.notDelivered.late > 0 && (
+                  <span key="l" className="block text-ink-3">
+                    {cards.notDelivered.late} late (slow delivery or a problem)
+                  </span>
+                ),
+              ]}
+            />
+          </div>
+          <p className="flex items-start gap-1.5 text-[13px] text-ink-3">
+            <PauseCircle aria-hidden="true" className="mt-[2px] size-4 shrink-0 text-subtle" />
+            <span className="min-w-0">
+              <Link href={href({ stage: "waiting", alex: undefined, late: undefined })} className="hover:underline">
+                {plural(cards.waiting, "order")} on hold / pre-order / out of stock – not counted as late
+              </Link>
+              <span className="text-subtle"> · {plural(cards.openTotal, "open order")} in total (any date)</span>
+            </span>
+          </p>
+        </section>
+
+        {/* 3. Do this now */}
+        <Card
+          title={
+            <span className="inline-flex items-center gap-2">
+              Do this now
+              {needs.total > 0 && <span className="tabular rounded-full bg-[#fdecec] px-2 text-xs font-semibold leading-5 text-[#a1231f]">{needs.total}</span>}
+            </span>
+          }
+          actions={
+            needs.total > needs.rows.length ? (
+              <Link href="/needs-action" className="text-sm font-medium text-link hover:underline">
+                See all {needs.total} →
+              </Link>
+            ) : undefined
+          }
+          flush
+        >
+          <p className="border-b border-line-2 px-5 py-2 text-xs text-muted">Late orders first, then problems, then orders nobody has sent to ALEX or processed yet. Oldest first.</p>
+          <NeedsActionList rows={needs.rows} now={now} canSend={canSend} />
+        </Card>
+
+        {/* 4. Secondary: every stage and the full list */}
+        <section aria-labelledby="stages-h" className="space-y-3 pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="stages-h" className="text-[15px] font-semibold text-ink">
+              Every stage {active !== "all" && <span className="font-normal text-muted">· showing {active === "open" ? "all open" : active === "not_delivered" ? "not delivered yet" : STAGE_META[active].label}</span>}
+            </h2>
+          </div>
+          <StageLegend />
+          <StageTiles counts={board.stageCounts} active={active} showSplit={showSplit} hrefFor={(st) => href({ stage: st })} newAlex={board.newAlex} alexHref={(a) => href({ stage: "new", alex: a })} />
+          <p className="text-xs text-muted">
+            {range ? (
+              <>
+                Open orders: all dates. Delivered and cancelled: {niceDate(range.from)} – {niceDate(range.to)}.{" "}
+              </>
+            ) : (
+              <>Showing search results from all dates. </>
+            )}
+            <Link href={href({ stage: "cancelled" })} className={link}>
+              {board.stageCounts.cancelled.all} cancelled
+            </Link>
+          </p>
+        </section>
+
+        <section aria-labelledby="all-h" className="space-y-3">
+          <div className="flex flex-wrap items-end justify-between gap-2">
+            <h2 id="all-h" className="text-[15px] font-semibold text-ink">
+              All orders <span className="tabular font-normal text-muted">· {board.total}</span>
+            </h2>
+            {canSend && <p className="text-xs text-muted">Tick New orders to send only those to ALEX, or use “Send New orders to ALEX” for all of them.</p>}
+          </div>
+          <OrdersFilters base="/" p={p} defaults={range ?? { from: "", to: "" }} />
+          <OrdersTable rows={board.rows} now={now} canSend={canSend} empty="No orders match these filters." caption="Orders" />
+          {board.total > 0 && <Pagination total={board.total} page={board.page} pageSize={board.pageSize} hrefFor={(n) => href({ page: String(n) })} />}
+        </section>
+
+        {recent && (
+          <Card title="Recent requests to ALEX" actions={<AllRequestsLink />} flush>
+            <RecentRequests requests={recent.requests} storeIds={user.storeIds} />
+          </Card>
+        )}
       </div>
-    </>
+    </OpenClawProvider>
   );
 }

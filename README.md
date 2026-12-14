@@ -58,6 +58,8 @@ All accounts use the password `brezza-demo-2026`. Set `DEMO_PASSWORD` before see
 | `warehouse.ksa@demo.local` | Warehouse | KSA |
 | `cs@demo.local` | Customer Service | ME + KSA |
 | `cs.ksa@demo.local` | Customer Service | KSA |
+| `ops@demo.local` | Operations Manager (Maya) — can send orders to ALEX | ME + KSA |
+| `alex.openclaw@demo.local` | "ALEX (OpenClaw)" — the account ALEX's process token belongs to | ME + KSA |
 
 The demo clock is anchored to the seed time. It produces overdue, due-today, booked/no-pickup, held, preorder, washer and carrier-exception cases, and also leaves a stale Shopify KSA feed so the "coverage incomplete" warning shows.
 
@@ -192,7 +194,8 @@ CI (`.github/workflows/ci.yml`) runs typecheck, tests, a migration drift check a
   - The model receives no customer names, contact details, addresses, payment details or ID numbers. Imported notes and carrier text are passed as data, never as instructions.
 - **Agent API**: `GET /api/agent/v1/...` with `Authorization: Bearer bbd_…`.
   - Lead/Admin creates tokens under Settings → API tokens. Tokens are stored hashed, scoped to the stores of the user they are issued for, and rate-limited.
-  - The API is read-only: write methods return 405.
+  - The API is read-only, except one POST for tokens with the **process** scope: `process-requests/{id}/items/{orderId}/result`, where ALEX (OpenClaw) reports what it did with its own tools. Every other write returns 405. Existing tokens stay read-only.
+- **Send to ALEX** (Logistics Lead / Operations Manager): saves a processing request for pending orders and, when `OPENCLAW_HOOK_URL` / `OPENCLAW_HOOK_TOKEN` are set, notifies the owner's OpenClaw agent ALEX, who books AWBs with its own tools. The app never books anything itself. Setup: docs/DEPLOY.md §5. Not the same as **Ask Alex**, the in-app assistant.
 - **OpenClaw skill**: [`integrations/openclaw/bb-dispatch/SKILL.md`](integrations/openclaw/bb-dispatch/SKILL.md) wraps the agent API, so an OpenClaw agent can answer dispatch questions with the same rules.
 
 ---
@@ -208,7 +211,7 @@ src/
   services/   actor-checked application services (queries, actions, imports, demo)
   exports/    Orders CSV, packing list, Kuwait invoice
   alex/       assistant, tools, briefs, SOP insights
-  agent/      read-only agent API
+  agent/      agent API (read-only + process-request results)
   worker/     job queue, scheduler, worker loop
   app/        Next.js routes, server actions, API routes
   db/         Drizzle schema, client, migrator

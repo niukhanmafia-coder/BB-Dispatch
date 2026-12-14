@@ -51,6 +51,10 @@ export interface DemoData {
   preorderEtas: { storeId: string; orderNumber: string; sku: string; original: string | null; current: string | null; reason: string }[];
   preorderReleases: { storeId: string; orderNumber: string; sku: string; at: Date }[];
   referenceOnlyAwbs: string[];
+  /** 14-day trend history: packed per person through the production paths (not the manifest). */
+  history: { storeId: "me" | "ksa"; orderNumber: string; sku: string; awb: string; carrierAccountId: string; bookedAt: Date; packer: "omar" | "priya" | "faisal" }[];
+  /** Example "Send to ALEX" requests (inserted directly; demo only). */
+  openclawRequests: { at: Date; notify: "demo"; items: { storeId: "me" | "ksa"; orderNumber: string; status: "pending" | "processed"; awb?: string; resultAt?: Date }[] }[];
 }
 
 interface L {
@@ -426,6 +430,74 @@ export function buildDemo(anchorIn: Date): DemoData {
     manifest.push({ carrierAccountId: h.store === "me" ? "smsa-uae" : "smsa-ksa", awb, pieceId: "", storeId: h.store, orderNumber: `#${h.num}`, sku: "STR-0001", qty: 1 });
   }
 
+  // ------------------------------------------------------------------ plain-language stages (ops dashboard)
+  // Every order stage appears in BOTH stores (docs/OPS_DASHBOARD.md §E).
+  const ofd = (at: Date, city: string) => ({ code: "OFD", desc: "Out for delivery", at, city });
+  // Out for delivery today.
+  order({ store: "me", num: 1023, created: at(-2, "10:00"), country: "AE", city: "Dubai", lines: [{ sku: "STR-0001", qty: 1, price: "599.00" }], fulfillments: [{ awb: "2901023000", company: "SMSA", at: at(-1, "10:05"), lines: [{ idx: 0, qty: 1 }] }] });
+  smsa("uae", "2901023000", "ME-1023", [created(at(-1, "10:00")), pu(at(-1, "15:30"), "Dubai"), af(at(-1, "20:00"), "Dubai"), ofd(at(0, "08:30"), "Dubai")], "AE");
+  manifest.push({ carrierAccountId: "smsa-uae", awb: "2901023000", pieceId: "", storeId: "me", orderNumber: "#1023", sku: "STR-0001", qty: 1 });
+  order({ store: "ksa", num: 1013, created: at(-2, "11:00"), country: "SA", city: "Riyadh", lines: [{ sku: "FDM-0001", qty: 1, price: "549.00" }], fulfillments: [{ awb: "3102013000", company: "SMSA", at: at(-1, "09:05"), lines: [{ idx: 0, qty: 1 }] }] });
+  smsa("ksa", "3102013000", "KSA-1013", [created(at(-1, "09:00")), pu(at(-1, "15:00"), "Riyadh"), ofd(at(0, "08:00"), "Riyadh")], "SA");
+  manifest.push({ carrierAccountId: "smsa-ksa", awb: "3102013000", pieceId: "", storeId: "ksa", orderNumber: "#1013", sku: "FDM-0001", qty: 1 });
+  // On the way (not washer parcels).
+  order({ store: "me", num: 1024, created: at(-3, "12:00"), country: "BH", city: "Manama", lines: [{ sku: "FDM-0001", qty: 1, price: "549.00" }], fulfillments: [{ awb: "2901024000", company: "SMSA", at: at(-2, "10:05"), lines: [{ idx: 0, qty: 1 }] }] });
+  smsa("uae", "2901024000", "ME-1024", [created(at(-2, "10:00")), pu(at(-2, "15:00"), "Dubai"), af(at(-1, "09:00"), "Manama")], "BH");
+  manifest.push({ carrierAccountId: "smsa-uae", awb: "2901024000", pieceId: "", storeId: "me", orderNumber: "#1024", sku: "FDM-0001", qty: 1 });
+  order({ store: "ksa", num: 1014, created: at(-3, "12:30"), country: "SA", city: "Jeddah", lines: [{ sku: "STR-0001", qty: 1, price: "599.00" }], fulfillments: [{ awb: "3102014000", company: "SMSA", at: at(-2, "10:15"), lines: [{ idx: 0, qty: 1 }] }] });
+  smsa("ksa", "3102014000", "KSA-1014", [created(at(-2, "10:10")), pu(at(-2, "15:10"), "Riyadh"), af(at(-1, "08:40"), "Jeddah")], "SA");
+  manifest.push({ carrierAccountId: "smsa-ksa", awb: "3102014000", pieceId: "", storeId: "ksa", orderNumber: "#1014", sku: "STR-0001", qty: 1 });
+  // Problem: picked up, failed delivery, now being returned.
+  order({ store: "me", num: 1025, created: at(-8, "10:00"), country: "AE", city: "Dubai", lines: [{ sku: "STR-0001", qty: 1, price: "599.00" }], fulfillments: [{ awb: "2901025000", company: "SMSA", at: at(-7, "10:05"), lines: [{ idx: 0, qty: 1 }] }] });
+  smsa("uae", "2901025000", "ME-1025", [created(at(-7, "10:00")), pu(at(-6, "15:00"), "Dubai"), { code: "DEX03", desc: "Delivery attempt failed — consignee not available", at: at(-4, "14:00"), city: "Dubai" }, { code: "RTO", desc: "Return to origin in progress", at: at(-3, "10:00"), city: "Dubai" }], "AE");
+  manifest.push({ carrierAccountId: "smsa-uae", awb: "2901025000", pieceId: "", storeId: "me", orderNumber: "#1025", sku: "STR-0001", qty: 1 });
+  // Delivered today.
+  order({ store: "ksa", num: 1015, created: at(-3, "10:00"), country: "SA", city: "Riyadh", lines: [{ sku: "STR-0001", qty: 1, price: "599.00" }], fulfillments: [{ awb: "3102015000", company: "SMSA", at: at(-2, "10:05"), lines: [{ idx: 0, qty: 1 }] }] });
+  smsa("ksa", "3102015000", "KSA-1015", [created(at(-2, "10:00")), pu(at(-2, "15:00"), "Riyadh"), af(at(-1, "09:00"), "Riyadh"), dlv(at(0, "09:00"), "Riyadh")], "SA");
+  manifest.push({ carrierAccountId: "smsa-ksa", awb: "3102015000", pieceId: "", storeId: "ksa", orderNumber: "#1015", sku: "STR-0001", qty: 1 });
+  // New today, and a late new order in KSA (eligible two working days ago → past its cutoff).
+  order({ store: "me", num: 1026, created: at(0, "08:00"), country: "AE", city: "Dubai", lines: [{ sku: "STR-0001", qty: 1, price: "599.00" }] });
+  order({ store: "ksa", num: 1016, created: at(0, "08:15"), country: "SA", city: "Riyadh", lines: [{ sku: "FDM-0001", qty: 1, price: "549.00" }] });
+  order({ store: "ksa", num: 1017, created: atDate(workingDayBack(2), "10:00"), country: "SA", city: "Riyadh", lines: [{ sku: "STR-0001", qty: 1, price: "599.00" }, { sku: "FDM-0001", qty: 1, price: "549.00" }] });
+  // AWB created yesterday, waiting for pickup (label only).
+  order({ store: "ksa", num: 1018, created: atDate(workingDayBack(2), "16:00"), country: "SA", city: "Riyadh", lines: [{ sku: "FDM-0001", qty: 1, price: "549.00" }], fulfillments: [{ awb: "3102018000", company: "SMSA", at: atDate(workingDayBack(1), "10:05"), lines: [{ idx: 0, qty: 1 }] }] });
+  smsa("ksa", "3102018000", "KSA-1018", [created(atDate(workingDayBack(1), "10:00"))], "SA");
+  manifest.push({ carrierAccountId: "smsa-ksa", awb: "3102018000", pieceId: "", storeId: "ksa", orderNumber: "#1018", sku: "FDM-0001", qty: 1 });
+
+  // ------------------------------------------------------------------ 14-day trend history (#1301–#1314)
+  // One order per store per SMSA working day: created 10:00, AWB 12:00, pickup 15:30,
+  // delivered two days later at 13:00 (in transit if that is today or later). Packing is
+  // recorded per person by the loader (not via the manifest), so the Team page has activity.
+  const history: DemoData["history"] = [];
+  for (let d = -14; d <= -1; d++) {
+    const day = addDays(today, d);
+    if (!isWorkingDay(SMSA_CAL, day)) continue;
+    const nn = d + 15;
+    const num = 1300 + nn;
+    const sku = nn % 2 === 1 ? "STR-0001" : "FDM-0001";
+    for (const store of ["me", "ksa"] as const) {
+      const awb = `${store === "me" ? "29" : "31"}013${String(nn).padStart(2, "0")}000`;
+      const city = store === "me" ? "Dubai" : "Riyadh";
+      const booked = at(d, "12:00");
+      order({ store, num, created: at(d, "10:00"), country: store === "me" ? "AE" : "SA", city, lines: [{ sku, qty: 1, price: sku === "STR-0001" ? "599.00" : "549.00" }], fulfillments: [{ awb, company: "SMSA", at: at(d, "12:05"), lines: [{ idx: 0, qty: 1 }] }] });
+      const scans = [created(booked), pu(at(d, "15:30"), city)];
+      if (d + 2 <= -1) scans.push(dlv(at(d + 2, "13:00"), city));
+      else scans.push(af(at(d + 1, "08:00"), city));
+      smsa(store === "me" ? "uae" : "ksa", awb, `${store === "me" ? "ME" : "KSA"}-${num}`, scans, store === "me" ? "AE" : "SA");
+      history.push({ storeId: store, orderNumber: `#${num}`, sku, awb, carrierAccountId: store === "me" ? "smsa-uae" : "smsa-ksa", bookedAt: booked, packer: store === "ksa" ? "faisal" : nn % 2 === 0 ? "omar" : "priya" });
+    }
+  }
+
+  // Example "Send to ALEX" requests: one processed by ALEX (both stores; the request was
+  // made the morning the orders came in, before their AWBs), one saved today (demo, not sent).
+  const openclawRequests: DemoData["openclawRequests"] = [];
+  const reqDay = [-3, -4, -5, -6].find((d) => history.some((h) => +h.bookedAt === +at(d, "12:00")));
+  if (reqDay !== undefined) {
+    const same = history.filter((h) => +h.bookedAt === +at(reqDay, "12:00"));
+    openclawRequests.push({ at: at(reqDay, "11:00"), notify: "demo", items: same.map((h) => ({ storeId: h.storeId, orderNumber: h.orderNumber, status: "processed" as const, awb: h.awb, resultAt: at(reqDay, "12:10") })) });
+  }
+  openclawRequests.push({ at: at(0, "09:30"), notify: "demo", items: [{ storeId: "ksa", orderNumber: "#1011", status: "pending" }] });
+
   const stockNotices: DemoData["stockNotices"] = [
     { sku: "BRZ0103", warehouseId: "dxb", kind: "out_of_stock", qty: 0, effectiveAt: at(-70, "09:00"), active: true, notes: "White out of stock — owed units are released only through approved restock proposals" },
     { sku: "BRZ0103", warehouseId: "dxb", kind: "restock", qty: 3, effectiveAt: at(0, "08:00"), active: true, notes: "3 White units received and counted" },
@@ -449,6 +521,8 @@ export function buildDemo(anchorIn: Date): DemoData {
     preorderEtas,
     preorderReleases,
     referenceOnlyAwbs: [],
+    history,
+    openclawRequests,
   };
 }
 

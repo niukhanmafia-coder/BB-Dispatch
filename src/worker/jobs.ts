@@ -12,6 +12,7 @@ import { generateBrief, sopInsights } from "@/alex/alex";
 import { SYSTEM_ACTOR } from "@/services/actor";
 import { reconcile } from "@/reconcile/engine";
 import { log } from "@/lib/log";
+import { refreshOpenClawItems, retryFailedOpenClawNotifies } from "@/services/openclaw";
 
 export type JobType = "sync_all" | "brief" | "sop_insights" | "reconcile" | "prune";
 
@@ -76,7 +77,16 @@ export async function runJob(db: DB, job: { type: JobType; payload: Record<strin
   switch (job.type) {
     case "sync_all": {
       const r = await syncAll(db);
-      return { connections: Object.fromEntries(Object.entries(r.results).map(([k, v]) => [k, v?.status ?? "error"])), cases: r.summary.casesDetected };
+      // "Send to ALEX": close items whose AWB now shows in tracking, expire unanswered ones,
+      // and retry notifications that failed for a temporary reason. Never fails the sync.
+      let openclaw: { refreshed: number; retried: number } | { error: string };
+      try {
+        openclaw = { refreshed: await refreshOpenClawItems(db), retried: await retryFailedOpenClawNotifies(db) };
+      } catch (e) {
+        openclaw = { error: e instanceof Error ? e.message.slice(0, 200) : String(e) };
+        log.error("openclaw upkeep failed", openclaw);
+      }
+      return { connections: Object.fromEntries(Object.entries(r.results).map(([k, v]) => [k, v?.status ?? "error"])), cases: r.summary.casesDetected, openclaw };
     }
     case "reconcile":
       return reconcile(db, { force: true });

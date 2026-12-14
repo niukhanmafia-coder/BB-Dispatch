@@ -9,7 +9,7 @@ import { alexChatAction, alexDecideAction } from "@/app/actions";
 import { AlexChat } from "@/components/alex-chat";
 import { Empty, btn } from "@/components/ui";
 
-export const metadata = { title: "Alex" };
+export const metadata = { title: "Ask Alex" };
 
 export default async function NewChatPage({ searchParams }: { searchParams: Promise<Record<string, string | undefined>> }) {
   const sp = await searchParams;
@@ -19,7 +19,14 @@ export default async function NewChatPage({ searchParams }: { searchParams: Prom
   const status = alexStatus();
   return (
     <>
-      <div className="mb-2 flex justify-end">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-muted">
+          <strong className="font-medium text-ink-3">Ask Alex</strong> is the chat assistant in this app. To have orders processed and AWBs created, use{" "}
+          <Link href="/" className="font-medium text-link hover:underline">
+            Send to ALEX (OpenClaw)
+          </Link>{" "}
+          on the Orders page (Operations Manager and Lead).
+        </p>
         <Link href="/alex/briefs" className={btn.ghost}>
           <BookOpen className="size-4" strokeWidth={1.75} aria-hidden="true" /> Briefs, memory &amp; usage
         </Link>

@@ -84,7 +84,7 @@ export function planSplit(req: SplitRequest): SplitPlan {
     shopifyInstruction = "No approved split policy for this bundle. A Logistics Lead must approve before release; keep the Shopify line unfulfilled.";
   }
 
-  if (!["warehouse", "dispatch", "admin"].includes(req.actorRole)) errors.push("Only Warehouse, Dispatch or a Logistics Lead can record a split");
+  if (!["warehouse", "dispatch", "ops_manager", "admin"].includes(req.actorRole)) errors.push("Only Warehouse, Dispatch, an Operations Manager or a Logistics Lead can record a split");
 
   return { ok: errors.length === 0, errors, policyApplied, deferred, needsApproval, requiredDeclaredValue, shopifyInstruction };
 }

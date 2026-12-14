@@ -89,6 +89,26 @@ export function formatInZone(d: Date | null | undefined, tz: string = OPS_TZ, op
   return `${f.format(d)} ${tzLabel(tz)}`;
 }
 
+/**
+ * Plain relative time of day in GST for people: "today 16:00", "yesterday 16:00",
+ * "tomorrow 16:00", otherwise "Fri 11 Dec, 16:00". `dayOnly` drops the time ("Fri 11 Dec").
+ */
+export function relativeWhen(d: Date, now: Date, opts: { dayOnly?: boolean; tz?: string } = {}): string {
+  const tz = opts.tz ?? OPS_TZ;
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", { timeZone: tz, hourCycle: "h23", weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+      .formatToParts(d)
+      .map((x) => [x.type, x.value]),
+  );
+  const time = `${p.hour}:${p.minute}`;
+  const day = localDate(d, tz);
+  const today = localDate(now, tz);
+  const word = day === today ? "today" : day === addDays(today, -1) ? "yesterday" : day === addDays(today, 1) ? "tomorrow" : null;
+  if (word) return opts.dayOnly ? word : `${word} ${time}`;
+  const date = `${p.weekday} ${p.day} ${p.month}`;
+  return opts.dayOnly ? date : `${date}, ${time}`;
+}
+
 export function tzLabel(tz: string): string {
   if (tz === "Asia/Dubai" || tz === "Asia/Muscat") return "GST";
   if (tz === "Asia/Riyadh" || tz === "Asia/Kuwait" || tz === "Asia/Qatar" || tz === "Asia/Bahrain") return "AST";

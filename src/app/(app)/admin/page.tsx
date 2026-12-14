@@ -6,12 +6,13 @@ import { adminConfig, recentAudit, usersList } from "@/services/queries";
 import { formatInZone } from "@/domain/time";
 import * as act from "@/app/actions";
 import { ActionForm } from "@/components/action-form";
+import { appVersion } from "@/lib/version";
 import { Badge, Card, PageHeader, Time, btn, cx, input, label, tbl } from "@/components/ui";
 import type { Role } from "@/db/schema";
 
 export const metadata = { title: "Admin" };
 const summaryCls = "cursor-pointer text-sm font-medium text-link hover:underline";
-const ROLES: Role[] = ["warehouse", "dispatch", "customer_service", "admin"];
+const ROLES: Role[] = ["warehouse", "dispatch", "customer_service", "ops_manager", "admin"];
 
 export default async function AdminPage() {
   const { user, actor } = await requireActor();
@@ -23,7 +24,7 @@ export default async function AdminPage() {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Admin" subtitle="Users and store scope, agent tokens, carrier calendars, bundle component maps and the SKU catalog. Every change is audited." />
+      <PageHeader title="Admin" subtitle="Users and store scope, agent tokens, carrier calendars, bundle component maps and the SKU catalog. Every change is audited." actions={<span className="font-mono text-xs text-muted">App version {appVersion()}</span>} />
 
       <Card title="Users" flush>
         <div className="relative overflow-x-auto">
@@ -72,11 +73,11 @@ export default async function AdminPage() {
 
       {can(user.role, "admin.tokens") && (
         <Card title="Agent API tokens">
-          <p className="mb-3 text-xs text-muted">For OpenClaw or other agents calling <code className="rounded bg-chip px-1 py-0.5 font-mono text-[11.5px] text-ink-3">/api/agent/v1</code>. A token acts with its user’s role and stores, is read-only, and is shown once. Only its hash is stored.</p>
+          <p className="mb-3 text-xs text-muted">For OpenClaw or other agents calling <code className="rounded bg-chip px-1 py-0.5 font-mono text-[11.5px] text-ink-3">/api/agent/v1</code>. A token acts with its user’s role and stores and is shown once; only its hash is stored. Tokens are read-only, except a token with the <strong className="font-medium text-ink-3">process</strong> scope, which lets ALEX (OpenClaw) collect “Send to ALEX” requests and report results for its user’s stores.</p>
           <ul className={cx("divide-y divide-line-2 text-sm", cfg.tokens.length > 0 && "rounded-lg border border-line")}>
             {cfg.tokens.map(({ t, user: owner }) => (
               <li key={t.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-                <span className="min-w-0"><span className="font-medium text-ink">{t.label}</span> · <span className="text-xs text-muted">acts as {owner} · created <Time d={t.createdAt} /> · last used <Time d={t.lastUsedAt} /></span> {t.revokedAt && <Badge tone="red">revoked</Badge>}</span>
+                <span className="min-w-0"><span className="font-medium text-ink">{t.label}</span> · <span className="text-xs text-muted">acts as {owner} · created <Time d={t.createdAt} /> · last used <Time d={t.lastUsedAt} /></span> {(t.scopes ?? ["read"]).map((sc) => <Badge key={sc} tone={sc === "process" ? "violet" : "neutral"}>{sc === "process" ? "process (ALEX results)" : "read"}</Badge>)} {t.revokedAt && <Badge tone="red">revoked</Badge>}</span>
                 {!t.revokedAt && <ActionForm action={act.revokeTokenAction} submit="Revoke" submitClassName={btn.danger} confirm="Revoke this token? Agents using it stop working immediately."><input type="hidden" name="tokenId" value={t.id} /></ActionForm>}
               </li>
             ))}
@@ -84,6 +85,7 @@ export default async function AdminPage() {
           <ActionForm action={act.createTokenAction} submit="Create token" submitClassName={btn.primary} className="mt-4 flex flex-wrap items-end gap-3">
             <div className="min-w-0 space-y-1"><label className={label} htmlFor="tk-label">Label</label><input id="tk-label" name="label" required className={input} placeholder="OpenClaw – ops channel" /></div>
             <div className="min-w-0 space-y-1"><label className={label} htmlFor="tk-user">Acts as</label><select id="tk-user" name="userId" className={input}>{users.filter((u) => u.active).map((u) => <option key={u.id} value={u.id}>{u.name} · {ROLE_LABEL[u.role]}</option>)}</select></div>
+            <label className="flex basis-full items-start gap-2 text-sm text-ink-3"><input type="checkbox" name="scopeProcess" value="1" className="mt-0.5 size-4 accent-accent" /> <span>Allow ALEX to collect processing requests and report results (process scope). Use only for the “ALEX (OpenClaw)” user.</span></label>
           </ActionForm>
         </Card>
       )}

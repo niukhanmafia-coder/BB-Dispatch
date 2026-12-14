@@ -9,7 +9,8 @@ Baby Brezza Dispatch Control is a working application:
 - sign-in with four roles and store scope;
 - queue, order, washer, preorder, review, documents, carrier-health, weekly and Alex screens;
 - background worker;
-- read-only agent API and OpenClaw skill;
+- agent API (read-only, plus process-request results for process-scope tokens) and OpenClaw skill;
+- plain-language Orders dashboard, Needs action, Team performance and "Send to ALEX" (docs/OPS_DASHBOARD.md);
 - 77 automated tests;
 - a Docker image verified to migrate, serve and run the worker.
 
@@ -39,7 +40,8 @@ It has **not** been deployed and **no live credentials** have been used. The sta
 | SLA calendars | **Simulated** | SMSA SOP times encoded and versioned. **Saturday cutoff is assumed 13:00. Confirm it.** |
 | Documents | **Simulated** | Orders CSV, packing list and Kuwait invoice (KWD, HS codes, origin China). HS codes and SKUs in the catalogue are placeholders. |
 | Alex (AI) | **Simulated** | Deterministic answers and briefs work with no key. With `ANTHROPIC_API_KEY` set it uses the Claude API through the read-only tools. Not run against the live API in this build. |
-| Agent API + OpenClaw skill | **Simulated** | Hashed bearer tokens, store scope, rate limit, GET only. Tested in-process. |
+| Agent API + OpenClaw skill | **Simulated** | Hashed bearer tokens, store scope, rate limit, GET only except the process-scope result POST. Tested in-process. |
+| Send to ALEX (OpenClaw hook) | **Simulated** | Requests saved and audited; outbound `/hooks/agent` POST tested against a fake gateway only. No live OpenClaw gateway was called. |
 | Auth, RBAC, audit | **Simulated** | Enforced server-side; tested. |
 | Docker / CI | **Verified locally** | The image was built and run: migrations applied, `/api/ready` ready, worker synced and shut down cleanly. The CI workflow was not run on GitHub. |
 
@@ -70,6 +72,11 @@ All tests live in `tests/`; `npm test` runs the 77 of them.
 | Alex read-only, works without AI, minimal data, links resolve | `workflows › Alex …` (3 tests) |
 | Agent API auth and scope | `workflows › agent API` |
 | Worker scheduling, dedupe, backoff | `workflows › worker` |
+| Order stages, late rules (plain language) | `order-stage` |
+| Orders board: every stage in both stores, tile counts = rows, scope, search, no PII | `ops-board` |
+| Team performance KPIs and per-person table | `team-kpi` |
+| Send to ALEX: permissions, eligibility, never twice, 24 h expiry, hook shape, no PII, token never stored | `openclaw` |
+| ALEX result reporting via agent API (scopes, 400/403/404/409/413/415, idempotent) | `agent-process` |
 
 Screenshots of every screen, at desktop and phone width, are in `docs/screenshots/`. A smoke run over every page for three roles returned 200 with no browser errors and no horizontal overflow at phone width.
 

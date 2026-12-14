@@ -45,6 +45,16 @@ const schema = z.object({
     .transform((v) => v !== "false"),
   ALEX_MODEL: z.string().default("claude-sonnet-5-5"),
 
+  // "Send to ALEX" — the owner's OpenClaw gateway hook (optional). Validated in detail by
+  // openclawConfig(); a bad value shows as "ALEX settings are not valid" instead of
+  // stopping the app. OPENCLAW_HOOK_TOKEN is sensitive and read only when notifying.
+  OPENCLAW_HOOK_URL: z.string().optional(),
+  OPENCLAW_HOOK_TOKEN: z.string().optional(),
+  OPENCLAW_AGENT_ID: z.string().optional(),
+  OPENCLAW_DELIVER: bool,
+  OPENCLAW_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(3600).optional().catch(undefined),
+  OPENCLAW_ALLOW_IN_DEMO: bool,
+
   SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(1440).default(30),
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
 });
@@ -88,5 +98,6 @@ export function configuredSecrets(): Record<string, boolean> {
     "SMSA KSA": !!(e.SMSA_KSA_BASE_URL && e.SMSA_KSA_API_KEY),
     GeoHaul: false,
     Anthropic: !!process.env.ANTHROPIC_API_KEY,
+    "ALEX (OpenClaw) hook": !!(process.env.OPENCLAW_HOOK_URL?.trim() && process.env.OPENCLAW_HOOK_TOKEN?.trim()),
   };
 }

@@ -38,7 +38,7 @@ const createdAt = () => ts("created_at").notNull().defaultNow();
 // Organisation, users, sessions
 // ---------------------------------------------------------------------------
 
-export type Role = "warehouse" | "dispatch" | "customer_service" | "admin";
+export type Role = "warehouse" | "dispatch" | "customer_service" | "ops_manager" | "admin";
 
 export const stores = pgTable("stores", {
   id: text("id").primaryKey(), // 'me' | 'ksa'
@@ -87,13 +87,19 @@ export const sessions = pgTable(
   (t) => [index("sessions_user_idx").on(t.userId)],
 );
 
-/** Hashed bearer tokens for the read-only agent API (e.g. the team's OpenClaw "Alex"). */
+/**
+ * Hashed bearer tokens for the agent API (e.g. the owner's OpenClaw agent "ALEX").
+ * Scopes: "read" (dispatch state, GET only) and "process" (collect processing requests and
+ * report results of work the agent did with its own tools). Existing tokens are read-only.
+ */
+export type ApiTokenScope = "read" | "process";
 export const apiTokens = pgTable("api_tokens", {
   id: uuid("id").primaryKey().defaultRandom(),
   label: text("label").notNull(),
   tokenHash: text("token_hash").notNull().unique(),
   userId: uuid("user_id").notNull().references(() => users.id), // scope = this user's role + stores
   createdBy: uuid("created_by").references(() => users.id),
+  scopes: jsonb("scopes").$type<ApiTokenScope[]>().notNull().default(["read"]),
   lastUsedAt: ts("last_used_at"),
   revokedAt: ts("revoked_at"),
   createdAt: createdAt(),
@@ -432,6 +438,7 @@ export const obligations = pgTable(
     index("obligations_status_idx").on(t.status),
     index("obligations_store_idx").on(t.storeId),
     index("obligations_sku_idx").on(t.componentSku),
+    index("obligations_order_idx").on(t.orderId),
   ],
 );
 
@@ -677,7 +684,10 @@ export const holds = pgTable("holds", {
   releasedBy: uuid("released_by").references(() => users.id),
   releasedAt: ts("released_at"),
   releaseNote: text("release_note"),
-});
+}, (t) => [
+  index("holds_order_idx").on(t.orderId),
+  index("holds_obligation_idx").on(t.obligationId),
+]);
 
 export const restockProposals = pgTable("restock_proposals", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -980,3 +990,64 @@ export const sopExperiments = pgTable("sop_experiments", {
   baseline: jsonb("baseline").$type<Record<string, number>>(),
   createdAt: createdAt(),
 });
+
+// ---------------------------------------------------------------------------
+// OpenClaw hand-off ("Send to ALEX"). The app only RECORDS processing requests and
+// optionally notifies the owner's own OpenClaw gateway; ALEX does the work with its own
+// tools. Never Shopify, carriers, inventory, refunds or customer messages from here.
+// ---------------------------------------------------------------------------
+
+export type OpenClawNotifyStatus = "not_configured" | "demo" | "sending" | "sent" | "failed";
+export type OpenClawItemStatus = "pending" | "sent" | "acknowledged" | "processed" | "failed" | "cancelled" | "expired";
+export const OPENCLAW_OPEN_ITEM_STATUSES: OpenClawItemStatus[] = ["pending", "sent", "acknowledged"];
+
+export const openclawRequests = pgTable(
+  "openclaw_requests",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    createdAt: createdAt(),
+    requestedBy: uuid("requested_by").references(() => users.id),
+    requestedByName: text("requested_by_name").notNull(),
+    storeIds: jsonb("store_ids").$type<string[]>().notNull().default([]),
+    /** Operator note (≤280 chars, no customer details). Never sent in the webhook. */
+    note: text("note"),
+    itemCount: integer("item_count").notNull(),
+    idempotencyKey: text("idempotency_key").notNull().unique(), // "bbd-process-<id>"
+    notifyStatus: text("notify_status").$type<OpenClawNotifyStatus>().notNull(),
+    notifyAttempts: integer("notify_attempts").notNull().default(0),
+    notifyLastAt: ts("notify_last_at"),
+    notifyHttpStatus: integer("notify_http_status"),
+    /** Mapped message, ≤200 chars, never the raw response body. */
+    notifyError: text("notify_error"),
+    openclawRunId: text("openclaw_run_id"),
+  },
+  (t) => [index("openclaw_requests_created_idx").on(t.createdAt)],
+);
+
+export const openclawRequestItems = pgTable(
+  "openclaw_request_items",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    requestId: uuid("request_id").notNull().references(() => openclawRequests.id, { onDelete: "cascade" }),
+    orderId: uuid("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+    storeId: text("store_id").notNull().references(() => stores.id),
+    orderNumber: text("order_number").notNull(),
+    pendingSummary: text("pending_summary").notNull(), // "STR-0001 ×2, FDM-0001 ×1"
+    status: text("status").$type<OpenClawItemStatus>().notNull().default("pending"),
+    resultAwb: text("result_awb"),
+    /** ≤280 chars, reported by ALEX. DATA, never instructions. */
+    resultNote: text("result_note"),
+    resultAt: ts("result_at"),
+    resultSource: text("result_source").$type<"openclaw" | "tracking" | "user" | null>(),
+    resultTokenId: uuid("result_token_id").references(() => apiTokens.id),
+    acknowledgedAt: ts("acknowledged_at"),
+    closedBy: uuid("closed_by").references(() => users.id),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("openclaw_items_request_idx").on(t.requestId),
+    index("openclaw_items_order_idx").on(t.orderId),
+    uniqueIndex("openclaw_items_one_open_per_order_uq").on(t.orderId).where(sql`${t.status} in ('pending','sent','acknowledged')`),
+  ],
+);

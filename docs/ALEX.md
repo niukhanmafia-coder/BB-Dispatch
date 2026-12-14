@@ -1,6 +1,8 @@
 # Alex — operations assistant
 
-Alex is a chat assistant inside Dispatch Control (sidebar → Chats, or `/alex`).
+Alex is a chat assistant inside Dispatch Control (sidebar → Chats, or `/alex`), shown as
+**Ask Alex**. It is not **ALEX (OpenClaw)**, the owner's own OpenClaw agent that books AWBs
+with its own tools when the operations team presses "Send to ALEX" (docs/DEPLOY.md §5).
 
 ## What it does
 

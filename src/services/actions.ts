@@ -19,6 +19,7 @@ import { validateCalendarConfig } from "@/domain/calendar";
 import { ensureParcel, remapEvents } from "@/sync/writer";
 import { audit } from "./audit";
 import { requireCan, requireStore, ValidationError, type Actor } from "./actor";
+import { ROLE_LABEL } from "@/auth/rbac";
 
 const txt = (v: unknown, max = 500) => String(v ?? "").trim().slice(0, max);
 
@@ -554,7 +555,7 @@ export async function createUser(db: DB, actor: Actor, input: { email: string; n
   const email = txt(input.email, 200).toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new ValidationError("Valid email required");
   if (input.password.length < 12) throw new ValidationError("Password must be at least 12 characters");
-  if (!["warehouse", "dispatch", "customer_service", "admin"].includes(input.role)) throw new ValidationError("Unknown role");
+  if (!(Object.keys(ROLE_LABEL) as s.Role[]).includes(input.role)) throw new ValidationError("Unknown role");
   const hash = await bcrypt.hash(input.password, 11);
   return db.transaction(async (tx) => {
     const [u] = await tx.insert(s.users).values({ email, name: txt(input.name, 100), role: input.role, passwordHash: hash }).returning({ id: s.users.id });
@@ -567,6 +568,7 @@ export async function createUser(db: DB, actor: Actor, input: { email: string; n
 export async function updateUser(db: DB, actor: Actor, input: { userId: string; role?: s.Role; storeIds?: string[]; active?: boolean }) {
   requireCan(actor, "admin.users");
   if (input.userId === actor.id && (input.active === false || (input.role && input.role !== "admin"))) throw new ValidationError("You cannot deactivate or demote yourself");
+  if (input.role && !(Object.keys(ROLE_LABEL) as s.Role[]).includes(input.role)) throw new ValidationError("Unknown role");
   await db.transaction(async (tx) => {
     const [u] = await tx.select().from(s.users).where(eq(s.users.id, input.userId));
     if (!u) throw new ValidationError("User not found");
@@ -583,13 +585,22 @@ export async function updateUser(db: DB, actor: Actor, input: { userId: string; 
   });
 }
 
-/** Creates a read-only agent API token bound to a user's role and store scope. Shown once. */
-export async function createApiToken(db: DB, actor: Actor, input: { label: string; userId: string }) {
+/**
+ * Creates an agent API token bound to a user's role and store scope. Shown once.
+ * Scopes: "read" (default) and "process" (collect "Send to ALEX" requests and report
+ * results). Only an admin with admin.tokens can create either.
+ */
+export async function createApiToken(db: DB, actor: Actor, input: { label: string; userId: string; scopes?: s.ApiTokenScope[] }) {
   requireCan(actor, "admin.tokens");
+  const want = input.scopes?.length ? input.scopes : (["read"] as s.ApiTokenScope[]);
+  if (!want.every((x) => x === "read" || x === "process")) throw new ValidationError("Unknown token scope");
+  const scopes: s.ApiTokenScope[] = want.includes("process") ? ["read", "process"] : ["read"];
+  const [u] = await db.select({ id: s.users.id }).from(s.users).where(eq(s.users.id, input.userId));
+  if (!u) throw new ValidationError("User not found");
   const token = `bbd_${randomBytes(24).toString("base64url")}`;
-  const [row] = await db.insert(s.apiTokens).values({ label: txt(input.label, 100) || "agent", tokenHash: createHash("sha256").update(token).digest("hex"), userId: input.userId, createdBy: actor.id }).returning({ id: s.apiTokens.id });
-  await audit(db, { actorUserId: actor.id, actorLabel: actor.name, action: "create_api_token", entityType: "api_token", entityId: row.id, newValue: { label: input.label, userId: input.userId } });
-  return { id: row.id, token };
+  const [row] = await db.insert(s.apiTokens).values({ label: txt(input.label, 100) || "agent", tokenHash: createHash("sha256").update(token).digest("hex"), userId: input.userId, createdBy: actor.id, scopes }).returning({ id: s.apiTokens.id });
+  await audit(db, { actorUserId: actor.id, actorLabel: actor.name, action: "create_api_token", entityType: "api_token", entityId: row.id, newValue: { label: input.label, userId: input.userId, scopes } });
+  return { id: row.id, token, scopes };
 }
 
 export async function revokeApiToken(db: DB, actor: Actor, input: { tokenId: string }) {

@@ -49,3 +49,27 @@ Use the `tabular` class on numbers in tables.
    function. Server actions and permission checks stay exactly as they are.
 6. Mobile: nothing may overflow horizontally at 390px; tables scroll inside their wrapper.
 7. Print views (documents) keep their print rules and black-on-white output.
+
+## Plain-language layer (Orders, Needs action, Team performance)
+
+The logistics team's main pages (`/`, `/needs-action`, `/team`, plus the summary panel on
+`/orders/[id]`) speak in orders and stages, not obligations. Components live in
+`src/components/orders/`; the spec is `docs/OPS_DASHBOARD.md`.
+
+- **Stages** come only from `STAGE_META` (`src/domain/order-stage.ts`). Show them with
+  `StageBadge` (tone + lucide icon + words, never colour alone). Tiles, legend and trend bars
+  use the same tones via `TONE_DOT` / `TONE_SOFT`. The `teal` badge tone is a real teal so
+  "Out for delivery" is distinguishable from "On the way" (blue).
+- **Words to avoid** on these pages: obligation, handover, bucket, SLA, reconcile, allocation.
+  Say order, pickup, late, item, AWB. Explain terms with `<Help k="…" />` (texts in
+  `src/lib/glossary.ts`) next to column headers, KPI cards and the ALEX controls.
+- **Two Alexes.** "Ask Alex" is the in-app chat (`/alex`). "ALEX (OpenClaw)" is the owner's
+  order-processing agent; its buttons always read "Send to ALEX" and carry the `Send` / `Bot`
+  icons. Never merge the two in copy.
+- **Send to ALEX** is permission-aware: checkboxes and buttons render only for
+  `openclaw.send` (admin, Operations Manager); everyone else sees a one-line hint. The dialog
+  lists exactly which orders go, which are skipped and why, what ALEX receives (no customer
+  data) and whether ALEX is connected, demo or not connected yet.
+- **Store tags** on these pages use `StoreTag long` ("ME · UAE", "KSA · Saudi").
+- **Mobile:** the orders table switches to cards below `lg`; dialogs are native `<dialog>`
+  sized `min(640px, 100vw - 1.5rem)` with a scrolling body and a fixed footer.

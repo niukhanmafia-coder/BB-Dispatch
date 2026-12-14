@@ -4,12 +4,19 @@ import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import { getDb } from "@/db/client";
 import { assignableUsers, orderDetail } from "@/services/queries";
+import { orderSummary, requestNow } from "@/services/board";
+import { OrderSummaryPanel } from "@/components/orders/order-summary";
+import { OpenClawProvider } from "@/components/orders/send-to-openclaw";
 import * as act from "@/app/actions";
 import { ActionForm } from "@/components/action-form";
 import { Badge, Card, DueBadge, KV, PageHeader, SeverityBadge, StatusBadge, StoreTag, Time, btn, cx, input, label, link } from "@/components/ui";
 import { formatInZone } from "@/domain/time";
+import { publicTrackingUrl } from "@/lib/tracking-links";
+import { TrackLink } from "@/components/orders/what-to-do";
 
 export const metadata = { title: "Order detail" };
+/** "Send to ALEX" runs as a server action on this route. */
+export const maxDuration = 60;
 
 const H3 = "mt-5 text-[13px] font-semibold text-ink";
 const SUMMARY_LINK = "cursor-pointer text-xs font-medium text-link hover:underline";
@@ -32,13 +39,14 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
   const d = await orderDetail(db, actor, id);
   if (!d) notFound();
   const o = d.order;
-  const now = new Date();
-  const users = await assignableUsers(db, [o.storeId]);
+  const now = requestNow();
+  const [users, summary] = await Promise.all([assignableUsers(db, [o.storeId]), orderSummary(db, actor, id, now)]);
+  const canSend = can(user.role, "openclaw.send");
   const accounts = ["smsa-uae", "smsa-ksa", "geohaul-ksa"];
   const perm = (p: Parameters<typeof can>[1]) => can(user.role, p);
 
   return (
-    <>
+    <OpenClawProvider canSend={canSend} filters={{ store: "all" }}>
       <PageHeader
         title={`${o.storeId.toUpperCase()} ${o.orderNumber}`}
         subtitle={
@@ -48,8 +56,16 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
             {o.importedVia === "csv_import" && <Badge tone="amber">Imported from Orders CSV (limited fields)</Badge>}
           </span>
         }
-        actions={<Link href="/queue" className={btn.secondary}>← Queue</Link>}
+        actions={
+          <>
+            <Link href="/" className={btn.secondary}>← All orders</Link>
+            <Link href="/queue" className={btn.ghost}>Line-by-line queue</Link>
+          </>
+        }
       />
+
+      {summary && <OrderSummaryPanel s={summary} now={now} canSend={canSend} />}
+      <h2 className="mb-3 mt-2 font-display text-[24px] font-medium tracking-tight text-ink">Full details (advanced)</h2>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card title="Shopify (administrative record)">
@@ -94,7 +110,13 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
                 return (
                   <li key={p.id} className="rounded-lg border border-line p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono text-sm font-semibold text-ink">{p.awb}</span>
+                      <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="font-mono text-sm font-semibold text-ink">{p.awb}</span>
+                        {(() => {
+                          const tl = publicTrackingUrl({ carrier: p.carrier, storeId: o.storeId, awb: p.awb });
+                          return tl ? <TrackLink link={tl} awb={p.awb} className="text-xs" /> : null;
+                        })()}
+                      </span>
                       <span className="flex flex-wrap gap-1">
                         <Badge><span className="font-mono">{p.carrierAccountId}</span></Badge>
                         <Badge tone={p.handoverAt ? "green" : p.physicalState === "label_created" || p.physicalState === "booked" ? "amber" : "neutral"}>{p.handoverAt ? "Handed over" : p.physicalState.replace(/_/g, " ")}</Badge>
@@ -391,7 +413,7 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
           </ol>
         )}
       </Card>
-    </>
+    </OpenClawProvider>
   );
 }
 
