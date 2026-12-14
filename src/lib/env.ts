@@ -50,8 +50,13 @@ let cached: Env | null = null;
 
 export function env(): Env {
   if (cached) return cached;
-  // Treat blank values from a copied .env template as unset.
-  const raw: Record<string, string | undefined> = Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined && v !== ""));
+  // Trim stray spaces/tabs pasted into hosting dashboards, and treat blank values
+  // (e.g. from a copied .env template) as unset.
+  const raw: Record<string, string | undefined> = Object.fromEntries(
+    Object.entries(process.env)
+      .map(([k, v]) => [k, v?.trim()] as const)
+      .filter(([, v]) => v !== undefined && v !== ""),
+  );
   // Vercel's Supabase integration provides POSTGRES_URL (pooled) instead of DATABASE_URL.
   raw.DATABASE_URL ??= raw.POSTGRES_URL;
   // Embedded demo database (DEMO_EMBEDDED_DB=true, no URL): there is no URL to require.

@@ -77,7 +77,8 @@ export function carrierSourceFor(conn: Conn, demo?: DemoData | null): CarrierSou
   if (carrier === "geohaul") return new GeoHaulNotConnectedSource(conn.id, accountId);
   const e = env();
   const key = accountId === "smsa-ksa" ? "KSA" : "UAE";
-  const baseUrl = e[`SMSA_${key}_BASE_URL`];
+  // Tolerate a trailing slash in the configured base URL (paths are appended with "/api/...").
+  const baseUrl = e[`SMSA_${key}_BASE_URL`]?.replace(/\/+$/, "");
   const apiKey = e[`SMSA_${key}_API_KEY`];
   if (!baseUrl || !apiKey) return new UnconfiguredCarrierSource(conn.id, accountId, "smsa", `SMSA ${key} credentials are not configured on the server`);
   return new SmsaSource({ connectionId: conn.id, carrierAccountId: accountId, baseUrl, apiKey, endpointVerified: e.SMSA_ENDPOINT_VERIFIED, defaultTimezone: key === "KSA" ? "Asia/Riyadh" : "Asia/Dubai" });

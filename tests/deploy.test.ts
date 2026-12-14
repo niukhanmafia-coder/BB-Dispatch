@@ -3,7 +3,7 @@
  * exposes the public schema through its Data API; RLS with no policies blocks it), and
  * the cron endpoint refuses requests without the secret.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import { freshDb } from "./helpers";
 import { connectionOptions } from "@/db/client";
@@ -16,6 +16,28 @@ describe("deployment guards", () => {
     const list: Row[] = Array.isArray(res) ? res : res.rows;
     expect(list.length).toBeGreaterThan(40);
     expect(list.filter((r) => !r.rls).map((r) => r.name)).toEqual([]);
+  });
+
+  it("ignores stray whitespace pasted into dashboard settings", async () => {
+    const keys = ["SMSA_KSA_BASE_URL", "SMSA_KSA_API_KEY", "SMSA_UAE_BASE_URL"] as const;
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    process.env.SMSA_KSA_BASE_URL = "\thttps://ecomapis.smsaexpress.com ";
+    process.env.SMSA_KSA_API_KEY = " test-key\n";
+    process.env.SMSA_UAE_BASE_URL = "   ";
+    try {
+      vi.resetModules();
+      const { env } = await import("@/lib/env");
+      const e = env();
+      expect(e.SMSA_KSA_BASE_URL).toBe("https://ecomapis.smsaexpress.com");
+      expect(e.SMSA_KSA_API_KEY).toBe("test-key");
+      expect(e.SMSA_UAE_BASE_URL).toBeUndefined();
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+      vi.resetModules();
+    }
   });
 
   it("uses TLS and no prepared statements for hosted databases", () => {
