@@ -74,7 +74,20 @@ async function bootstrapLive(db: DB) {
   console.log("vercel-build: created the first Admin / Owner. Remove BOOTSTRAP_ADMIN_PASSWORD from Vercel after signing in.");
 }
 
+/** The database's own reason (e.g. wrong password, unknown tenant), never the URL or password. */
+function reason(e: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = e;
+  for (let i = 0; i < 4 && cur; i++) {
+    const x = cur as { message?: string; code?: string; cause?: unknown };
+    const msg = (x.message ?? String(cur)).replace(/postgres(ql)?:\/\/[^\s]+/gi, "<database-url>");
+    parts.push(x.code ? `${msg} [${x.code}]` : msg);
+    cur = x.cause;
+  }
+  return parts.join(" <- caused by: ");
+}
+
 main().catch((e) => {
-  console.error(`vercel-build failed: ${e instanceof Error ? e.message : String(e)}`);
+  console.error(`vercel-build failed: ${reason(e)}`);
   process.exit(1);
 });
