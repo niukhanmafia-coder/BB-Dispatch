@@ -1,4 +1,8 @@
-/** Demo mode flag (server only). Demo builds never bind live credentials. */
+/**
+ * Demo mode flag (server only). Demo builds never bind live credentials to connections; the
+ * one exception is the admin "Check live credentials" action, which a demo deployment
+ * refuses unless LIVE_CREDENTIAL_CHECK=true (see src/services/credential-check.ts).
+ */
 export function isDemoMode() {
   return process.env.DEMO_MODE === "true";
 }

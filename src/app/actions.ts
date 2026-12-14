@@ -14,6 +14,7 @@ import { ValidationError } from "@/services/actor";
 import * as A from "@/services/actions";
 import { importLedger, importManifest, importShopifyOrdersCsv, manifestRowsFromCsv } from "@/services/imports";
 import { retrySource } from "@/services/sync";
+import { checkLiveCredentials, type LiveCheckReport } from "@/services/credential-check";
 import { after } from "next/server";
 import { chatWithAlex, deleteConversation, generateBrief, type ChatReply } from "@/alex/alex";
 import { cancelAction, executeAction } from "@/alex/actions";
@@ -289,6 +290,30 @@ export async function retrySourceAction(_: ActionResult, fd: FormData) {
 }
 
 // ---------------------------------------------------------------- admin
+
+export type LiveCheckActionResult = { ok: boolean; message?: string; report?: LiveCheckReport } | null;
+
+/**
+ * Admin only: read-only calls with the server's saved Shopify/SMSA credentials, even in
+ * demo mode. Nothing is changed in Shopify or SMSA; the run is audited without secrets.
+ * Not exposed to Alex.
+ */
+export async function liveCredentialCheckAction(_: LiveCheckActionResult, _fd: FormData): Promise<LiveCheckActionResult> {
+  try {
+    const { actor } = await requireActor();
+    const report = await checkLiveCredentials(getDb(), actor);
+    const configured = report.results.filter((r) => r.configured);
+    const passed = configured.filter((r) => r.ok).length;
+    return { ok: report.allOk, message: configured.length ? `${passed} of ${configured.length} configured source(s) passed` : "No live credentials are configured", report };
+  } catch (e) {
+    if (e instanceof ValidationError) return { ok: false, message: e.message };
+    if (e instanceof ForbiddenError) return { ok: false, message: "Only an admin can check live credentials." };
+    if (e && typeof e === "object" && "digest" in e) throw e; // redirect() to /login
+    log.error("live credential check failed", { error: e instanceof Error ? e.name : "unknown" });
+    return { ok: false, message: "Something went wrong. The error was logged." };
+  }
+}
+
 
 export async function statusMappingAction(_: ActionResult, fd: FormData) {
   return run(async () => {

@@ -8,6 +8,7 @@
 import type * as s from "@/db/schema";
 import { env } from "@/lib/env";
 import type { CarrierSource, ShopifySource } from "./types";
+import type { FetchLike } from "./http";
 import { ShopifyGraphqlSource } from "./shopify/adapter";
 import { DEFAULT_NORMALIZE } from "./shopify/normalize";
 import { FixtureShopifySource } from "./shopify/fixture";
@@ -48,15 +49,19 @@ export class UnconfiguredCarrierSource implements CarrierSource {
   }
 }
 
-export function shopifySourceFor(conn: Conn, demo?: DemoData | null): ShopifySource {
-  const storeId = conn.storeId ?? "me";
+export interface LiveSourceOptions {
+  fetchImpl?: FetchLike;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * The live Shopify adapter for a store, built from server env alone (no connection row,
+ * no demo-mode check). Unconfigured when the domain or credentials are missing.
+ * Throws if the configured shop domain is not a *.myshopify.com host.
+ */
+export function liveShopifySource(storeId: string, opts: LiveSourceOptions = {}): ShopifySource {
   const e = env();
   const normalize = { ...DEFAULT_NORMALIZE, storeId, codApprovedTag: e.SHOPIFY_COD_APPROVED_TAG };
-  if (conn.mode === "demo") {
-    if (!demo) return new UnconfiguredShopifySource(storeId, "Demo dataset not loaded");
-    return new FixtureShopifySource(storeId, storeId === "ksa" ? demo.shopify.ksa : demo.shopify.me, normalize);
-  }
-  if (conn.mode !== "live") return new UnconfiguredShopifySource(storeId, "Connection disabled");
   const key = storeId === "ksa" ? "KSA" : "ME";
   const domain = e[`SHOPIFY_${key}_SHOP_DOMAIN`];
   const token = e[`SHOPIFY_${key}_ACCESS_TOKEN`];
@@ -64,7 +69,33 @@ export function shopifySourceFor(conn: Conn, demo?: DemoData | null): ShopifySou
   const clientId = e[`SHOPIFY_${key}_CLIENT_ID`] ?? e.SHOPIFY_CLIENT_ID;
   const clientSecret = e[`SHOPIFY_${key}_CLIENT_SECRET`] ?? e.SHOPIFY_CLIENT_SECRET;
   if (!domain || !(token || (clientId && clientSecret))) return new UnconfiguredShopifySource(storeId, `Shopify ${key} credentials are not configured on the server`);
-  return new ShopifyGraphqlSource({ storeId, shopDomain: domain, apiVersion: e.SHOPIFY_API_VERSION, accessToken: token, clientId, clientSecret, normalize });
+  return new ShopifyGraphqlSource({ storeId, shopDomain: domain, apiVersion: e.SHOPIFY_API_VERSION, accessToken: token, clientId, clientSecret, normalize, ...opts });
+}
+
+export function shopifySourceFor(conn: Conn, demo?: DemoData | null): ShopifySource {
+  const storeId = conn.storeId ?? "me";
+  const e = env();
+  if (conn.mode === "demo") {
+    if (!demo) return new UnconfiguredShopifySource(storeId, "Demo dataset not loaded");
+    const normalize = { ...DEFAULT_NORMALIZE, storeId, codApprovedTag: e.SHOPIFY_COD_APPROVED_TAG };
+    return new FixtureShopifySource(storeId, storeId === "ksa" ? demo.shopify.ksa : demo.shopify.me, normalize);
+  }
+  if (conn.mode !== "live") return new UnconfiguredShopifySource(storeId, "Connection disabled");
+  return liveShopifySource(storeId);
+}
+
+/**
+ * The live SMSA adapter for a carrier account ("smsa-uae" | "smsa-ksa"), built from server
+ * env alone (no connection row, no demo-mode check). Unconfigured when settings are missing.
+ */
+export function liveSmsaSource(connectionId: string, accountId: string, opts: LiveSourceOptions = {}): CarrierSource {
+  const e = env();
+  const key = accountId === "smsa-ksa" ? "KSA" : "UAE";
+  // Tolerate a trailing slash in the configured base URL (paths are appended with "/api/...").
+  const baseUrl = e[`SMSA_${key}_BASE_URL`]?.replace(/\/+$/, "");
+  const apiKey = e[`SMSA_${key}_API_KEY`];
+  if (!baseUrl || !apiKey) return new UnconfiguredCarrierSource(connectionId, accountId, "smsa", `SMSA ${key} credentials are not configured on the server`);
+  return new SmsaSource({ connectionId, carrierAccountId: accountId, baseUrl, apiKey, endpointVerified: e.SMSA_ENDPOINT_VERIFIED, defaultTimezone: key === "KSA" ? "Asia/Riyadh" : "Asia/Dubai", ...opts });
 }
 
 export function carrierSourceFor(conn: Conn, demo?: DemoData | null): CarrierSource {
@@ -76,11 +107,5 @@ export function carrierSourceFor(conn: Conn, demo?: DemoData | null): CarrierSou
   }
   if (conn.mode !== "live") return new UnconfiguredCarrierSource(conn.id, accountId, carrier, "Connection disabled");
   if (carrier === "geohaul") return new GeoHaulNotConnectedSource(conn.id, accountId);
-  const e = env();
-  const key = accountId === "smsa-ksa" ? "KSA" : "UAE";
-  // Tolerate a trailing slash in the configured base URL (paths are appended with "/api/...").
-  const baseUrl = e[`SMSA_${key}_BASE_URL`]?.replace(/\/+$/, "");
-  const apiKey = e[`SMSA_${key}_API_KEY`];
-  if (!baseUrl || !apiKey) return new UnconfiguredCarrierSource(conn.id, accountId, "smsa", `SMSA ${key} credentials are not configured on the server`);
-  return new SmsaSource({ connectionId: conn.id, carrierAccountId: accountId, baseUrl, apiKey, endpointVerified: e.SMSA_ENDPOINT_VERIFIED, defaultTimezone: key === "KSA" ? "Asia/Riyadh" : "Asia/Dubai" });
+  return liveSmsaSource(conn.id, accountId);
 }

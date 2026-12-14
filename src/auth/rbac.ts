@@ -35,6 +35,7 @@ export type Permission =
   | "admin.mappings"
   | "admin.components"
   | "admin.tokens"
+  | "admin.credentials"
   | "sop.approve"
   | "docs.download"
   | "alex.use"
@@ -44,7 +45,7 @@ const ALL: Permission[] = [
   "queue.view", "queue.assign", "evidence.packing", "evidence.handover.submit", "evidence.review", "evidence.closure.submit",
   "hold.place", "hold.confirm", "hold.release", "stock.notice", "restock.decide", "preorder.eta", "preorder.release",
   "split.record", "split.approve", "case.resolve", "case.assign", "sync.retry", "import.ledger", "import.manifest", "import.orders",
-  "admin.users", "admin.calendars", "admin.mappings", "admin.components", "admin.tokens", "sop.approve", "docs.download", "alex.use", "parcel.match",
+  "admin.users", "admin.calendars", "admin.mappings", "admin.components", "admin.tokens", "admin.credentials", "sop.approve", "docs.download", "alex.use", "parcel.match",
 ];
 
 export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {

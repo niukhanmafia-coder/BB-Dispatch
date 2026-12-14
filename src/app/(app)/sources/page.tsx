@@ -5,9 +5,14 @@ import { sourcesDetail } from "@/services/queries";
 import { formatInZone } from "@/domain/time";
 import * as act from "@/app/actions";
 import { ActionForm } from "@/components/action-form";
+import { LiveCredentialsPanel } from "@/components/live-credentials";
+import { liveCheckAvailability } from "@/services/credential-check";
 import { Badge, Card, Empty, FreshPill, PageHeader, Time, btn, cx, input, label, tbl } from "@/components/ui";
 
 export const metadata = { title: "Sources & carrier health" };
+// The admin "Check live credentials" action runs in this page's function (four parallel
+// checks, each capped at ~20 s).
+export const maxDuration = 60;
 
 const STATUSES = ["label_created", "picked_up", "in_transit", "out_for_delivery", "delivered", "delivery_failed", "returned", "exception", "notification", "unknown"];
 
@@ -26,6 +31,7 @@ export default async function SourcesPage() {
   const { user } = await requireActor();
   const d = await sourcesDetail(getDb());
   const perm = (p: Parameters<typeof can>[1]) => can(user.role, p);
+  const liveGate = liveCheckAvailability();
 
   return (
     <div className="space-y-6">
@@ -56,6 +62,12 @@ export default async function SourcesPage() {
         </div>
         <p className="border-t border-line-2 px-5 py-3 text-xs text-muted">“Not connected” means no credentials are configured on the server. Credentials live only in server environment variables — never in this UI.</p>
       </Card>
+
+      {perm("admin.credentials") && (
+        <Card title="Live credentials" flush>
+          <LiveCredentialsPanel action={act.liveCredentialCheckAction} unavailable={liveGate.allowed ? undefined : liveGate.reason} />
+        </Card>
+      )}
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
         <Card title="Carrier health (master AWBs)" flush>

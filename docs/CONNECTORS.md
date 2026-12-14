@@ -24,6 +24,7 @@ Adapters only read; none of them calls a write endpoint. When a source is missin
 - A run that fails or stops part-way keeps what it already wrote but **does not advance the watermark**, so the next run picks up the same window.
 - Records that fail schema validation are rejected and counted. The run is marked `partial` and coverage incomplete.
 - Every run is recorded in `sync_runs` and shown under **Carrier health & sources**. Lead/Admin can retry a source from there.
+- To test the saved Shopify/SMSA credentials without syncing (also in demo mode), an admin uses **Sources → Live credentials → Check live credentials**; see docs/DEPLOY.md, "Check live credentials".
 
 ---
 

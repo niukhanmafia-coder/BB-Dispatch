@@ -118,7 +118,7 @@ Copy `.env.example` to `.env`. Secrets are read only on the server: they are nev
 | Group | Variables | Notes |
 |---|---|---|
 | Core | `DATABASE_URL`, `DB_POOL_MAX`, `APP_BASE_URL`, `LOG_LEVEL`, `INSECURE_COOKIES` | Leave `INSECURE_COOKIES=false` in production |
-| Demo | `DEMO_MODE`, `DEMO_PASSWORD`, `ALLOW_DEMO_IN_PRODUCTION` | Demo is refused under `NODE_ENV=production` unless explicitly allowed |
+| Demo | `DEMO_MODE`, `DEMO_PASSWORD`, `ALLOW_DEMO_IN_PRODUCTION`, `LIVE_CREDENTIAL_CHECK` | Demo is refused under `NODE_ENV=production` unless explicitly allowed |
 | First admin | `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | Used once by `db:seed -- --live` |
 | Shopify | `SHOPIFY_API_VERSION`, `SHOPIFY_{ME,KSA}_SHOP_DOMAIN` plus **either** `_ACCESS_TOKEN` **or** `_CLIENT_ID` + `_CLIENT_SECRET`; `SHOPIFY_COD_APPROVED_TAG` | Scopes: `read_orders`, `read_all_orders`, `read_products` |
 | SMSA | `SMSA_{UAE,KSA}_BASE_URL`, `SMSA_{UAE,KSA}_API_KEY`, `SMSA_ENDPOINT_VERIFIED` | Coverage stays incomplete until the endpoint and scan codes are verified |

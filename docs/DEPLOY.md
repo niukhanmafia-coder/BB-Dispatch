@@ -55,10 +55,51 @@ first request on a cold instance waits a few seconds for this.
 - Demo accounts use `DEMO_PASSWORD`. If it is unset they use the password published in the
   README, so anyone with the URL who has read the README can sign in (a warning is logged).
   Set `DEMO_PASSWORD` to keep the preview private.
+- Demo data is synthetic, but the server's real Shopify/SMSA credentials can be exercised
+  by **Check live credentials** (below) once you opt in with `LIVE_CREDENTIAL_CHECK=true`.
+  Without that flag a demo deployment never calls Shopify or SMSA.
 - It only applies inside the web server and only while none of `DATABASE_URL`,
   `POSTGRES_URL`, `DIRECT_URL` or `POSTGRES_URL_NON_POOLING` is set; a real database always
   wins (a warning is logged). The build and the worker never create the embedded database.
 - Remove `DEMO_EMBEDDED_DB` once `DATABASE_URL` is set.
+
+## Check live credentials
+
+Sources → **Live credentials** → **Check live credentials** (admin only) proves the Shopify
+and SMSA credentials saved in Vercel work, even while the app runs on demo data (demo
+connections never use them). It builds the live adapters straight from the environment and
+makes only the read-only calls their connection checks use, in parallel, each capped at
+about 20 seconds:
+
+- Shopify ME / KSA: `POST https://{shop}/admin/oauth/access_token` (client-credentials
+  grant; skipped when a static `SHOPIFY_{ME,KSA}_ACCESS_TOKEN` is set) and the Admin
+  GraphQL identity query (shop name, domain, currency, timezone, granted scopes).
+- SMSA UAE / KSA: `GET {base}/api/track/statuslookup` (status-code catalogue).
+- GeoHaul: no API yet, reported as not configured; no call.
+
+Each source gets Pass, Pass · limited (for example `read_all_orders` not granted, so only
+~60 days of orders are readable), Fail with plain-English guidance (app not installed on
+the store or store outside the app's organization, wrong client secret, IP allowlist,
+SMSA key for the wrong environment, …), or Not configured with the missing setting names.
+Nothing is changed in Shopify or SMSA. Results, the audit entry (`live_credential_check`)
+and the one log line per source (`"msg":"live_credential_check"` in Vercel runtime logs)
+never contain secrets, tokens or response bodies. Redirects are not followed (reported as a
+failure), so credentials are only ever sent to the configured store or SMSA address. One run
+per 30 seconds per server instance. Alex cannot run it.
+
+**On a demo deployment** (`DEMO_MODE=true`) the demo accounts are shared, so the check is
+off by default and the card says what to set. To run it:
+
+1. Set `LIVE_CREDENTIAL_CHECK=true`. On an embedded demo (`DEMO_EMBEDDED_DB=true`) also set
+   a private `DEMO_PASSWORD` of 12+ characters; without it the demo admin
+   (`lead@demo.local`) uses the password published in the README and the check stays off.
+2. Redeploy, sign in as the demo admin, run the check.
+3. Remove `LIVE_CREDENTIAL_CHECK` and redeploy. While it is set, anyone who can sign in as
+   the demo admin can make these read-only calls and see the store names, scopes and
+   whether each key works (never the secrets). On an embedded demo the audit entry is lost
+   on a cold start; the Vercel log line remains.
+
+Outside demo mode only admins can run it and no flag is needed.
 
 ## 3. Scheduled work
 
