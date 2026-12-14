@@ -26,9 +26,12 @@ Owner. Every connect, failure, disconnect, store added and store changed is in t
    - **Release a version** (Versions → New version, or `shopify app deploy`). Changes do
      nothing until a version is released.
 2. **Vercel → Project → Settings → Environment Variables (Production):**
-   - `TOKEN_ENCRYPTION_KEY` — run `openssl rand -base64 32` on your computer and paste the
-     output. Mark it Sensitive. Keep a copy in your password manager: without it the saved
-     tokens cannot be read and every store must be reconnected.
+   - `TOKEN_ENCRYPTION_KEY` (optional) — run `openssl rand -base64 32` on your computer and
+     paste the output. Mark it Sensitive and keep a copy in your password manager. Without it,
+     the app derives the encryption key from `SHOPIFY_CLIENT_SECRET` (HKDF-SHA256), so tokens
+     are still encrypted; but if the client secret is ever rotated in the Dev Dashboard, each
+     store must be reconnected. A set but invalid value disables Connect store (it never falls
+     back silently).
    - `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET` — from the app's Settings page.
    - `APP_BASE_URL` = `https://bb-dispatch.vercel.app` (the redirect address is built from
      it; `SHOPIFY_OAUTH_REDIRECT_URI` overrides it if ever needed).
@@ -121,7 +124,8 @@ same order. The ME and KSA environment variables keep working exactly as before.
 - The code is exchanged once with `expiring=1` (expiring offline tokens), without following
   redirects and with a 10-second limit.
 - Tokens are encrypted with AES-256-GCM (random 12-byte IV, bound to the store and shop
-  address) using `TOKEN_ENCRYPTION_KEY`. They never appear in logs, audit entries, error
+  address) using `TOKEN_ENCRYPTION_KEY`, or without it a key derived from
+  `SHOPIFY_CLIENT_SECRET` (recorded as key version 0). They never appear in logs, audit entries, error
   messages, the page or any URL.
 - Refreshes are locked per store in the database so two servers never use the same refresh
   token twice; the new pair is saved before it is used. A refresh that times out is retried
@@ -135,3 +139,7 @@ same order. The ME and KSA environment variables keep working exactly as before.
 2. Each store's token is re-encrypted with the new key at its next refresh (usually within an hour while the store syncs),
    or press **Reconnect** for each store.
 3. Remove `TOKEN_ENCRYPTION_KEY_PREVIOUS` and redeploy.
+
+Moving from the derived key to your own key: just set `TOKEN_ENCRYPTION_KEY` and redeploy.
+Rows sealed with the derived key (version 0) keep opening while `SHOPIFY_CLIENT_SECRET` stays
+the same, and are re-sealed with the new key at their next refresh.

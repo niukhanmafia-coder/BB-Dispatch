@@ -136,12 +136,9 @@ export function ShopifyStoresCard({
                 In the Shopify Dev Dashboard (<a href="https://dev.shopify.com/dashboard" target="_blank" rel="noopener noreferrer" className="text-link hover:underline">dev.shopify.com/dashboard</a>), open the app <strong>Dispatch Control</strong> → Versions → create a version with App URL <code className="font-mono">{appUrl ?? "https://bb-dispatch.vercel.app"}</code> and Allowed redirection URL <code className="break-all font-mono">{redirectUri ?? "https://bb-dispatch.vercel.app/api/shopify/callback"}</code>.
               </li>
               <li>Turn off “Embed app in Shopify admin”, keep the scopes read_orders, read_all_orders and the fulfillment-order scopes, then release the version.</li>
-              <li>
-                In Vercel → Settings → Environment Variables (Production), add <code className="font-mono">TOKEN_ENCRYPTION_KEY</code>: create it with <code className="font-mono">openssl rand -base64 32</code>, paste it once and keep a copy in your password manager. Redeploy.
-              </li>
               <li>Press Connect store next to each store and approve the app on Shopify. You come back here when it is done.</li>
             </ol>
-            <p className="mt-2 text-xs text-muted">Details: docs/SHOPIFY_CONNECT.md. Shopify tokens are stored encrypted and never shown.</p>
+            <p className="mt-2 text-xs text-muted">Details: docs/SHOPIFY_CONNECT.md. Shopify tokens are stored encrypted (with TOKEN_ENCRYPTION_KEY if set, otherwise with a key derived from the app’s client secret) and never shown.</p>
           </details>
           <details>
             <summary className={summaryCls}>Add a store</summary>

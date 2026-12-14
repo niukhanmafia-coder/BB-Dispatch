@@ -32,8 +32,9 @@ const schema = z.object({
   SHOPIFY_KSA_CLIENT_SECRET: z.string().optional(),
   SHOPIFY_COD_APPROVED_TAG: z.string().default("cod-approved"),
   // "Connect store" (OAuth authorization code grant, docs/SHOPIFY_CONNECT.md). Tokens are
-  // stored encrypted with TOKEN_ENCRYPTION_KEY (32 random bytes, base64; checked by
-  // tokenKeyStatus() in src/lib/crypto.ts — a bad value only disables "Connect store").
+  // stored encrypted with TOKEN_ENCRYPTION_KEY (32 random bytes, base64; optional: without it
+  // the key is derived from SHOPIFY_CLIENT_SECRET). Checked by tokenKeyStatus() in
+  // src/lib/crypto.ts; a bad value only disables "Connect store".
   // Never logged, never sent to the browser.
   TOKEN_ENCRYPTION_KEY: z.string().optional(),
   TOKEN_ENCRYPTION_KEY_PREVIOUS: z.string().optional(),
@@ -166,7 +167,7 @@ export function configuredSecrets(): Record<string, boolean> {
     "Shopify ME": !!(e.SHOPIFY_ME_SHOP_DOMAIN && (e.SHOPIFY_ME_ACCESS_TOKEN || ((e.SHOPIFY_ME_CLIENT_ID ?? e.SHOPIFY_CLIENT_ID) && (e.SHOPIFY_ME_CLIENT_SECRET ?? e.SHOPIFY_CLIENT_SECRET)))),
     "Shopify KSA": !!(e.SHOPIFY_KSA_SHOP_DOMAIN && (e.SHOPIFY_KSA_ACCESS_TOKEN || ((e.SHOPIFY_KSA_CLIENT_ID ?? e.SHOPIFY_CLIENT_ID) && (e.SHOPIFY_KSA_CLIENT_SECRET ?? e.SHOPIFY_CLIENT_SECRET)))),
     "SMSA UAE": !!(e.SMSA_UAE_BASE_URL && e.SMSA_UAE_API_KEY),
-    "Shopify token encryption key": !!e.TOKEN_ENCRYPTION_KEY,
+    "Shopify token encryption": !!(e.TOKEN_ENCRYPTION_KEY || e.SHOPIFY_CLIENT_SECRET),
     "SMSA KSA": !!(e.SMSA_KSA_BASE_URL && e.SMSA_KSA_API_KEY),
     GeoHaul: false,
     Anthropic: !!process.env.ANTHROPIC_API_KEY,

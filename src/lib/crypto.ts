@@ -2,6 +2,11 @@
  * Encryption at rest for Shopify tokens (AES-256-GCM, Node crypto only).
  *
  * Key: TOKEN_ENCRYPTION_KEY = 32 random bytes, base64 (generate with `openssl rand -base64 32`).
+ * Without it, the key is derived from SHOPIFY_CLIENT_SECRET (HKDF-SHA256) and recorded as key
+ * version 0, so "Connect store" works with no extra setting. Rows sealed that way stay readable
+ * after TOKEN_ENCRYPTION_KEY is added later (they are re-sealed with it on their next refresh).
+ * If the app's client secret is rotated in the Shopify Dev Dashboard, those rows no longer open:
+ * the page then asks the Admin to press Reconnect.
  * Rotation: set the new key in TOKEN_ENCRYPTION_KEY, raise TOKEN_ENCRYPTION_KEY_VERSION by one
  * and move the old key to TOKEN_ENCRYPTION_KEY_PREVIOUS; rows sealed with the old key still
  * open (their key_version is one lower) and are re-sealed with the new key on their next
@@ -11,7 +16,7 @@
  * it to the store, the shop domain and the token kind, so a ciphertext copied to another row
  * or column does not open. Values are never logged; errors never contain them.
  */
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 
 const PREFIX = "v1";
 
@@ -30,8 +35,22 @@ function decodeKey(raw: string | undefined): Buffer | null {
   return buf.length === 32 ? buf : null;
 }
 
-/** Current key version (TOKEN_ENCRYPTION_KEY_VERSION, default 1). */
+/** Key version recorded for values sealed with the key derived from SHOPIFY_CLIENT_SECRET. */
+export const DERIVED_KEY_VERSION = 0;
+
+/** A 32-byte key derived from the Shopify app's client secret, or null when it is not set. */
+function derivedKey(): Buffer | null {
+  const secret = process.env.SHOPIFY_CLIENT_SECRET?.trim();
+  if (!secret) return null;
+  return Buffer.from(hkdfSync("sha256", Buffer.from(secret, "utf8"), Buffer.from("bb-dispatch", "utf8"), Buffer.from("shopify-token-encryption v1", "utf8"), 32));
+}
+
+/** Whether TOKEN_ENCRYPTION_KEY is present at all (a bad value is still "present": never fall back silently). */
+const explicitKeySet = () => !!process.env.TOKEN_ENCRYPTION_KEY?.trim();
+
+/** Current key version: TOKEN_ENCRYPTION_KEY_VERSION (default 1), or 0 when the key is derived from SHOPIFY_CLIENT_SECRET. */
 export function tokenKeyVersion(): number {
+  if (!explicitKeySet()) return DERIVED_KEY_VERSION;
   const n = Number(process.env.TOKEN_ENCRYPTION_KEY_VERSION?.trim() || "1");
   return Number.isInteger(n) && n >= 1 && n <= 1000 ? n : 1;
 }
@@ -42,12 +61,20 @@ export function tokenKeyVersion(): number {
  */
 export function tokenKeyStatus(): { ok: true } | { ok: false; reason: string } {
   const raw = process.env.TOKEN_ENCRYPTION_KEY?.trim();
-  if (!raw) return { ok: false, reason: "TOKEN_ENCRYPTION_KEY is not set on the server. Create one with `openssl rand -base64 32`, add it in Vercel → Settings → Environment Variables (Production), and redeploy." };
-  if (!decodeKey(raw)) return { ok: false, reason: "TOKEN_ENCRYPTION_KEY is not valid: it must be 32 random bytes written as base64 (create one with `openssl rand -base64 32`)." };
+  if (!raw) {
+    if (derivedKey()) return { ok: true };
+    return { ok: false, reason: "SHOPIFY_CLIENT_SECRET is not set on the server, so saved Shopify connections cannot be encrypted. Add the Dispatch Control app's client secret in Vercel (or set TOKEN_ENCRYPTION_KEY, created with `openssl rand -base64 32`) and redeploy." };
+  }
+  if (!decodeKey(raw)) return { ok: false, reason: "TOKEN_ENCRYPTION_KEY is not valid: it must be 32 random bytes written as base64 (create one with `openssl rand -base64 32`), or remove it from Production to use the key derived from the Shopify client secret." };
   return { ok: true };
 }
 
 function keyFor(version: number): Buffer {
+  if (version === DERIVED_KEY_VERSION) {
+    const k = derivedKey();
+    if (k) return k;
+    throw new TokenKeyError("This value was sealed with the key derived from SHOPIFY_CLIENT_SECRET, which is not set.");
+  }
   const current = tokenKeyVersion();
   if (version === current) {
     const k = decodeKey(process.env.TOKEN_ENCRYPTION_KEY);

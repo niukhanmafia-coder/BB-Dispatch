@@ -366,13 +366,59 @@ describe("Connect store", () => {
     await expect(addStore(db, lead, { id: "uk", name: "UK", shopDomain: "bb-uk.myshopify.com", currency: "GBP", timezone: "Europe/London", country: "GB", warehouseId: "dxb", carrierAccountId: "smsa-uae" })).rejects.toThrow(/turned off in the demo/);
   });
 
-  it("explains a missing key or client plainly and refuses to start", async () => {
+  it("works without TOKEN_ENCRYPTION_KEY: the key comes from the client secret (version 0), still encrypted, and keeps opening after a real key is added", async () => {
+    const { db, lead } = await setup();
+    delete process.env.TOKEN_ENCRYPTION_KEY;
+    const { shopifyConnectAvailability, completeShopifyConnect } = await import("@/services/shopify-connect");
+    expect(shopifyConnectAvailability("me")).toEqual({ allowed: true });
+    const { fetchImpl } = recorder(() => json(200, tokenBody(ACCESS_1, REFRESH_1)));
+    const st = await started(db, lead);
+    await completeShopifyConnect(db, lead, st.params, st.state, { fetchImpl, now: () => T0 + 30_000 });
+
+    const [cred] = await db.select().from(s.shopifyCredentials).where(eq(s.shopifyCredentials.storeId, "me"));
+    expect(cred).toMatchObject({ status: "connected", keyVersion: 0 });
+    expect(cred.accessTokenEnc!.startsWith("v1:")).toBe(true);
+    for (const secret of SECRETS) expect(JSON.stringify(cred)).not.toContain(secret);
+    const c = await import("@/lib/crypto");
+    expect(c.decryptSecret(cred.accessTokenEnc!, c.tokenAad("me", SHOP, "access"), 0)).toBe(ACCESS_1);
+
+    const { OAuthTokenProvider } = await import("@/adapters/shopify/token-provider");
+    const none = recorder(() => { throw new Error("no call expected"); });
+    const mk = () => new OAuthTokenProvider(db, "me", SHOP, { clientId: CLIENT_ID, clientSecret: process.env.SHOPIFY_CLIENT_SECRET!, fetchImpl: none.fetchImpl, now: () => T0 + 60_000 });
+    expect((await mk().getToken()).token).toBe(ACCESS_1);
+
+    // Adding TOKEN_ENCRYPTION_KEY later: version-0 rows still open; new values use version 1.
+    process.env.TOKEN_ENCRYPTION_KEY = randomBytes(32).toString("base64");
+    expect((await mk().getToken()).token).toBe(ACCESS_1);
+    expect(c.encryptSecret("x", "aad").keyVersion).toBe(1);
+
+    // The client secret changed in the Dev Dashboard: the row no longer opens; the message asks for Reconnect.
+    delete process.env.TOKEN_ENCRYPTION_KEY;
+    process.env.SHOPIFY_CLIENT_SECRET = "shpss_ROTATED_SECRET_0000";
+    expect(() => c.decryptSecret(cred.accessTokenEnc!, c.tokenAad("me", SHOP, "access"), 0)).toThrow(c.TokenKeyError);
+    await expect(mk().getToken()).rejects.toThrow(/Reconnect/);
+    expect(none.calls).toHaveLength(0);
+  });
+
+  it("explains a missing client secret or a bad key plainly and refuses to start", async () => {
     const { db, lead } = await setup();
     const { shopifyConnectAvailability, startShopifyConnect } = await import("@/services/shopify-connect");
-    delete process.env.TOKEN_ENCRYPTION_KEY;
-    const r = shopifyConnectAvailability("me");
+    // A bad TOKEN_ENCRYPTION_KEY never falls back silently to the derived key.
+    process.env.TOKEN_ENCRYPTION_KEY = "not-a-valid-key";
+    let r = shopifyConnectAvailability("me");
     expect(r.allowed).toBe(false);
-    if (!r.allowed) expect(r.reason).toMatch(/TOKEN_ENCRYPTION_KEY.*openssl rand -base64 32/);
+    if (!r.allowed) {
+      expect(r.reason).toMatch(/TOKEN_ENCRYPTION_KEY is not valid.*openssl rand -base64 32/);
+      expect(r.reason).not.toContain("not-a-valid-key");
+    }
+    await expect(startShopifyConnect(db, lead, "me", { now: () => T0 })).rejects.toMatchObject({ code: "unavailable" });
+
+    // No key and no client secret: refused, naming the setting.
+    delete process.env.TOKEN_ENCRYPTION_KEY;
+    delete process.env.SHOPIFY_CLIENT_SECRET;
+    r = shopifyConnectAvailability("me");
+    expect(r.allowed).toBe(false);
+    if (!r.allowed) expect(r.reason).toMatch(/SHOPIFY_CLIENT_SECRET/);
     await expect(startShopifyConnect(db, lead, "me", { now: () => T0 })).rejects.toMatchObject({ code: "unavailable" });
   });
 

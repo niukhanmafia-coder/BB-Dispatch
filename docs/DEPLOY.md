@@ -34,7 +34,7 @@ plan and Vercel cannot reach it.
 | `ALEX_MONTHLY_BUDGET_USD` / `ALEX_DAILY_BUDGET_USD` / `ALEX_USER_DAILY_BUDGET_USD` | `80` / `8` / `3` | already set |
 | `TDAI_MEMORY_URL`, `TDAI_API_KEY` | Memory Core URL and key | optional, see docs/ALEX.md |
 | `APP_BASE_URL` | `https://bb-dispatch.vercel.app` | links in briefs and in messages to ALEX (OpenClaw) |
-| `TOKEN_ENCRYPTION_KEY` | output of `openssl rand -base64 32` | **secret** — mark Sensitive; Production only. Encrypts the Shopify tokens saved by **Connect store** (docs/SHOPIFY_CONNECT.md). Without it Connect store is disabled. Never change it without the rotation steps in that doc |
+| `TOKEN_ENCRYPTION_KEY` | output of `openssl rand -base64 32` | **secret** — mark Sensitive; Production only. Encrypts the Shopify tokens saved by **Connect store** (docs/SHOPIFY_CONNECT.md). Optional: without it the key is derived from `SHOPIFY_CLIENT_SECRET` (reconnect the stores if that secret is ever rotated). Never change it without the rotation steps in that doc |
 | `SHOPIFY_CLIENT_ID` / `SHOPIFY_CLIENT_SECRET` | the Dev Dashboard app's client ID and secret | secret is **secret**; needed for Connect store (and for the client-credentials fallback) |
 | `SHOPIFY_OAUTH_REDIRECT_URI` | default `APP_BASE_URL` + `/api/shopify/callback` | optional; must equal the app's Allowed redirection URL |
 | `OPENCLAW_HOOK_URL` | `https://<your-gateway>` or `https://<your-gateway>/hooks/agent` | optional; see §5. https only, no query string; a bare gateway address gets `/hooks/agent` added |
@@ -194,7 +194,7 @@ Set `DEMO_MODE=false`, remove `ALLOW_DEMO_IN_PRODUCTION`, use a fresh database, 
 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` and run `npm run db:seed -- --live`
 once (the Vercel build does this on an empty live database), then add the read-only
 Shopify and carrier credentials (see docs/CONNECTORS.md) — or, for Shopify, set
-`TOKEN_ENCRYPTION_KEY` and `SHOPIFY_CLIENT_ID` / `SHOPIFY_CLIENT_SECRET` and press
+`SHOPIFY_CLIENT_ID` / `SHOPIFY_CLIENT_SECRET` (and optionally `TOKEN_ENCRYPTION_KEY`) and press
 **Connect store** for each store on the Sources page (docs/SHOPIFY_CONNECT.md; the Admin /
 Owner can add more stores there later). Then, in this order:
 

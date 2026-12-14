@@ -298,5 +298,5 @@ function keyFailure(): RefreshResult {
 }
 
 function keyError() {
-  return new SourceHttpError("The server cannot open the saved Shopify connection (TOKEN_ENCRYPTION_KEY is missing or was changed). Restore the key, or press Reconnect on Carriers & sources.", null, false);
+  return new SourceHttpError("The server cannot open the saved Shopify connection (TOKEN_ENCRYPTION_KEY is missing or was changed, or the Shopify client secret was changed). Restore the key, or press Reconnect on Carriers & sources.", null, false);
 }
