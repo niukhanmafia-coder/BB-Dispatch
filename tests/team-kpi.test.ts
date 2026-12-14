@@ -50,9 +50,10 @@ describe("team performance on the demo", () => {
     const lead = await actorFor(db, "lead@demo.local");
     const t = await teamPerformance(db, lead, { store: "all", period: "14d" }, ANCHOR);
     for (const k of ["received", "processed", "shipped", "delivered"] as const) {
-      expect(t[k].me, `ME ${k}`).toBeGreaterThan(0);
-      expect(t[k].ksa, `KSA ${k}`).toBeGreaterThan(0);
-      expect(t[k].all).toBe(t[k].me + t[k].ksa);
+      expect(t[k].byStore.me, `ME ${k}`).toBeGreaterThan(0);
+      expect(t[k].byStore.ksa, `KSA ${k}`).toBeGreaterThan(0);
+      expect(Object.keys(t[k].byStore).sort()).toEqual(["ksa", "me"]);
+      expect(t[k].all).toBe(t[k].byStore.me + t[k].byStore.ksa);
     }
     expect(t.timeToProcess.n).toBeGreaterThan(0);
     expect(t.timeToProcess.avgMs).toBeGreaterThan(0);
@@ -74,8 +75,8 @@ describe("team performance on the demo", () => {
     const lead = await actorFor(db, "lead@demo.local");
     const all = await teamPerformance(db, lead, { store: "all", period: "14d" }, ANCHOR);
     const ksa = await teamPerformance(db, lead, { store: "ksa", period: "14d" }, ANCHOR);
-    expect(ksa.received.all).toBe(all.received.ksa);
-    expect(ksa.received.me).toBe(0);
+    expect(ksa.received.all).toBe(all.received.byStore.ksa);
+    expect(ksa.received.byStore.me ?? 0).toBe(0);
   });
 
   it("the people table names the packers, Priya and ALEX (OpenClaw)", async () => {
@@ -106,7 +107,7 @@ describe("team performance on the demo", () => {
   it("a one-store user only gets that store", async () => {
     const omar = await actorFor(db, "warehouse.me@demo.local");
     const t = await teamPerformance(db, omar, { store: "all", period: "14d" }, ANCHOR);
-    expect(t.received.ksa).toBe(0);
-    expect(t.received.me).toBeGreaterThan(0);
+    expect(t.received.byStore.ksa ?? 0).toBe(0);
+    expect(t.received.byStore.me).toBeGreaterThan(0);
   });
 });

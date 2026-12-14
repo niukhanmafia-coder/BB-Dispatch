@@ -5,13 +5,17 @@
  * street addresses, payment details or consignee ID values — only operational fields.
  * The app never stores street addresses, so the invoice leaves the consignee block to
  * the carrier's AWB.
+ *
+ * Operations window (owner's rule): documents and exports only cover orders placed in the
+ * last 90 days; older orders are never exported.
  */
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
 import type { Actor } from "@/services/actor";
 import { requireCan, ValidationError } from "@/services/actor";
-import { bucketCondition, storeScope, type Bucket, type StoreFilter } from "@/services/queries";
+import { bucketCondition, inOrderWindow, storeScope, type Bucket, type StoreFilter } from "@/services/queries";
+import { inOpsWindow, tooOldMessage } from "@/domain/window";
 import { toCsv } from "@/lib/csv";
 import { formatInZone, localDate } from "@/domain/time";
 
@@ -42,7 +46,7 @@ export async function ordersCsv(db: DB, actor: Actor, opts: { store: StoreFilter
     .from(s.obligations)
     .innerJoin(s.orders, eq(s.orders.id, s.obligations.orderId))
     .innerJoin(s.orderLines, eq(s.orderLines.id, s.obligations.lineId))
-    .where(and(inArray(s.obligations.storeId, storeScope(actor, opts.store)), eq(s.orders.test, false), bucketCondition(opts.bucket, now)))
+    .where(and(inArray(s.obligations.storeId, storeScope(actor, opts.store)), eq(s.orders.test, false), inOrderWindow(now), bucketCondition(opts.bucket, now)))
     .orderBy(asc(s.obligations.dueBy), asc(s.orders.sourceCreatedAt));
   const headers = ["Store", "Name", "Created at", "Financial Status", "Fulfillment Status", "Shipping Country", "Shipping City", "Lane", "Lineitem sku (sold)", "Physical sku", "Lineitem name", "Lineitem quantity", "Still owed", "Dispatch status", "Due by (GST)", "Run"];
   const body = rows.map((r) => [r.store.toUpperCase(), r.name, formatInZone(r.createdAt), r.financial, r.fulfillment, r.country, r.city, r.lane, r.lineSku, r.sku, r.title, r.ordered, r.owed, r.status, r.dueBy ? formatInZone(r.dueBy) : "", r.runDate ? `${r.runDate} ${r.runSlot ?? ""}` : ""]);
@@ -50,11 +54,12 @@ export async function ordersCsv(db: DB, actor: Actor, opts: { store: StoreFilter
 }
 
 /** Packing list for one carrier account and run (or every open run when date is omitted). */
-export async function packingList(db: DB, actor: Actor, opts: { carrierAccountId: string; runDate?: string; runSlot?: string; store: StoreFilter }) {
+export async function packingList(db: DB, actor: Actor, opts: { carrierAccountId: string; runDate?: string; runSlot?: string; store: StoreFilter; now?: Date }) {
   requireCan(actor, "docs.download");
   const conds = [
     inArray(s.obligations.storeId, storeScope(actor, opts.store)),
     eq(s.orders.test, false),
+    inOrderWindow(opts.now ?? new Date()),
     inArray(s.obligations.status, ["ready", "booked_no_pickup"] as s.ObligationStatus[]),
   ];
   const rows = await db
@@ -92,10 +97,11 @@ export async function packingList(db: DB, actor: Actor, opts: { carrierAccountId
 export const KWD_DECIMALS = 3;
 
 /** Commercial invoice for a Kuwait shipment: KWD values, HS codes, origin China. */
-export async function kuwaitInvoice(db: DB, actor: Actor, orderId: string) {
+export async function kuwaitInvoice(db: DB, actor: Actor, orderId: string, now = new Date()) {
   requireCan(actor, "docs.download");
   const [order] = await db.select().from(s.orders).where(eq(s.orders.id, orderId));
   if (!order || !actor.storeIds.includes(order.storeId)) return null;
+  if (!inOpsWindow(order.sourceCreatedAt, now)) throw new ValidationError(tooOldMessage());
   if (order.shippingCountry !== "KW") throw new ValidationError("The Kuwait invoice is only for orders shipping to Kuwait");
   const obs = await db.select().from(s.obligations).where(eq(s.obligations.orderId, orderId)).orderBy(asc(s.obligations.componentSku));
   const skus = await db.select().from(s.skus).where(inArray(s.skus.sku, obs.length ? obs.map((o) => o.componentSku) : ["-"]));

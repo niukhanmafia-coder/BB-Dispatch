@@ -25,7 +25,8 @@ export function middleware(req: NextRequest) {
 
   const path = req.nextUrl.pathname;
   if (!PUBLIC.some((r) => r.test(path)) && !req.cookies.get("bbd_session")) {
-    if (path.startsWith("/api/")) return NextResponse.json({ error: "unauthenticated" }, { status: 401 });
+    // "Connect store" and Shopify's return to the app are browser navigations: send them to sign-in.
+    if (path.startsWith("/api/") && !path.startsWith("/api/shopify/")) return NextResponse.json({ error: "unauthenticated" }, { status: 401 });
     const url = req.nextUrl.clone();
     url.pathname = "/login";
     url.search = "";

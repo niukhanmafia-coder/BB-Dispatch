@@ -26,9 +26,10 @@ export default async function TeamPage({ searchParams }: { searchParams: Promise
   const all = store === "all" && user.storeIds.length > 1;
   // ALEX columns only for roles that may see ALEX (never Logistics).
   const seesAlex = can(user.role, "openclaw.view");
-  const split = (x: StoreSplit) => (all ? `ME ${x.me} · KSA ${x.ksa}` : null);
-  // Store splits use the headline's unit, so ME and KSA compare at a glance.
-  const durSplit = (d: DurationKpi) => (all && d.n ? `ME ${formatDuration(d.me, durationUnit(d.avgMs))} · KSA ${formatDuration(d.ksa, durationUnit(d.avgMs))}` : null);
+  const ids = user.storeIds;
+  const split = (x: StoreSplit) => (all ? ids.map((id) => `${id.toUpperCase()} ${x.byStore[id] ?? 0}`).join(" · ") : null);
+  // Store splits use the headline's unit, so the stores compare at a glance.
+  const durSplit = (d: DurationKpi) => (all && d.n ? ids.map((id) => `${id.toUpperCase()} ${formatDuration(d.byStore[id] ?? null, durationUnit(d.avgMs))}`).join(" · ") : null);
   const durFoot = (d: DurationKpi) => (d.n ? `based on ${d.n} order${d.n === 1 ? "" : "s"}` : "no data in this period");
   const periodLabel = PERIODS.find((p) => p.id === period)?.label ?? "";
   const trendLabel = period === "7d" ? "Last 7 days" : "Last 14 days";

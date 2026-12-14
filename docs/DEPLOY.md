@@ -25,7 +25,7 @@ plan and Vercel cannot reach it.
 | `DEMO_PASSWORD` | 12+ characters | **secret**; password for the demo accounts |
 | `CRON_SECRET` | 16+ random characters | **secret**; Vercel Cron sends it to `/api/cron/tick`. Add the same value as a **GitHub Actions repository secret** for the 15-minute sync (§3) |
 | `SYNC_TIME_BUDGET_MS` | default `40000` | optional; how long one sync run may work (clamped 5 000–50 000). Keeps every run inside Vercel's 60 s function limit; unfinished work continues on the next run |
-| `SYNC_INITIAL_DAYS` | default `90` | optional; the first Shopify import reads orders updated in this many days (1–730), **plus every open order that is not fully fulfilled, of any age** |
+| `OPS_WINDOW_DAYS` | default `90` | optional; the operations window in days (clamped 30–90: it can only narrow the owner's 90-day rule, never widen it). Dispatch imports, tracks and shows only orders placed in this many days (UAE time); older orders are kept but hidden and not tracked. (`SYNC_INITIAL_DAYS` is no longer read.) |
 | `SYNC_INTERVAL_MINUTES` | default `15` | optional; how often a full sync is queued (match the scheduler) |
 | `ANTHROPIC_API_KEY` | your key | **secret**; optional — without it Alex is rule-based |
 | `DEMO_MODE` | `true` | already set |
@@ -34,6 +34,9 @@ plan and Vercel cannot reach it.
 | `ALEX_MONTHLY_BUDGET_USD` / `ALEX_DAILY_BUDGET_USD` / `ALEX_USER_DAILY_BUDGET_USD` | `80` / `8` / `3` | already set |
 | `TDAI_MEMORY_URL`, `TDAI_API_KEY` | Memory Core URL and key | optional, see docs/ALEX.md |
 | `APP_BASE_URL` | `https://bb-dispatch.vercel.app` | links in briefs and in messages to ALEX (OpenClaw) |
+| `TOKEN_ENCRYPTION_KEY` | output of `openssl rand -base64 32` | **secret** — mark Sensitive; Production only. Encrypts the Shopify tokens saved by **Connect store** (docs/SHOPIFY_CONNECT.md). Without it Connect store is disabled. Never change it without the rotation steps in that doc |
+| `SHOPIFY_CLIENT_ID` / `SHOPIFY_CLIENT_SECRET` | the Dev Dashboard app's client ID and secret | secret is **secret**; needed for Connect store (and for the client-credentials fallback) |
+| `SHOPIFY_OAUTH_REDIRECT_URI` | default `APP_BASE_URL` + `/api/shopify/callback` | optional; must equal the app's Allowed redirection URL |
 | `OPENCLAW_HOOK_URL` | `https://<your-gateway>` or `https://<your-gateway>/hooks/agent` | optional; see §5. https only, no query string; a bare gateway address gets `/hooks/agent` added |
 | `OPENCLAW_HOOK_TOKEN` | the gateway's `hooks.token` | **secret** — mark Sensitive; optional, see §5 |
 | `OPENCLAW_AGENT_ID` / `OPENCLAW_DELIVER` / `OPENCLAW_TIMEOUT_SECONDS` | e.g. `alex` / `false` / `900` | optional |
@@ -88,9 +91,12 @@ connections never use them). It builds the live adapters straight from the envir
 makes only the read-only calls their connection checks use, in parallel, each capped at
 about 20 seconds:
 
-- Shopify ME / KSA: `POST https://{shop}/admin/oauth/access_token` (client-credentials
-  grant; skipped when a static `SHOPIFY_{ME,KSA}_ACCESS_TOKEN` is set) and the Admin
-  GraphQL identity query (shop name, domain, currency, timezone, granted scopes).
+- Shopify, every store: the token the app would use — a static `SHOPIFY_{ME,KSA}_ACCESS_TOKEN`,
+  else the token saved by **Connect store** (refreshed first when it is about to expire;
+  reported as "OAuth (connected <date>)"), else `POST https://{shop}/admin/oauth/access_token`
+  (client-credentials grant) — and the Admin GraphQL identity query (shop name, domain,
+  currency, timezone, granted scopes). A store that needs reconnecting is reported plainly
+  without calling Shopify.
 - SMSA UAE / KSA: `GET {base}/api/track/statuslookup` (status-code catalogue).
 - GeoHaul: no API yet, reported as not configured; no call.
 
@@ -158,14 +164,23 @@ SMSA tracking works in **rounds**: every parcel still to track is asked once per
 least recently checked first; a round may take several ticks and then completes (the
 source's "Last success" moves), and the next round starts.
 
-**First import.** A store with no completed sync imports (a) **first** every open order that
-is not fully fulfilled, of any age — what dispatch needs now — and then (b) every order
-updated in the last `SYNC_INITIAL_DAYS` days (default 90), using these Shopify order
-searches: `status:open -fulfillment_status:fulfilled` and `updated_at:>='<date>'`. On a
-large store this takes several ticks; Carriers & data sources shows "Importing … N orders
-so far — continuing on the next sync" until the store shows **Live** with a recent "Last
-success". Coverage then reads "orders from <date>, plus all open unfulfilled orders". Older
-history can still be added with the Orders CSV import.
+**Operations window.** Dispatch imports, tracks and shows only orders placed in the last
+90 days (`OPS_WINDOW_DAYS`: today and the 89 days before it, from 00:00 UAE time, so no
+order older than 90 days is ever shown; a sync that continues on a later day always uses
+that day's window); older orders are kept in the
+database but hidden everywhere (board, counts, queue, search, exports, Alex, agent API) and
+not tracked. Opening an older order by its link shows "This order is older than 90 days and
+is no longer tracked here."
+
+**First import.** A store with no completed sync imports every order **placed** in the
+last 90 days, using the Shopify order search `created_at:>='<date>'`. Later syncs read
+orders updated since the last sync (`created_at:>='<window start>' updated_at:>='<date>'`)
+and skip any order placed before the window. Carrier tracking skips parcels whose order is
+older than the window, and pushing tracking to Shopify is refused for such orders. On a
+large store the first import takes several ticks; Carriers & data sources shows "Importing
+… N orders so far — continuing on the next sync" until the store shows **Live** with a
+recent "Last success". Coverage then reads "First Shopify import: orders placed since
+<date> (last 90 days)." The Orders CSV import also skips orders placed before the window.
 
 An order that cannot be read completely (a schema change, or more than 50 line items or
 fulfillment lines) does not stop the import: it is saved as far as it was read, put on the
@@ -178,7 +193,10 @@ incomplete** until the list is empty. Check those orders in Shopify.
 Set `DEMO_MODE=false`, remove `ALLOW_DEMO_IN_PRODUCTION`, use a fresh database, set
 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` and run `npm run db:seed -- --live`
 once (the Vercel build does this on an empty live database), then add the read-only
-Shopify and carrier credentials (see docs/CONNECTORS.md). Then, in this order:
+Shopify and carrier credentials (see docs/CONNECTORS.md) — or, for Shopify, set
+`TOKEN_ENCRYPTION_KEY` and `SHOPIFY_CLIENT_ID` / `SHOPIFY_CLIENT_SECRET` and press
+**Connect store** for each store on the Sources page (docs/SHOPIFY_CONNECT.md; the Admin /
+Owner can add more stores there later). Then, in this order:
 
 1. **First sign-in.** Open https://bb-dispatch.vercel.app and sign in as
    `BOOTSTRAP_ADMIN_EMAIL` with `BOOTSTRAP_ADMIN_PASSWORD`. Change the password if asked.
@@ -190,8 +208,8 @@ Shopify and carrier credentials (see docs/CONNECTORS.md). Then, in this order:
 4. **First sync.** Open **Carriers & data sources**. Every source whose credentials are set
    on the server has a **Sync now** button (also while it still says "Not connected").
    Press **Sync now** for Shopify ME and Shopify KSA, then SMSA UAE and SMSA KSA. Each press
-   works for about 35 seconds and reports what it did; open unfulfilled orders come in
-   first. While a store's first import is still running the button says **Continue sync**
+   works for about 35 seconds and reports what it did; only orders placed in the last 90
+   days are imported. While a store's first import is still running the button says **Continue sync**
    — press it again (or let the 15-minute sync carry on) until each source shows **Live**
    with a recent "Last success" (the press itself reports "Up to date").
 5. **Create the team.** Settings → Users: create the **Logistics** user(s) and the

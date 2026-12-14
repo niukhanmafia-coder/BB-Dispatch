@@ -7,9 +7,16 @@ import * as act from "@/app/actions";
 import { ActionForm } from "@/components/action-form";
 import { LiveCredentialsPanel } from "@/components/live-credentials";
 import { liveCheckAvailability } from "@/services/credential-check";
-import { syncNowButton, syncProgressText } from "@/services/sync";
-import { configuredSecrets } from "@/lib/env";
+import { shopifySecretName, syncNowButton, syncProgressText } from "@/services/sync";
+import { configuredSecrets, shopifyRedirectUri } from "@/lib/env";
+import { envShopDomainVar, listStores } from "@/services/stores";
+import { CONNECT_MESSAGES, shopifyConnectAvailability, shopifyConnectionStatuses } from "@/services/shopify-connect";
+import { envShopifyAuth } from "@/adapters/registry";
+import { ShopifyStoresCard, type ShopifyStoreRow } from "@/components/shopify-stores";
+import * as s from "@/db/schema";
 import { Badge, Card, Empty, FreshPill, PageHeader, Time, btn, cx, input, label, tbl } from "@/components/ui";
+import { hiddenOpenOrdersCount, requestNow } from "@/services/board";
+import { opsWindowDays, opsWindowNote, opsWindowText } from "@/domain/window";
 
 export const metadata = { title: "Sources & carrier health" };
 // The admin "Check live credentials" action runs in this page's function (four parallel
@@ -30,17 +37,48 @@ function age(min: number | null) {
   return `${Math.round(min / 1440)} d ago`;
 }
 
-export default async function SourcesPage() {
+export default async function SourcesPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  const sp = await searchParams;
   const { user } = await requireActor();
-  const d = await sourcesDetail(getDb());
+  const db = getDb();
+  const [d, stores, oauth, warehouses, carrierAccounts] = await Promise.all([
+    sourcesDetail(db, requestNow()),
+    listStores(db),
+    shopifyConnectionStatuses(db),
+    db.select({ id: s.warehouses.id, name: s.warehouses.name }).from(s.warehouses),
+    db.select({ id: s.carrierAccounts.id, label: s.carrierAccounts.label, warehouseId: s.carrierAccounts.warehouseId, storeIds: s.carrierAccounts.storeIds }).from(s.carrierAccounts),
+  ]);
   const perm = (p: Parameters<typeof can>[1]) => can(user.role, p);
+  // Admin / Owner only: open orders hidden because they were placed before the 90-day window.
+  const hiddenOld = user.role === "admin" ? await hiddenOpenOrdersCount(db, user.storeIds, requestNow()) : 0;
   const liveGate = liveCheckAvailability();
-  // Names only (which sources have credentials on the server) — never values.
+  // Names only (which sources have credentials on the server) — never values. A store
+  // connected with "Connect store" counts as having credentials too.
   const secrets = configuredSecrets();
+  for (const [storeId, o] of Object.entries(oauth)) if (o.status === "connected") secrets[shopifySecretName(storeId)] = true;
+  const myStores = stores.filter((x) => user.storeIds.includes(x.id));
+  const shopifyRows: ShopifyStoreRow[] = myStores.map((store) => {
+    const env = envShopifyAuth(store.id, store.shopDomain);
+    return { store, shopDomain: env.shopDomain, shopDomainEnvVar: envShopDomainVar(store.id), oauth: oauth[store.id] ?? null, envAuth: env.kind === "static" || env.kind === "client_credentials" ? env.kind : null };
+  });
+  // ?shopify=<code> after Connect store: fixed text only, never the query value itself.
+  const code = typeof sp.shopify === "string" ? sp.shopify : null;
+  const bannerStore = typeof sp.store === "string" ? stores.find((x) => x.id === sp.store) : undefined;
+  const banner = code && code in CONNECT_MESSAGES ? { ok: code === "connected" || code === "connected_partial", text: `${bannerStore ? `${bannerStore.name}: ` : ""}${CONNECT_MESSAGES[code as keyof typeof CONNECT_MESSAGES]}` } : null;
+  const redirectUri = shopifyRedirectUri();
+  const myAccounts = carrierAccounts.filter((a) => a.storeIds.some((x) => user.storeIds.includes(x)));
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Sources & carrier health" subtitle="Each source has its own adapter. A failed or partial run never advances the watermark or erases evidence — the last good values stay visible and are marked stale." />
+      <PageHeader
+        title="Sources & carrier health"
+        subtitle={`${opsWindowNote()} Dispatch imports, tracks and shows only orders placed in the ${opsWindowText()} (UAE time); older orders are kept but hidden and not tracked. Each source has its own adapter. A failed or partial run never advances the watermark or erases evidence — the last good values stay visible and are marked stale.`}
+      />
+      {hiddenOld > 0 && (
+        <p role="status" className={note}>
+          {hiddenOld} open order{hiddenOld === 1 ? " was" : "s were"} placed more than {opsWindowDays()} days ago and {hiddenOld === 1 ? "is" : "are"} hidden from operations. Check {hiddenOld === 1 ? "it" : "them"} in Shopify if anything is still owed.
+        </p>
+      )}
 
       <Card title="Connections" flush>
         <div className="relative overflow-x-auto">
@@ -70,8 +108,19 @@ export default async function SourcesPage() {
             </tbody>
           </table>
         </div>
-        <p className="border-t border-line-2 px-5 py-3 text-xs text-muted">“Not connected” means the source has not synced yet or has no credentials on the server. Credentials live only in server environment variables — never in this UI. Each sync runs for up to about 35 seconds and saves its progress; a large first import continues on the next sync (every 15 minutes, or press “Continue sync”).</p>
+        <p className="border-t border-line-2 px-5 py-3 text-xs text-muted">“Not connected” means the source has not synced yet or has no credentials on the server. Credentials live only on the server (environment variables, or the encrypted token saved by Connect store) — never in this UI. Each sync runs for up to about 35 seconds and saves its progress; a large first import continues on the next sync (every 15 minutes, or press “Continue sync”).</p>
       </Card>
+
+      <ShopifyStoresCard
+        rows={shopifyRows}
+        canManage={perm("stores.manage")}
+        availability={shopifyConnectAvailability()}
+        redirectUri={redirectUri}
+        appUrl={redirectUri ? new URL(redirectUri).origin : null}
+        banner={banner}
+        warehouses={warehouses}
+        carrierAccounts={carrierAccounts}
+      />
 
       {perm("admin.credentials") && (
         <Card title="Live credentials" flush>
@@ -99,7 +148,7 @@ export default async function SourcesPage() {
               <summary className={summaryCls}>Add AWBs to tracking</summary>
               <p className="mt-2 text-xs text-muted">SMSA has no “list my shipments” endpoint, so AWBs not in Shopify or a manifest must be added here.</p>
               <ActionForm action={act.trackAwbsAction} submit="Add to tracking" submitClassName={btn.primary} className="mt-3 space-y-2">
-                <select name="carrierAccountId" className={input} aria-label="Carrier account"><option>smsa-uae</option><option>smsa-ksa</option><option>geohaul-ksa</option></select>
+                <select name="carrierAccountId" className={input} aria-label="Carrier account">{myAccounts.map((a) => <option key={a.id} value={a.id}>{a.id}</option>)}</select>
                 <textarea name="awbs" rows={3} required className={cx(input, "font-mono")} placeholder="One AWB per line" aria-label="AWBs" />
               </ActionForm>
             </details>
@@ -137,7 +186,7 @@ export default async function SourcesPage() {
                 <summary className={summaryCls}>Upload Shopify Orders CSV (history beyond API reach)</summary>
                 <p className="mt-2 text-xs text-muted">Only orders not already synced from the API are imported. The CSV has no line IDs or fulfillment IDs — coverage is marked limited.</p>
                 <ActionForm action={act.importOrdersCsvAction} submit="Import orders" submitClassName={btn.primary} className="mt-3 space-y-2">
-                  <select name="storeId" className={input} aria-label="Store"><option value="me">Baby Brezza ME</option><option value="ksa">Baby Brezza KSA</option></select>
+                  <select name="storeId" className={input} aria-label="Store">{myStores.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select>
                   <input type="file" name="file" accept=".csv,text/csv" required className={fileInput} aria-label="Orders CSV" />
                 </ActionForm>
               </details>

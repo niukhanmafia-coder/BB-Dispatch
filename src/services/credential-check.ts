@@ -21,8 +21,13 @@
 import type { Executor } from "@/db/client";
 import type { FetchLike } from "@/adapters/http";
 import type { CarrierSource, ConnectionCheck, ShopifySource } from "@/adapters/types";
-import { liveShopifySource, liveSmsaSource, UnconfiguredCarrierSource, UnconfiguredShopifySource } from "@/adapters/registry";
-import { RECOMMENDED_SCOPES, REQUIRED_SCOPES } from "@/adapters/shopify/adapter";
+import { envShopifyAuth, liveSmsaSource, shopifyAuthFor, shopifySourceFromPlan, UnconfiguredCarrierSource, type ShopifyAuthPlan } from "@/adapters/registry";
+import { RECOMMENDED_SCOPES, REQUIRED_SCOPES, ShopifyGraphqlSource } from "@/adapters/shopify/adapter";
+import { DEFAULT_NORMALIZE } from "@/adapters/shopify/normalize";
+import { LEGACY_SHOPIFY_ENV_KEY } from "@/adapters/shopify/token";
+import { OAuthTokenProvider, RECONNECT_MESSAGE } from "@/adapters/shopify/token-provider";
+import { formatInZone, OPS_TZ } from "@/domain/time";
+import { listStores } from "./stores";
 import { IDENTITY_QUERY } from "@/adapters/shopify/query";
 import { env } from "@/lib/env";
 import { isDemoMode, isEmbeddedDemoDb } from "@/lib/demo";
@@ -30,7 +35,8 @@ import { log } from "@/lib/log";
 import { audit } from "./audit";
 import { requireCan, ValidationError, type Actor } from "./actor";
 
-export type LiveSourceKey = "shopify-me" | "shopify-ksa" | "smsa-uae" | "smsa-ksa" | "geohaul-ksa";
+/** "shopify-<storeId>" per store (shopify-me, shopify-ksa, …), then the carrier accounts. */
+export type LiveSourceKey = `shopify-${string}` | "smsa-uae" | "smsa-ksa" | "geohaul-ksa";
 
 export interface LiveCheckResult {
   source: LiveSourceKey;
@@ -47,7 +53,8 @@ export interface LiveCheckResult {
   missingSettings?: string[];
   durationMs: number;
   shopify?: {
-    auth: "static access token" | "per-store client credentials" | "shared client credentials" | "mixed per-store/shared client credentials";
+    /** "static access token", "OAuth (connected <date> by <name>)", or "… client credentials". */
+    auth: string;
     shopName: string | null;
     domain: string | null;
     currency: string | null;
@@ -67,11 +74,19 @@ export interface LiveCheckReport {
 
 export interface LiveCheckOptions {
   fetchImpl?: FetchLike;
-  /** Per-source time limit; the four checks run in parallel. */
+  /** Per-source time limit; the checks run in parallel. */
   timeoutMs?: number;
+  /** With a database: every store is checked, and saved "Connect store" connections are used. */
+  db?: Executor;
+  /** Stores to check (default: the stores table with a database, else ME and KSA). */
+  stores?: { id: string; code: string }[];
 }
 
 const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_STORES = [
+  { id: "me", code: "ME" },
+  { id: "ksa", code: "KSA" },
+];
 
 // ---------------------------------------------------------------- instrumented fetch
 
@@ -274,79 +289,96 @@ function hostOf(url: string | undefined): string | null {
 
 // ---------------------------------------------------------------- Shopify
 
-type ShopifyAuth = NonNullable<LiveCheckResult["shopify"]>["auth"];
+type ShopifyAuth = string;
 
-function shopifyFailure(o: Failure, ctx: { key: string; domain: string; credVars: string; auth: ShopifyAuth; apiVersion: string; timeoutS: number }): { message: string; error: string } {
-  const { credVars } = ctx;
+function shopifyFailure(o: Failure, ctx: { key: string; domain: string; domainVar: string; credVars: string; auth: ShopifyAuth; oauth: boolean; apiVersion: string; timeoutS: number }): { message: string; error: string } {
+  const { credVars, domainVar } = ctx;
   if (o.failure === "timeout") return { message: `No answer from ${ctx.domain} in time. Shopify may be slow; try again in a minute.`, error: `${o.stage}_timeout` };
   if (o.failure === "network") {
     if (o.reachedBefore) {
       const what = o.stage === "graphql" ? `${ctx.domain} answered the ${ctx.auth === "static access token" ? "first request" : "token request"}, but the Admin API call` : `${ctx.domain} answered, but a retried token request`;
       return { message: `${what} then failed at the network level (connection reset, TLS or DNS error). The domain is right; try again in a minute.`, error: `${o.stage}_network` };
     }
-    return { message: `Could not reach ${ctx.domain} (DNS, TLS or connection error). Check SHOPIFY_${ctx.key}_SHOP_DOMAIN (the store's .myshopify.com address), then try again.`, error: `${o.stage}_network` };
+    return { message: `Could not reach ${ctx.domain} (DNS, TLS or connection error). Check ${domainVar} (the store's .myshopify.com address), then try again.`, error: `${o.stage}_network` };
   }
   const st = o.status ?? 0;
-  if (isRedirect(st)) return { message: `${ctx.domain} answered with a redirect (HTTP ${st || "3xx"}) instead of the ${o.stage === "token" ? "token endpoint" : "Admin API"}; it was not followed. Check SHOPIFY_${ctx.key}_SHOP_DOMAIN (use the store's .myshopify.com address, not a custom domain).`, error: `${o.stage}_redirect_${st || "3xx"}` };
+  if (isRedirect(st)) return { message: `${ctx.domain} answered with a redirect (HTTP ${st || "3xx"}) instead of the ${o.stage === "token" ? "token endpoint" : "Admin API"}; it was not followed. Check ${domainVar} (use the store's .myshopify.com address, not a custom domain).`, error: `${o.stage}_redirect_${st || "3xx"}` };
   const busy = st === 429 || st >= 500;
   const busyMessage = o.gaveUp ? `Shopify is busy or unavailable (HTTP ${st}) and did not recover within ${ctx.timeoutS} s. Try again in a minute.` : `Shopify is busy or unavailable (HTTP ${st}). Try again in a minute.`;
   if (o.stage === "token") {
     const error = `token_http_${st}${o.code ? `:${o.code}` : ""}`;
-    if (o.code === "shop_not_permitted") return { message: `Shopify refused the app for this store: the app is not installed on ${ctx.domain}, or the store is outside the app's organization. Install the Dev Dashboard app on this store.`, error };
+    if (ctx.oauth) {
+      // The saved "Connect store" token could not be refreshed.
+      if (st === 400 || st === 401) return { message: "Shopify no longer accepts this store's saved connection. Press Reconnect on this page (Admin / Owner).", error };
+      if (busy) return { message: busyMessage, error };
+      return { message: `Shopify did not refresh the saved connection (HTTP ${st}). Try again in a minute; if it keeps failing, press Reconnect on this page.`, error };
+    }
+    if (o.code === "shop_not_permitted") return { message: `Shopify refused the app for this store: the app is not installed on ${ctx.domain}, or the store is outside the app's organization. Press Connect store on this page to approve the app on this store.`, error };
     if (o.code === "invalid_client") return { message: `Shopify did not accept the client ID / secret. Check ${credVars} (copy them again from the app's Settings in the Dev Dashboard).`, error };
     if (st === 400 || st === 401) return { message: `Shopify refused the app's credentials for this store: the app is not installed on ${ctx.domain}, or the store is outside the app's organization (or ${credVars} is wrong).`, error };
     if (st === 403) return { message: "Shopify refused the token request (403): the store may enforce an IP allowlist, or the app is not allowed on this store.", error };
-    if (st === 404) return { message: `No Shopify store answered at ${ctx.domain} (404). Check SHOPIFY_${ctx.key}_SHOP_DOMAIN.`, error };
+    if (st === 404) return { message: `No Shopify store answered at ${ctx.domain} (404). Check ${domainVar}.`, error };
     if (busy) return { message: busyMessage, error };
     return { message: `Shopify's token endpoint returned HTTP ${st}.`, error };
   }
   const error = `graphql_http_${st}`;
-  if (st === 401) return { message: ctx.auth === "static access token" ? `Shopify rejected the access token (401). Check SHOPIFY_${ctx.key}_ACCESS_TOKEN, or whether the app was uninstalled.` : "Shopify issued a token but then rejected it (401): the app may have just been uninstalled from this store.", error };
+  if (st === 401) return { message: ctx.auth === "static access token" ? `Shopify rejected the access token (401). Check SHOPIFY_${ctx.key}_ACCESS_TOKEN, or whether the app was uninstalled.` : ctx.oauth ? "Shopify rejected the saved connection's token (401), even after a refresh: the app may have been uninstalled. Press Reconnect on this page." : "Shopify issued a token but then rejected it (401): the app may have just been uninstalled from this store.", error };
   if (st === 402) return { message: "Shopify says this store is frozen or unpaid (402), so the Admin API is unavailable.", error };
   if (st === 403) return { message: "Shopify refused the Admin API call (403): the store may enforce an IP allowlist, or the app is missing a required scope.", error };
-  if (st === 404) return { message: `Admin API not found (404). Check SHOPIFY_API_VERSION (now ${ctx.apiVersion}) and SHOPIFY_${ctx.key}_SHOP_DOMAIN.`, error };
+  if (st === 404) return { message: `Admin API not found (404). Check SHOPIFY_API_VERSION (now ${ctx.apiVersion}) and ${domainVar}.`, error };
   if (st === 423) return { message: "Shopify says this store is locked (423).", error };
   if (busy) return { message: busyMessage, error };
   return { message: `Shopify's Admin API returned HTTP ${st}.`, error };
 }
 
-async function checkShopify(storeId: "me" | "ksa", opts: Required<Pick<LiveCheckOptions, "timeoutMs">> & LiveCheckOptions): Promise<Omit<LiveCheckResult, "durationMs">> {
-  const key = storeId === "ksa" ? "KSA" : "ME";
-  const source: LiveSourceKey = storeId === "ksa" ? "shopify-ksa" : "shopify-me";
-  const label = `Shopify ${key}`;
+async function checkShopify(store: { id: string; code: string }, opts: Required<Pick<LiveCheckOptions, "timeoutMs">> & LiveCheckOptions, redact: string[]): Promise<Omit<LiveCheckResult, "durationMs">> {
   const e = env();
-  const domain = e[`SHOPIFY_${key}_SHOP_DOMAIN`];
-  const hasToken = !!e[`SHOPIFY_${key}_ACCESS_TOKEN`];
-  // Same per-variable precedence as liveShopifySource: each per-store value overrides the
-  // shared one on its own, so the ID and the secret can come from different variables.
-  const idVar = e[`SHOPIFY_${key}_CLIENT_ID`] ? `SHOPIFY_${key}_CLIENT_ID` : "SHOPIFY_CLIENT_ID";
-  const secretVar = e[`SHOPIFY_${key}_CLIENT_SECRET`] ? `SHOPIFY_${key}_CLIENT_SECRET` : "SHOPIFY_CLIENT_SECRET";
-  const perStoreId = idVar !== "SHOPIFY_CLIENT_ID";
-  const perStoreSecret = secretVar !== "SHOPIFY_CLIENT_SECRET";
-  const auth: ShopifyAuth = hasToken ? "static access token" : perStoreId && perStoreSecret ? "per-store client credentials" : perStoreId || perStoreSecret ? "mixed per-store/shared client credentials" : "shared client credentials";
-  const credVars = `${idVar} / ${secretVar}`;
+  const plan: ShopifyAuthPlan = opts.db ? await shopifyAuthFor(opts.db, store.id) : envShopifyAuth(store.id);
+  const legacyKey = LEGACY_SHOPIFY_ENV_KEY[store.id] ?? null;
+  // ME/KSA keep their env variable names in messages; other stores are set up with Connect store.
+  const key = legacyKey ?? store.code;
+  const source: LiveSourceKey = `shopify-${store.id}`;
+  const label = `Shopify ${store.code}`;
+  const domain = plan.shopDomain;
+  const domainVar = legacyKey ? `SHOPIFY_${legacyKey}_SHOP_DOMAIN` : "the store's Shopify address (Edit store)";
+  const auth: ShopifyAuth =
+    plan.kind === "static"
+      ? "static access token"
+      : plan.kind === "oauth"
+        ? `OAuth (connected ${plan.connectedAt ? formatInZone(plan.connectedAt, OPS_TZ, { withDate: true }) : "earlier"}${plan.connectedByName ? ` by ${plan.connectedByName}` : ""})`
+        : plan.kind === "client_credentials"
+          ? plan.idVar !== "SHOPIFY_CLIENT_ID" && plan.secretVar !== "SHOPIFY_CLIENT_SECRET"
+            ? "per-store client credentials"
+            : plan.idVar !== "SHOPIFY_CLIENT_ID" || plan.secretVar !== "SHOPIFY_CLIENT_SECRET"
+              ? "mixed per-store/shared client credentials"
+              : "shared client credentials"
+          : "not connected";
+  const credVars = plan.kind === "client_credentials" ? `${plan.idVar} / ${plan.secretVar}` : "SHOPIFY_CLIENT_ID / SHOPIFY_CLIENT_SECRET";
   const base = { source, label, target: domain ?? null };
+
+  if (plan.kind === "none") {
+    if (plan.code === "needs_reconnect") return { ...base, configured: true, ok: false, status: "error" as const, message: `${plan.reason} No call was made.`, error: "needs_reconnect" };
+    if (!legacyKey) return { ...base, configured: false, ok: false, status: "not_configured" as const, message: `Not connected yet: press Connect store on this page to approve the app on this store${domain ? "" : " (add its .myshopify.com address first)"}. No call was made.`, missingSettings: plan.missing };
+    return { ...base, configured: false, ok: false, status: "not_configured" as const, message: `Not configured: set ${plan.missing.join(", ")}, or press Connect store on this page. No call was made.`, missingSettings: plan.missing };
+  }
 
   const seen: Observation[] = [];
   return withDeadline<Omit<LiveCheckResult, "durationMs">>(
     opts.timeoutMs,
     async (deadline, sleep) => {
       let src: ShopifySource;
+      const fetchImpl = instrumentedFetch(opts.fetchImpl ?? (fetch as FetchLike), deadline, seen);
+      let provider: OAuthTokenProvider | null = null;
       try {
-        src = liveShopifySource(storeId, { fetchImpl: instrumentedFetch(opts.fetchImpl ?? (fetch as FetchLike), deadline, seen), sleep });
+        if (plan.kind === "oauth") {
+          provider = new OAuthTokenProvider(opts.db!, store.id, plan.shopDomain, { clientId: plan.clientId, clientSecret: plan.clientSecret, fetchImpl, sleep });
+          src = new ShopifyGraphqlSource({ storeId: store.id, shopDomain: plan.shopDomain, apiVersion: e.SHOPIFY_API_VERSION, normalize: { ...DEFAULT_NORMALIZE, storeId: store.id }, tokenProvider: provider, fetchImpl, sleep });
+        } else src = shopifySourceFromPlan(plan, opts.db ?? null, { fetchImpl, sleep });
       } catch {
-        return { ...base, target: null, configured: true, ok: false, status: "error" as const, message: `SHOPIFY_${key}_SHOP_DOMAIN is not a valid .myshopify.com address.`, error: "invalid_shop_domain" };
-      }
-      if (src instanceof UnconfiguredShopifySource) {
-        const missing: string[] = [];
-        if (!domain) missing.push(`SHOPIFY_${key}_SHOP_DOMAIN`);
-        if (!hasToken) {
-          if (!(e[`SHOPIFY_${key}_CLIENT_ID`] ?? e.SHOPIFY_CLIENT_ID)) missing.push("SHOPIFY_CLIENT_ID");
-          if (!(e[`SHOPIFY_${key}_CLIENT_SECRET`] ?? e.SHOPIFY_CLIENT_SECRET)) missing.push("SHOPIFY_CLIENT_SECRET");
-        }
-        return { ...base, configured: false, ok: false, status: "not_configured" as const, message: `Not configured: set ${missing.join(", ")}. No call was made.`, missingSettings: missing };
+        return { ...base, target: null, configured: true, ok: false, status: "error" as const, message: `${legacyKey && domainVar.startsWith("SHOPIFY_") && plan.kind !== "oauth" ? domainVar : "The store's Shopify address"} is not a valid .myshopify.com address.`, error: "invalid_shop_domain" };
       }
       const check: ConnectionCheck = await src.checkConnection();
+      if (provider) redact.push(...provider.redactionValues());
       const scopes = check.scopes ?? [];
       const id = (check.identity ?? {}) as { shop?: string; domain?: string; currency?: string; timezone?: string };
       const identified = !!check.identity;
@@ -355,12 +387,14 @@ async function checkShopify(storeId: "me" | "ksa", opts: Required<Pick<LiveCheck
       const shopify = { auth, shopName: id.shop ?? null, domain: id.domain ?? null, currency: id.currency ?? null, timezone: id.timezone ?? null, scopesGranted: scopes, missingRequired, missingRecommended };
       if (identified) {
         const who = `${id.shop ?? "the store"} (${id.domain ?? domain})`;
-        if (missingRequired.length) return { ...base, configured: true, ok: false, status: "error" as const, message: `Connected to ${who}, but ${missingRequired.join(", ")} is not granted. Add it to the app's scopes and approve the new version on this store.`, error: "missing_required_scope", shopify };
+        const how = plan.kind === "oauth" ? "approve the new version (press Reconnect on this page)" : "approve the new version on this store";
+        if (missingRequired.length) return { ...base, configured: true, ok: false, status: "error" as const, message: `Connected to ${who}, but ${missingRequired.join(", ")} is not granted. Add it to the app's scopes and ${how}.`, error: "missing_required_scope", shopify };
         if (missingRecommended.length) return { ...base, configured: true, ok: true, status: "coverage_incomplete" as const, message: `Connected to ${who}. ${missingRecommended.join(", ")} is not granted, so only about the last 60 days of orders can be read; older orders need the scope or a CSV import.`, shopify };
         return { ...base, configured: true, ok: true, status: "connected" as const, message: `Connected to ${who} with every needed scope.`, shopify };
       }
       const fail = lastFailure(seen);
-      if (fail) return { ...base, configured: true, ok: false, status: "error" as const, ...shopifyFailure(fail, { key, domain: domain!, credVars, auth, apiVersion: e.SHOPIFY_API_VERSION, timeoutS: Math.round(opts.timeoutMs / 1000) }), shopify };
+      if (plan.kind === "oauth" && check.error === RECONNECT_MESSAGE) return { ...base, configured: true, ok: false, status: "error" as const, message: RECONNECT_MESSAGE, error: "needs_reconnect", shopify };
+      if (fail) return { ...base, configured: true, ok: false, status: "error" as const, ...shopifyFailure(fail, { key, domain: domain!, domainVar, credVars, auth, oauth: plan.kind === "oauth", apiVersion: e.SHOPIFY_API_VERSION, timeoutS: Math.round(opts.timeoutMs / 1000) }), shopify };
       return { ...base, configured: true, ok: false, status: "error" as const, message: "Shopify answered, but the identity query did not return the shop and its scopes (often an unsupported SHOPIFY_API_VERSION).", error: "identity_unexpected", shopify };
     },
     () => ({ ...base, configured: true, ok: false, status: "error" as const, message: `No answer from ${domain ?? "Shopify"} in time. Try again in a minute.`, error: "timeout" }),
@@ -437,24 +471,27 @@ function scrub<T>(value: T, secrets: string[]): T {
 }
 
 /**
- * Runs the four live checks in parallel (each with its own time limit) and logs exactly one
+ * Runs the live checks (one per store, then the carriers) in parallel (each with its own time limit) and logs exactly one
  * structured line per source. No permission check here: use checkLiveCredentials.
  */
 export async function runLiveCredentialCheck(opts: LiveCheckOptions = {}): Promise<LiveCheckReport> {
   const o = { ...opts, timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS };
+  const fromDb = opts.db && !opts.stores ? (await listStores(opts.db)).map((x) => ({ id: x.id, code: x.code })) : [];
+  const stores = opts.stores ?? (fromDb.length ? fromDb : DEFAULT_STORES);
+  // Tokens the checks decrypted ("Connect store"), scrubbed from results like the env secrets.
+  const redact: string[] = [];
   const timed = async (fn: () => Promise<Omit<LiveCheckResult, "durationMs">>): Promise<LiveCheckResult> => {
     const t0 = Date.now();
     const r = await fn();
     return { ...r, durationMs: Date.now() - t0 };
   };
   const results = await Promise.all([
-    timed(() => checkShopify("me", o)),
-    timed(() => checkShopify("ksa", o)),
+    ...stores.map((st) => timed(() => checkShopify(st, o, redact))),
     timed(() => checkSmsa("smsa-uae", o)),
     timed(() => checkSmsa("smsa-ksa", o)),
     timed(async () => ({ source: "geohaul-ksa" as const, label: "GeoHaul KSA", target: null, configured: false, ok: false, status: "not_configured" as const, message: "Not configured: no GeoHaul API is connected yet. No call was made." })),
   ]);
-  const clean = scrub(results, secretValues());
+  const clean = scrub(results, [...secretValues(), ...redact.filter((v) => v.length >= 8)]);
   for (const r of clean) {
     const line = { source: r.source, ok: r.ok, status: r.status, scopesGranted: r.shopify?.scopesGranted, missingRequired: r.shopify?.missingRequired, missingRecommended: r.shopify?.missingRecommended, reply: r.smsa?.reply, error: r.error ?? null, durationMs: r.durationMs };
     (r.ok || !r.configured ? log.info : log.warn)("live_credential_check", line);
@@ -511,7 +548,7 @@ export async function checkLiveCredentials(db: Executor, actor: Actor, opts: Liv
   const wait = lastRunAt + THROTTLE_MS - now;
   if (wait > 0) throw new ValidationError(`A check just ran. Try again in ${Math.ceil(wait / 1000)} s.`);
   lastRunAt = now;
-  const report = await runLiveCredentialCheck(opts);
+  const report = await runLiveCredentialCheck({ db, ...opts });
   await audit(db, {
     actorUserId: actor.id,
     actorLabel: actor.name,

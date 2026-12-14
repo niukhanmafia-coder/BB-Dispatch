@@ -7,11 +7,13 @@
  *    running max updatedAt, min createdAt, counts) is saved on the source connection in the
  *    same transaction as each page's orders, so a run that hits its time budget — or is
  *    killed by the platform — is continued by the next run instead of starting again.
- *  - First pass (no watermark): step "initial_open" = every still-open order that is not
- *    fully fulfilled, of any age (small, and what dispatch needs now), then step
- *    "initial_recent" = orders updated in the last SYNC_INITIAL_DAYS days.
- *  - Later passes: step "incremental" = orders updated since the watermark minus an overlap.
- *  - Explicit backfill (demo seed): step "full" = all order history.
+ *  - Every step is floored at the operations window (src/domain/window.ts, owner's rule):
+ *    only orders PLACED in the last OPS_WINDOW_DAYS days (default 90) are read and written;
+ *    older orders are never fetched, never upserted and never re-read.
+ *  - First pass (no watermark): step "initial_recent" = orders placed since the window start.
+ *  - Later passes: step "incremental" = orders updated since the watermark minus an overlap
+ *    and placed inside the window.
+ *  - Explicit backfill (demo seed): step "full" = every order inside the window.
  *
  * Watermark rules:
  *  - A pass that reads to its end advances `completedWatermark` to the newest source
@@ -39,7 +41,8 @@ import type { CarrierSource, ConnectionCheck, NormalizedOrder, NormalizedShipmen
 import { InvalidCursorError, NotConnectedError } from "@/adapters/types";
 import { MIN_CALL_MS, SyncBudgetError } from "@/adapters/http";
 import { buildOrdersSearch, ORDERS_PAGE_SIZE, ORDERS_PAGE_SIZE_MAX } from "@/adapters/shopify/query";
-import { syncInitialDays, syncTimeBudgetMs } from "@/lib/env";
+import { syncTimeBudgetMs } from "@/lib/env";
+import { opsWindowDays, opsWindowStart, opsWindowText } from "@/domain/window";
 import { loadRoutingContext, upsertOrder, upsertShipment } from "./writer";
 
 export interface SyncOutcome {
@@ -136,8 +139,8 @@ class PassSupersededError extends Error {
 
 // ---------------------------------------------------------------- Shopify passes
 
-export type ShopifyPassStep = "initial_recent" | "initial_open" | "incremental" | "full";
-const SHOPIFY_STEPS: ShopifyPassStep[] = ["initial_recent", "initial_open", "incremental", "full"];
+export type ShopifyPassStep = "initial_recent" | "incremental" | "full";
+const SHOPIFY_STEPS: ShopifyPassStep[] = ["initial_recent", "incremental", "full"];
 
 interface PassState {
   step: ShopifyPassStep;
@@ -153,11 +156,15 @@ interface PassState {
 type Conn = typeof s.sourceConnections.$inferSelect;
 
 function passFrom(conn: Conn): PassState | null {
-  const step = conn.syncPassStep as ShopifyPassStep | null;
+  let step = conn.syncPassStep as ShopifyPassStep | null;
+  let cursor = conn.syncCursor;
+  // A first import saved mid-way by an older version (its removed any-age step) continues as
+  // the windowed first import, from its beginning; orders already imported are kept.
+  if ((step as string | null) === "initial_open") (step = "initial_recent"), (cursor = null);
   if (!step || !SHOPIFY_STEPS.includes(step)) return null;
   return {
     step,
-    cursor: conn.syncCursor,
+    cursor,
     since: conn.syncPassSince,
     startedAt: conn.syncPassStartedAt ?? new Date(),
     maxUpdated: conn.syncPassMaxUpdatedAt,
@@ -167,21 +174,32 @@ function passFrom(conn: Conn): PassState | null {
   };
 }
 
-/** Filters of a step (the open-orders step has no time filter). */
-function stepArgs(p: PassState) {
-  return { updatedSince: p.step === "initial_recent" || p.step === "incremental" ? p.since : null, openUnfulfilled: p.step === "initial_open" };
+/**
+ * Operations window start for a pass in this run: the window of the RUN's clock (`floor`,
+ * computed once per run from `now` or the real time), never an older date saved with the pass.
+ * A first import that began on an earlier day can only move its start forward (its saved
+ * `since` is used when it is later). A pass that continues across days, or after failed runs,
+ * therefore never reads or writes an order placed before today's window.
+ */
+function passWindowStart(p: PassState, floor: Date): Date {
+  return p.step === "initial_recent" && p.since && p.since > floor ? p.since : floor;
 }
 
-/** Step after `step` finishes, or null when the pass is complete. */
-function nextStep(step: ShopifyPassStep): ShopifyPassStep | null {
-  return step === "initial_open" ? "initial_recent" : null;
+/** Filters of a step: always placed inside the window; incremental also changed since `since`. */
+function stepArgs(p: PassState, floor: Date) {
+  return { updatedSince: p.step === "incremental" ? p.since : null, createdSince: passWindowStart(p, floor) };
 }
 
-function passColumns(p: PassState | null) {
+/** The search a step sends to Shopify (saved, so a changed search restarts the step's pages). */
+function passQuery(p: PassState, floor: Date): string {
+  return buildOrdersSearch(stepArgs(p, floor)) ?? "(all orders)";
+}
+
+function passColumns(p: PassState | null, floor: Date) {
   return {
     syncPassStep: p?.step ?? null,
     syncCursor: p?.cursor ?? null,
-    syncPassQuery: p ? (buildOrdersSearch(stepArgs(p)) ?? "(all orders)") : null,
+    syncPassQuery: p ? passQuery(p, floor) : null,
     syncPassSince: p?.since ?? null,
     syncPassStartedAt: p?.startedAt ?? null,
     syncPassMaxUpdatedAt: p?.maxUpdated ?? null,
@@ -197,9 +215,7 @@ const day = (d: Date) => d.toISOString().slice(0, 10);
 export function passStepLabel(step: string | null, since: Date | null): string {
   switch (step) {
     case "initial_recent":
-      return since ? `orders updated since ${day(since)}` : "recent orders";
-    case "initial_open":
-      return "open unfulfilled orders of any age";
+      return since ? `orders placed since ${day(since)}` : `orders placed in the ${opsWindowText()}`;
     case "incremental":
       return since ? `changes since ${day(since)}` : "recent changes";
     case "full":
@@ -266,8 +282,11 @@ export interface ShopifySyncOptions extends BudgetOptions {
   pageSize?: number;
   overlapMinutes?: number;
   maxPages?: number;
-  /** First import window in days (default SYNC_INITIAL_DAYS, 90). */
-  initialDays?: number;
+  /**
+   * Clock for the operations window (default: the real time of this run, never the date a saved pass began). Demo seeding passes its
+   * anchor so demo orders are judged against the demo's own "today".
+   */
+  now?: Date;
 }
 
 const clampPageSize = (n: number) => Math.max(1, Math.min(ORDERS_PAGE_SIZE_MAX, Math.floor(n)));
@@ -280,24 +299,36 @@ export async function runShopifySync(db: DB, source: ShopifySource, opts: Shopif
 
   const notes: string[] = [];
   const overlap = (opts.overlapMinutes ?? 15) * 60000;
+  // The operations window of THIS run (never the date a saved pass started on).
+  const floor = opsWindowStart(opts.now ?? new Date());
   let pass = passFrom(conn);
-  // An explicit backfill reads all history: it does not continue a windowed pass.
+  // An explicit backfill reads the whole window: it does not continue an initial/incremental pass.
   if (pass && opts.kind === "backfill" && pass.step !== "full") pass = null;
   if (pass) {
     notes.push(`Continuing from where the last sync stopped (${passStepLabel(pass.step, pass.since)}; ${pass.records} orders so far)`);
+    // The window moved on since the pass was saved (a new day, failed runs, an older version's
+    // pass): its saved page position belongs to the old search, so the step restarts from its
+    // beginning with today's window. Orders already imported are kept.
+    if (pass.step === "initial_recent" && pass.since && pass.since < floor) pass = { ...pass, since: floor };
+    if (pass.cursor && conn.syncPassQuery && conn.syncPassQuery !== passQuery(pass, floor)) {
+      notes.push(`The ${opsWindowText()} window moved on, so ${passStepLabel(pass.step, pass.since)} restarted from its beginning. Orders already imported are kept.`);
+      pass = { ...pass, cursor: null };
+    }
   } else {
     const now = new Date();
     if (opts.kind === "backfill") pass = { step: "full", since: null, cursor: null, startedAt: now, maxUpdated: null, minCreated: null, records: 0, issues: 0 };
     else if (!conn.completedWatermark) {
-      const days = opts.initialDays ?? syncInitialDays();
-      pass = { step: "initial_open", since: new Date(now.getTime() - days * 86400000), cursor: null, startedAt: now, maxUpdated: null, minCreated: null, records: 0, issues: 0 };
-      notes.push(`First import: every open unfulfilled order of any age first, then orders updated in the last ${days} days`);
+      const since = floor;
+      pass = { step: "initial_recent", since, cursor: null, startedAt: now, maxUpdated: null, minCreated: null, records: 0, issues: 0 };
+      notes.push(`First import: orders placed in the ${opsWindowText()} (since ${day(since)}); older orders are not imported`);
     } else pass = { step: "incremental", since: new Date(conn.completedWatermark.getTime() - overlap), cursor: null, startedAt: now, maxUpdated: null, minCreated: null, records: 0, issues: 0 };
   }
-  const initialPass = pass.step === "initial_recent" || pass.step === "initial_open";
+  const initialPass = pass.step === "initial_recent";
+  // Orders placed before this are never written, whatever a page or a re-read returns.
+  const windowStart = passWindowStart(pass, floor);
   const runId = await startRun(db, conn.id, opts.kind, opts.triggeredBy ?? null, pass.since);
   if (!runId) return busyOutcome();
-  await db.update(s.sourceConnections).set(passColumns(pass)).where(eq(s.sourceConnections.id, conn.id));
+  await db.update(s.sourceConnections).set(passColumns(pass, floor)).where(eq(s.sourceConnections.id, conn.id));
   const reread = new RereadList(conn.syncRetryOrders);
   const ctx = await loadRoutingContext(db);
   let pages = 0,
@@ -333,7 +364,7 @@ export async function runShopifySync(db: DB, source: ShopifySource, opts: Shopif
       if (check && !check.ok) throw new NotConnectedError(check.error ?? "Connection check failed");
       // An order saved incomplete by an earlier run of this pass (e.g. cut short while being
       // re-read) is re-read first, so it does not wait for the end of a long import.
-      if (check && reread.items.some((x) => x.attempts === 0)) await rereadOrders(db, source, reread, { deadline, clock, runId, ctx, notes, onUpsert: () => upserted++, onlyNew: true });
+      if (check && reread.items.some((x) => x.attempts === 0)) await rereadOrders(db, source, reread, { deadline, clock, runId, ctx, notes, windowStart, onUpsert: () => upserted++, onlyNew: true });
       while (check) {
         const t0 = clock();
         if (!lastPageMs && perOrderMs > 0) pageSize = Math.max(1, Math.min(pageSize, Math.floor((deadline - t0 - 1000) / perOrderMs)));
@@ -346,7 +377,7 @@ export async function runShopifySync(db: DB, source: ShopifySource, opts: Shopif
         let page: OrdersPage;
         try {
           lastRequested = pageSize;
-          page = await source.fetchOrdersPage({ ...stepArgs(pass), cursor: pass.cursor, pageSize, deadline });
+          page = await source.fetchOrdersPage({ ...stepArgs(pass, floor), cursor: pass.cursor, pageSize, deadline });
         } catch (e) {
           if (e instanceof SyncBudgetError) {
             stopped = true;
@@ -356,7 +387,7 @@ export async function runShopifySync(db: DB, source: ShopifySource, opts: Shopif
             cursorRestarts++;
             notes.push(`Shopify no longer accepted the saved position for ${passStepLabel(pass.step, pass.since)}, so that step restarted from its beginning. Orders already imported are kept.`);
             pass = { ...pass, cursor: null };
-            await db.update(s.sourceConnections).set(passColumns(pass)).where(eq(s.sourceConnections.id, conn.id));
+            await db.update(s.sourceConnections).set(passColumns(pass, floor)).where(eq(s.sourceConnections.id, conn.id));
             continue;
           }
           throw e;
@@ -365,12 +396,11 @@ export async function runShopifySync(db: DB, source: ShopifySource, opts: Shopif
         seen += page.orders.length + page.rejected.length;
         rejected += page.rejected.length;
         for (const r of page.rejected) notes.push(`Rejected order ${r.id}: ${r.reason}`);
-        const windowStep = pass.step !== "initial_open";
         let pageTruncated = 0;
         const next: PassState = { ...pass };
         for (const o of page.orders) {
           if (o.truncated) pageTruncated++;
-          if (windowStep && (!next.maxUpdated || o.updatedAt > next.maxUpdated)) next.maxUpdated = o.updatedAt;
+          if (!next.maxUpdated || o.updatedAt > next.maxUpdated) next.maxUpdated = o.updatedAt;
           if (!next.minCreated || o.createdAt < next.minCreated) next.minCreated = o.createdAt;
           if (!maxSeenUpdated || o.updatedAt > maxSeenUpdated) maxSeenUpdated = o.updatedAt;
         }
@@ -380,11 +410,7 @@ export async function runShopifySync(db: DB, source: ShopifySource, opts: Shopif
         reread.record(page);
         if (!page.hasNextPage || !page.nextCursor) {
           next.cursor = null;
-          const after = nextStep(pass.step);
-          if (after) {
-            next.step = after;
-            notes.push(`Finished ${passStepLabel(pass.step, pass.since)}; now importing ${passStepLabel(after, pass.since)}`);
-          } else complete = true;
+          complete = true;
         } else next.cursor = page.nextCursor;
         const current = pass;
         const suggested = clampPageSize(page.suggestedPageSize ?? pageSize);
@@ -392,14 +418,14 @@ export async function runShopifySync(db: DB, source: ShopifySource, opts: Shopif
         await db.transaction(async (tx) => {
           for (const o of page.orders) {
             if (o.truncated) notes.push(`Order ${o.orderNumber} has more line items than one read returns; saved as incomplete and re-read on its own later`);
-            const r = await upsertOrder(tx, o, ctx, { syncRunId: runId, importedVia: source.mode === "demo" ? "fixture" : "api" });
+            const r = await upsertOrder(tx, o, ctx, { syncRunId: runId, importedVia: source.mode === "demo" ? "fixture" : "api", windowStart });
             if (!r.skipped) upserted++;
           }
           // Progress is saved with the page's orders: a run cut off here resumes after this page.
           if (!complete) {
             const ok = await tx
               .update(s.sourceConnections)
-              .set({ ...passColumns(next), syncRetryOrders: reread.value, syncPageSize: suggested })
+              .set({ ...passColumns(next, floor), syncRetryOrders: reread.value, syncPageSize: suggested })
               .where(passWhere(current))
               .returning({ id: s.sourceConnections.id });
             if (!ok.length) throw new PassSupersededError();
@@ -422,7 +448,7 @@ export async function runShopifySync(db: DB, source: ShopifySource, opts: Shopif
       // Remember what worked, so the next run does not start small and grow again.
       if (pages > 0) await db.update(s.sourceConnections).set({ syncOrderMs: perOrderMs, syncPageSize: savedPageSize }).where(eq(s.sourceConnections.id, conn.id));
       if (complete) {
-        await rereadOrders(db, source, reread, { deadline, clock, runId, ctx, notes, onUpsert: () => upserted++ });
+        await rereadOrders(db, source, reread, { deadline, clock, runId, ctx, notes, windowStart, onUpsert: () => upserted++ });
         return await finishPass(db, conn, check?.status ?? null, pass, initialPass, reread, { runId, pages, seen, upserted, rejected, notes, source });
       }
     }
@@ -469,7 +495,7 @@ async function rereadOrders(
   db: DB,
   source: ShopifySource,
   list: RereadList,
-  r: { deadline: number; clock: () => number; runId: string; ctx: Awaited<ReturnType<typeof loadRoutingContext>>; notes: string[]; onUpsert: () => void; onlyNew?: boolean },
+  r: { deadline: number; clock: () => number; runId: string; ctx: Awaited<ReturnType<typeof loadRoutingContext>>; notes: string[]; windowStart: Date; onUpsert: () => void; onlyNew?: boolean },
 ) {
   if (!source.fetchOrder) return;
   const due = list.items.filter((x) => (r.onlyNew ? x.attempts === 0 : x.attempts < MAX_REREAD_ATTEMPTS)).slice(0, r.onlyNew ? 1 : REREADS_PER_RUN);
@@ -496,7 +522,14 @@ async function rereadOrders(
       continue;
     }
     const order = got.order;
-    const res = await db.transaction((tx) => upsertOrder(tx, order, r.ctx, { syncRunId: r.runId, importedVia: source.mode === "demo" ? "fixture" : "api" }));
+    // Placed before the operations window: never imported, so it leaves the list (otherwise
+    // one old order would keep the source "Coverage incomplete" for ever).
+    if (order.createdAt < r.windowStart) {
+      list.remove(item.id);
+      r.notes.push(`Order ${order.orderNumber} was placed more than ${opsWindowDays()} days ago; not imported and removed from the re-read list`);
+      continue;
+    }
+    const res = await db.transaction((tx) => upsertOrder(tx, order, r.ctx, { syncRunId: r.runId, importedVia: source.mode === "demo" ? "fixture" : "api", windowStart: r.windowStart }));
     if (!res.skipped) r.onUpsert();
     if (order.truncated) item.reason = "more line items or fulfillments than one read returns (over 50); record incomplete — check it in Shopify";
     else {
@@ -528,7 +561,7 @@ async function finishPass(
   let coverageNotes = conn.coverageNotes;
   if (initialPass && pass.since) {
     oldestCoveredAt = minOf(conn.oldestCoveredAt, pass.since);
-    const line = `First Shopify import: orders from ${day(pass.since)}, plus all open unfulfilled orders of any age.`;
+    const line = `First Shopify import: orders placed since ${day(pass.since)} (${opsWindowText()}).`;
     coverageNotes = [...(conn.coverageNotes ?? "").split("\n").filter((l) => l && !l.startsWith("First Shopify import:")), line].join("\n");
   } else if (pass.step === "full") oldestCoveredAt = minOf(conn.oldestCoveredAt, pass.minCreated);
   if (passClean) r.notes.push(`Up to date: ${pass.records} orders read in this sync`);
@@ -551,7 +584,7 @@ async function finishPass(
       // The re-read list (not the source) made it "Coverage incomplete": once empty, it is connected again.
       status: listed ? "coverage_incomplete" : fixStatus || (conn.syncRetryOrders?.length ?? 0) > 0 ? "connected" : conn.status,
       syncRetryOrders: reread.value,
-      ...passColumns(null),
+      ...passColumns(null, new Date()),
     })
     .where(and(eq(s.sourceConnections.id, conn.id), eq(s.sourceConnections.syncPassStartedAt, pass.startedAt)))
     .returning({ id: s.sourceConnections.id });
@@ -583,6 +616,11 @@ export const CARRIER_ROUND = "carrier_round";
  * many AWBs there are and however often the schedule runs. AWBs whose call failed (network,
  * HTTP) stay due and are asked again; an AWB whose answer could not be read is counted as an
  * issue but does not hold the round open.
+ *
+ * Operations window (owner's rule): parcels of orders placed before the window start are not
+ * tracked any more (they are never due, so they cannot hold a round open). Unmatched parcels
+ * are tracked while they were booked (or added) inside the window, so a fresh AWB from a
+ * manifest or "Add AWBs to tracking" is still followed until it matches an order.
  */
 export async function runCarrierSync(
   db: DB,
@@ -594,6 +632,8 @@ export async function runCarrierSync(
     batchSize?: number;
     /** AWBs asked within this many minutes before a round starts are fresh and not asked again in it (not on backfill). Default 10. */
     freshMinutes?: number;
+    /** Clock for the operations window (default: the real time of this run). Demo seeding passes its anchor. */
+    now?: Date;
   } & BudgetOptions,
 ): Promise<SyncOutcome> {
   const clock = opts.clock ?? Date.now;
@@ -628,6 +668,9 @@ export async function runCarrierSync(
     if (!check.ok) throw new NotConnectedError(check.error ?? "Connection check failed");
     const mappings = await db.select().from(s.statusMappings).where(eq(s.statusMappings.carrier, source.carrier));
     const recheckSince = new Date(Date.now() - (opts.recheckDays ?? 14) * 86400000);
+    // Today's window (not the round's start: a round can continue for days after failures).
+    const windowStart = opsWindowStart(opts.now ?? new Date());
+    const windowIso = windowStart.toISOString();
     const known = await db
       .select({ awb: s.parcels.awb, lastTrackedAt: s.parcels.lastTrackedAt })
       .from(s.parcels)
@@ -636,6 +679,12 @@ export async function runCarrierSync(
           eq(s.parcels.carrierAccountId, source.carrierAccountId),
           eq(s.parcels.pieceId, ""),
           or(notInArray(s.parcels.physicalState, TERMINAL), isNull(s.parcels.deliveredAt), gte(s.parcels.deliveredAt, recheckSince)),
+          // Inside the operations window: the parcel's order was placed in it, or (no order yet)
+          // the parcel itself was booked / added in it.
+          or(
+            sql`exists (select 1 from orders wo where wo.id = ${s.parcels.orderId} and wo.source_created_at >= ${windowIso}::timestamptz)`,
+            and(isNull(s.parcels.orderId), sql`coalesce(${s.parcels.bookedAt}, ${s.parcels.createdAt}) >= ${windowIso}::timestamptz`),
+          ),
         ),
       )
       .orderBy(sql`${s.parcels.lastTrackedAt} asc nulls first`, asc(s.parcels.awb));
@@ -658,8 +707,10 @@ export async function runCarrierSync(
       seen += shipments.length;
     };
     const listed = new Set<string>();
+    let oldSkipped = 0;
     if (source.capabilities.listByDate && source.listShipments) {
-      const since = conn.completedWatermark ? new Date(conn.completedWatermark.getTime() - 3600000) : new Date(Date.now() - 180 * 86400000);
+      // Never further back than the operations window.
+      const since = conn.completedWatermark ? new Date(Math.max(conn.completedWatermark.getTime() - 3600000, windowStart.getTime())) : windowStart;
       let cursor: string | null = null;
       do {
         if (clock() + MIN_CALL_MS > deadline) {
@@ -668,9 +719,14 @@ export async function runCarrierSync(
         }
         const page = await source.listShipments({ since, cursor });
         for (const sh of page.shipments) listed.add(sh.awb);
-        await write(page.shipments, page.shipments.map((x) => x.awb));
+        // A listing returns every shipment with news since `since`, whatever its order's age:
+        // parcels of orders placed before the window are skipped (not tracked any more).
+        const inWindow = await shipmentsInWindow(db, source.carrierAccountId, page.shipments, windowStart);
+        oldSkipped += page.shipments.length - inWindow.length;
+        await write(inWindow, inWindow.map((x) => x.awb));
         cursor = page.nextCursor;
       } while (cursor);
+      if (oldSkipped) notes.push(`${oldSkipped} parcel(s) of orders older than ${opsWindowDays()} days skipped (not tracked any more)`);
     }
     // Due in this round: not checked since the round started (minus the fresh window).
     const freshMs = opts.kind === "backfill" ? 0 : (opts.freshMinutes ?? 10) * 60000;
@@ -762,6 +818,30 @@ export async function runCarrierSync(
       .where(eq(s.sourceConnections.id, conn.id));
     return { runId, status: "failed", recordsSeen: seen, recordsUpserted: upserted, recordsRejected: rejected, watermarkAdvanced: false, error: msg, notes };
   }
+}
+
+/**
+ * The listed shipments whose parcel is inside the operations window: its order was placed in
+ * the window, or (no order yet) the parcel was booked / added in it. A shipment for a parcel
+ * not seen before counts by the carrier's booking date (unknown: kept, it is new to us).
+ */
+async function shipmentsInWindow(db: DB, carrierAccountId: string, shipments: NormalizedShipment[], windowStart: Date): Promise<NormalizedShipment[]> {
+  if (!shipments.length) return [];
+  const key = (sh: NormalizedShipment) => (sh.pieceId && sh.parentAwb ? sh.parentAwb : sh.awb).trim().toUpperCase();
+  const awbs = [...new Set(shipments.map(key))];
+  const rows = await db
+    .select({ awb: s.parcels.awb, orderId: s.parcels.orderId, bookedAt: s.parcels.bookedAt, createdAt: s.parcels.createdAt, orderCreatedAt: s.orders.sourceCreatedAt })
+    .from(s.parcels)
+    .leftJoin(s.orders, eq(s.orders.id, s.parcels.orderId))
+    .where(and(eq(s.parcels.carrierAccountId, carrierAccountId), eq(s.parcels.pieceId, ""), inArray(s.parcels.awb, awbs)));
+  const byAwb = new Map(rows.map((r) => [r.awb.toUpperCase(), r]));
+  const start = windowStart.getTime();
+  return shipments.filter((sh) => {
+    const p = byAwb.get(key(sh));
+    if (!p) return !sh.bookedAt || sh.bookedAt.getTime() >= start;
+    if (p.orderId) return !!p.orderCreatedAt && p.orderCreatedAt.getTime() >= start;
+    return (p.bookedAt ?? p.createdAt).getTime() >= start;
+  });
 }
 
 function maxOf(a: Date | null, b: Date | null) {

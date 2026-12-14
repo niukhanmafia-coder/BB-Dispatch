@@ -15,6 +15,8 @@ export default defineConfig({
     testTimeout: 60000,
     hookTimeout: 120000,
     pool: "forks",
+    // The demo's clock (see the file): results do not change as real time passes.
+    setupFiles: ["./tests/support/clock.ts"],
     env: { TZ: "UTC", DATABASE_URL: "pglite://memory", ALEX_ENABLED: "false", ANTHROPIC_API_KEY: "", LOG_LEVEL: "error" },
   },
 });

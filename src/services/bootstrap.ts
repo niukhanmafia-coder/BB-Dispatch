@@ -10,9 +10,10 @@ import { BUNDLES, CALENDARS, CARRIER_ACCOUNTS, CONNECTIONS, DEMO_STATUS_MAPPINGS
 
 export async function bootstrapConfig(db: DB, opts: { mode: "demo" | "live" }) {
   await db.transaction(async (tx) => {
-    await tx.insert(s.stores).values(STORES).onConflictDoNothing();
+    // Stores point at their default warehouse and carrier account, so those come first.
     await tx.insert(s.warehouses).values(WAREHOUSES).onConflictDoNothing();
     await tx.insert(s.carrierAccounts).values(CARRIER_ACCOUNTS).onConflictDoNothing();
+    await tx.insert(s.stores).values(STORES).onConflictDoNothing();
     await tx.insert(s.lanes).values(LANES).onConflictDoNothing();
     const cals = await tx.select({ id: s.carrierCalendars.id }).from(s.carrierCalendars).limit(1);
     if (!cals.length) await tx.insert(s.carrierCalendars).values(CALENDARS);
@@ -30,7 +31,7 @@ export async function bootstrapConfig(db: DB, opts: { mode: "demo" | "live" }) {
 /** Wipes ALL operational and configuration data. Demo reset only — refused in production by the caller. */
 export async function wipeAll(db: DB) {
   const tables = [
-    "shopify_tracking_updates", "alex_activity", "alex_briefs", "sop_experiments", "dispatch_batch_parcels", "dispatch_batches", "audit_log", "review_cases",
+    "shopify_oauth_states", "shopify_credentials", "shopify_tracking_updates", "alex_activity", "alex_briefs", "sop_experiments", "dispatch_batch_parcels", "dispatch_batches", "audit_log", "review_cases",
     "washer_ledger_entries", "import_batches", "restock_proposals", "holds", "stock_notices", "allocations", "evidence", "carrier_events",
     "parcels", "preorders", "fulfillment_splits", "obligations", "shopify_fulfillments", "order_lines", "orders", "jobs", "sync_runs",
     "source_connections", "status_mappings", "bundle_components", "skus", "carrier_calendars", "lanes", "carrier_accounts", "warehouses",

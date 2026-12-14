@@ -100,17 +100,16 @@ export const ORDER_QUERY_COST = estimateQueryCost(ORDER_QUERY);
 
 /**
  * Shopify order search strings (https://shopify.dev/docs/api/usage/search-syntax and the
- * `query` argument of the Admin GraphQL `orders` query):
- *  - time window:      updated_at:>='2026-09-15T06:00:00.000Z'   (dates must be quoted)
- *  - open unfulfilled: status:open -fulfillment_status:fulfilled  (any age; "-" = NOT)
- * The negation keeps every open order that is not fully fulfilled (unfulfilled, partial,
- * scheduled, on hold, in progress, request declined …), so none is missed.
+ * `query` argument of the Admin GraphQL `orders` query). Dates must be quoted; terms
+ * separated by a space must all match (implicit AND):
+ *  - placed in the operations window: created_at:>='2026-09-15T20:00:00.000Z'
+ *  - changed since the watermark:     updated_at:>='2026-12-14T06:00:00.000Z'
+ * Every pass is floored at the operations window (src/domain/window.ts): orders placed before
+ * it are never read, so they are never imported (owner's rule: last 90 days only).
  */
-export const OPEN_UNFULFILLED_SEARCH = "status:open -fulfillment_status:fulfilled";
-
-export function buildOrdersSearch(args: { updatedSince: Date | null; openUnfulfilled?: boolean }): string | null {
+export function buildOrdersSearch(args: { updatedSince: Date | null; createdSince?: Date | null }): string | null {
   const parts: string[] = [];
+  if (args.createdSince) parts.push(`created_at:>='${args.createdSince.toISOString()}'`);
   if (args.updatedSince) parts.push(`updated_at:>='${args.updatedSince.toISOString()}'`);
-  if (args.openUnfulfilled) parts.push(OPEN_UNFULFILLED_SEARCH);
   return parts.length ? parts.join(" ") : null;
 }

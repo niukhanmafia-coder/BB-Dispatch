@@ -20,6 +20,7 @@
  * order and fulfillment GIDs, carrier, AWB, location names and counts. Never customer data,
  * tokens or response bodies.
  */
+import { inOpsWindow, tooOldMessage } from "@/domain/window";
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -48,12 +49,12 @@ import {
   timeLeft,
   TrackingReadError,
   TrackingWriteBlocked,
-  trackingWriterFor,
   TRACKING_WRITE_SCOPES,
   type Deadline,
   type MutationOutcome,
   type TrackingInput,
 } from "@/adapters/shopify/tracking-write";
+import { resolveTrackingWriter } from "@/adapters/registry";
 import { audit } from "./audit";
 import { requireCan, requireStore, ValidationError, type Actor } from "./actor";
 
@@ -65,14 +66,14 @@ const ORDER_GID_RE = /^gid:\/\/shopify\/Order\/[0-9]{1,20}$/;
 
 /** Injection points for tests (mocked fetch, fake clock). Production passes nothing. */
 export interface TrackingDeps {
-  writerFor?: (storeId: "me" | "ksa") => ShopifyTrackingWriter;
+  writerFor?: (storeId: string) => ShopifyTrackingWriter | Promise<ShopifyTrackingWriter>;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   /** Skip the reconcile run after a save/push (tests that only look at rows). */
   skipReconcile?: boolean;
 }
 
-export type GateCode = "demo" | "disabled" | "not_production" | "connection_not_live" | "not_api_order" | "scope_missing" | "shopify_unreachable";
+export type GateCode = "demo" | "disabled" | "not_production" | "connection_not_live" | "needs_reconnect" | "not_api_order" | "scope_missing" | "shopify_unreachable";
 export type TrackingMode = "live" | "off" | "demo";
 
 const STORE_NAME = (storeId: string) => storeId.toUpperCase();
@@ -87,6 +88,8 @@ export function gateMessage(code: GateCode, storeId: string): string {
       return "Only the production app sends tracking to Shopify. The AWB is saved in the app.";
     case "connection_not_live":
       return `The ${STORE_NAME(storeId)} Shopify store is not connected live. The AWB is saved in the app.`;
+    case "needs_reconnect":
+      return `Shopify ${STORE_NAME(storeId)} needs to be reconnected by the Admin / Owner before tracking can be sent. The AWB is saved in the app.`;
     case "not_api_order":
       return "This order was imported from a file, not from Shopify's API, so it can't be updated in Shopify. The AWB is saved in the app.";
     case "scope_missing":
@@ -127,9 +130,10 @@ export async function trackingWriteGate(db: Executor, order: Pick<Order, "storeI
   const no = (code: GateCode) => ({ live: false as const, code, message: gateMessage(code, order.storeId) });
   let writer: ShopifyTrackingWriter;
   try {
-    writer = (deps.writerFor ?? ((id) => trackingWriterFor(id, { sleep: deps.sleep })))(order.storeId === "ksa" ? "ksa" : "me");
+    // The order's own store only: its saved "Connect store" token, or ME/KSA env credentials.
+    writer = deps.writerFor ? await deps.writerFor(order.storeId) : await resolveTrackingWriter(db, order.storeId, { sleep: deps.sleep });
   } catch (e) {
-    if (e instanceof TrackingWriteBlocked) return no(e.code === "demo" ? "demo" : "connection_not_live");
+    if (e instanceof TrackingWriteBlocked) return no(e.code === "demo" ? "demo" : e.code === "needs_reconnect" ? "needs_reconnect" : "connection_not_live");
     return no("connection_not_live");
   }
   const deadline = d ?? makeDeadline(20_000, deps.now);
@@ -188,7 +192,7 @@ function parse<T extends z.ZodTypeAny>(schema: T, input: unknown): z.output<T> {
 /** The carrier account for this carrier and store (§B.2): the lane's account first. */
 export async function resolveCarrierAccount(db: Executor, order: Pick<Order, "storeId" | "laneId">, carrier: TrackingCarrier, requested?: string) {
   const accounts = (await db.select().from(s.carrierAccounts).where(eq(s.carrierAccounts.carrier, carrier))).filter((a) => a.storeIds.includes(order.storeId));
-  if (!accounts.length) throw new ValidationError(carrier === "geohaul" ? "GeoHaul is only used for KSA orders" : "No SMSA account ships for this store");
+  if (!accounts.length) throw new ValidationError(carrier === "geohaul" ? "GeoHaul does not ship for this store's orders" : "No SMSA account ships for this store");
   if (requested) {
     const a = accounts.find((x) => x.id === requested);
     if (!a) throw new ValidationError("That carrier account does not ship for this store");
@@ -202,12 +206,18 @@ export async function resolveCarrierAccount(db: Executor, order: Pick<Order, "st
   return accounts.find((a) => a.id === laneAccount) ?? accounts.find((a) => a.storeIds[0] === order.storeId) ?? accounts[0];
 }
 
-async function loadOrder(db: Executor, actor: Actor, orderId: string) {
+/**
+ * The order, in the actor's stores and inside the operations window (owner's rule: tracking of
+ * orders placed more than 90 days ago is not updated). Checked before any Shopify call.
+ */
+async function loadOrder(db: Executor, actor: Actor, orderId: string, now: Date) {
   const [o] = await db.select().from(s.orders).where(eq(s.orders.id, orderId));
   if (!o) throw new ValidationError("Order not found");
   requireStore(actor, o.storeId);
+  if (!inOpsWindow(o.sourceCreatedAt, now)) throw new ValidationError(tooOldMessage());
   return o;
 }
+const clockOf = (deps: TrackingDeps) => new Date(deps.now ? deps.now() : Date.now());
 
 /** Another order already uses this AWB (§C.4 step 2). The order number only when the actor can see that store. */
 async function awbInUse(db: Executor, actor: Actor, orderId: string, awb: string): Promise<string | null> {
@@ -338,7 +348,7 @@ function ownFulfillmentIds(row: Row | undefined, state: FulfillmentState, awb: s
 export async function previewTrackingUpdate(db: DB, actor: Actor, input: PreviewInput, deps: TrackingDeps = {}): Promise<TrackingPreview> {
   requireCan(actor, "tracking.update");
   const inp = parse(baseInput, input);
-  const order = await loadOrder(db, actor, inp.orderId);
+  const order = await loadOrder(db, actor, inp.orderId, clockOf(deps));
   const awb = normalizeAwb(inp.awb);
   const problem = awbProblem(awb, order.orderNumber);
   if (problem) throw new ValidationError(problem);
@@ -405,7 +415,7 @@ const result = (row: Pick<Row, "id"> | null, status: TrackingPushResult["status"
 export async function pushTrackingUpdate(db: DB, actor: Actor, input: PushInput, deps: TrackingDeps = {}): Promise<TrackingPushResult> {
   requireCan(actor, "tracking.update");
   const inp = parse(pushInput, input);
-  const order = await loadOrder(db, actor, inp.orderId);
+  const order = await loadOrder(db, actor, inp.orderId, clockOf(deps));
   const awb = normalizeAwb(inp.awb);
   const problem = awbProblem(awb, order.orderNumber);
   if (problem) throw new ValidationError(problem);
@@ -483,7 +493,7 @@ export async function retryTrackingUpdate(db: DB, actor: Actor, input: RetryInpu
   const inp = parse(retryInput, input);
   const [row] = await db.select().from(s.shopifyTrackingUpdates).where(eq(s.shopifyTrackingUpdates.id, inp.updateId));
   if (!row) throw new ValidationError("Tracking update not found");
-  const order = await loadOrder(db, actor, row.orderId);
+  const order = await loadOrder(db, actor, row.orderId, clockOf(deps));
   const nowMs = deps.now ? deps.now() : Date.now();
   const lastMs = row.lastAttemptAt?.getTime() ?? 0;
   const expiredSending = row.status === "sending" && !!row.lockedUntil && row.lockedUntil.getTime() < nowMs;
@@ -876,7 +886,7 @@ export interface TrackingCard {
 export async function listTrackingUpdates(db: DB, actor: Actor, orderId: string, now = new Date()): Promise<TrackingCard> {
   requireCan(actor, "tracking.update");
   if (!/^[0-9a-f-]{36}$/i.test(orderId)) throw new ValidationError("Order not found");
-  const order = await loadOrder(db, actor, orderId);
+  const order = await loadOrder(db, actor, orderId, now);
   const st = await staticGate(db, order);
   const rows = await db.select().from(s.shopifyTrackingUpdates).where(eq(s.shopifyTrackingUpdates.orderId, order.id)).orderBy(desc(s.shopifyTrackingUpdates.createdAt));
   const fulfillments = await db.select().from(s.shopifyFulfillments).where(eq(s.shopifyFulfillments.orderId, order.id));
@@ -886,11 +896,14 @@ export async function listTrackingUpdates(db: DB, actor: Actor, orderId: string,
     const [lane] = await db.select({ acct: s.lanes.carrierAccountId }).from(s.lanes).where(eq(s.lanes.id, order.laneId));
     laneCarrier = (accounts.find((a) => a.id === lane?.acct)?.carrier as TrackingCarrier | undefined) ?? null;
   }
+  const [storeRow] = await db.select({ defaultCarrier: s.stores.defaultCarrier }).from(s.stores).where(eq(s.stores.id, order.storeId));
+  const storeDefault = (storeRow?.defaultCarrier ?? null) as TrackingCarrier | null;
   const carrierOf = (company: string | null): TrackingCarrier | null => (company ? (/geo\s*haul/i.test(company) ? "geohaul" : /smsa/i.test(company) ? "smsa" : null) : null);
   return {
     mode: st.live ? "live" : st.code === "demo" ? "demo" : "off",
     gate: st.live ? null : { code: st.code, message: st.message },
-    defaultCarrier: laneCarrier ?? (order.storeId === "ksa" ? "geohaul" : "smsa"),
+    // No lane: the store's own default (KSA: GeoHaul, ME: SMSA), else the first carrier that ships for it.
+    defaultCarrier: laneCarrier ?? storeDefault ?? ((accounts[0]?.carrier as TrackingCarrier | undefined) ?? "smsa"),
     accounts: accounts.map((a) => ({ carrier: a.carrier, id: a.id, label: a.label })),
     onShopify: fulfillments
       .filter((f) => f.trackingNumbers.length || f.trackingCompany)

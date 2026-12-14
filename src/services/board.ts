@@ -7,6 +7,10 @@
  * Tile counts and the rows behind each tile therefore always come from the same pass.
  *
  * Rows carry no customer data: no names, contact details, addresses, cities, prices or IDs.
+ *
+ * Operations window (owner's rule, src/domain/window.ts): only orders placed in the last 90
+ * days are ever loaded here — open and closed alike — so every screen and count built on this
+ * read path (board, needs action, sidebar badge, home cards, team, ALEX send lists) follows it.
  */
 import { cache } from "react";
 import { and, desc, eq, gte, inArray, lt, not, or, sql, type SQL } from "drizzle-orm";
@@ -16,6 +20,7 @@ import { deriveOrderStage, needsActionRank, NEW_ORDER_STEP, NEXT_STEP, OPEN_STAG
 import { can } from "@/auth/rbac";
 import { OPEN_STATUSES } from "@/domain/status";
 import { addDays, localDate, OPS_TZ, zonedToUtc } from "@/domain/time";
+import { opsWindowDays, opsWindowStart, opsWindowStartDate } from "@/domain/window";
 import { isDemoMode } from "@/lib/demo";
 import { log } from "@/lib/log";
 import { freshness } from "@/sync/engine";
@@ -25,8 +30,8 @@ import { openclawConfig, type OpenClawMode } from "./openclaw-config";
 import { storeScope, type StoreFilter } from "./queries";
 
 /**
- * Most CLOSED (delivered / cancelled) orders loaded for one board view. Open orders are never
- * capped: "nothing is silently hidden". When the cap is hit the board says so (`capped`).
+ * Most CLOSED (delivered / cancelled) orders loaded for one board view. Open orders of the
+ * operations window are never capped. When the cap is hit the board says so (`capped`).
  * Mutable only so tests can lower it.
  */
 export const boardLimits = { closedCap: 5000 };
@@ -40,13 +45,13 @@ export interface BoardFilters {
   store?: StoreFilter; // default "all"
   stage?: OrderStage | "all" | "open" | "not_delivered"; // default "all"
   q?: string; // order # (with/without '#') or AWB, exact
-  from?: string; // YYYY-MM-DD GST, inclusive; ignored when needsAction or q
+  from?: string; // YYYY-MM-DD GST, inclusive; ignored when needsAction or q; never before the window start
   to?: string;
   lateOnly?: boolean;
   withOpenClaw?: boolean; // only orders that have any OpenClaw item
   /** "with": ALEX has the order right now (open request, or ALEX reported it done); "none": not with ALEX. */
   alexState?: "with" | "none";
-  needsAction?: boolean; // all dates, needsAction rows only, A.4 sort
+  needsAction?: boolean; // whole window, needsAction rows only, A.4 sort
   orderIds?: string[]; // internal (preview/send/summary)
   page?: number; // 1-based
   pageSize?: number; // default 50, max 100
@@ -76,7 +81,7 @@ export interface OpenClawItemView {
 }
 export interface BoardRow {
   orderId: string;
-  storeId: "me" | "ksa";
+  storeId: string;
   orderNumber: string;
   orderedAt: Date;
   items: string; // "Sterilizer Dryer ×2, One Step Food Maker +1 more"
@@ -102,7 +107,8 @@ export interface BoardRow {
   /** "Pre-order – stock arrived Sat 12 Dec" when the order became ready long after it was placed. */
   readyNote: string | null;
 }
-export type StageCounts = Record<OrderStage, { all: number; me: number; ksa: number }>;
+/** Orders per stage: in total and per store id (stores with none are absent). */
+export type StageCounts = Record<OrderStage, { all: number; byStore: Record<string, number> }>;
 export interface BoardResult {
   rows: BoardRow[];
   total: number;
@@ -115,8 +121,13 @@ export interface BoardResult {
   needsActionCount: number;
   /** New orders in `base`: how many ALEX has right now, and how many nobody has sent yet. */
   newAlex: { withAlex: number; notSent: number };
-  /** Date range for DELIVERED and CANCELLED orders only; open orders are shown from all dates. */
-  range: { from: string; to: string } | null;
+  /**
+   * Date range for DELIVERED and CANCELLED orders only; open orders are shown from the whole
+   * operations window. `clamped`: the asked range started before the window and was moved.
+   */
+  range: { from: string; to: string; clamped: boolean } | null;
+  /** The operations window: only orders placed on or after `startDate` (UAE) are shown. */
+  window: { days: number; startDate: string };
   /** True when more closed orders matched than the board loads (open orders are never capped). */
   capped: boolean;
   banners: { demo: boolean; trackingUnverified: boolean; staleStores: string[]; freshness: FreshnessItem[] };
@@ -200,21 +211,31 @@ export function searchCondition(q: string): SQL {
 
 const cleanTitle = (t: string) => t.replace(/\s*\((placeholder[^)]*|bundle)\)\s*$/i, "").trim();
 
+export interface DeriveOptions {
+  /**
+   * false: also orders placed before the operations window. ONLY for internal housekeeping
+   * that closes ALEX items from tracking (refreshOpenClawItems) — never for anything shown.
+   */
+  window?: boolean;
+}
+
 /**
- * Loads and derives orders matching `where` within `storeIds` (test orders excluded).
- * Orders with neither items nor a matched parcel are left out (e.g. gift cards).
+ * Loads and derives orders matching `where` within `storeIds` (test orders excluded), placed
+ * inside the operations window. Orders with neither items nor a matched parcel are left out
+ * (e.g. gift cards).
  */
-export async function deriveOrders(db: DB, storeIds: string[], where: SQL | undefined, now: Date): Promise<DerivedOrder[]> {
-  return (await deriveOrdersCapped(db, storeIds, where, now)).orders;
+export async function deriveOrders(db: DB, storeIds: string[], where: SQL | undefined, now: Date, opts: DeriveOptions = {}): Promise<DerivedOrder[]> {
+  return (await deriveOrdersCapped(db, storeIds, where, now, undefined, opts)).orders;
 }
 
 /** Like deriveOrders; with `cap`, loads at most `cap` orders (newest first) and says whether more matched. */
-export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL | undefined, now: Date, cap?: number): Promise<{ orders: DerivedOrder[]; capped: boolean }> {
+export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL | undefined, now: Date, cap?: number, opts: DeriveOptions = {}): Promise<{ orders: DerivedOrder[]; capped: boolean }> {
   if (!storeIds.length) return { orders: [], capped: false };
+  const inWindow = opts.window === false ? undefined : gte(s.orders.sourceCreatedAt, opsWindowStart(now));
   const q = db
     .select({ id: s.orders.id, storeId: s.orders.storeId, orderNumber: s.orders.orderNumber, shopifyOrderId: s.orders.shopifyOrderId, createdAt: s.orders.sourceCreatedAt, cancelledAt: s.orders.cancelledAt })
     .from(s.orders)
-    .where(and(inArray(s.orders.storeId, storeIds), eq(s.orders.test, false), where))
+    .where(and(inArray(s.orders.storeId, storeIds), eq(s.orders.test, false), inWindow, where))
     .orderBy(desc(s.orders.sourceCreatedAt));
   const orders = cap != null ? await q.limit(cap + 1) : await q;
   let capped = false;
@@ -371,7 +392,7 @@ export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL 
     out.push({
       row: {
         orderId: o.id,
-        storeId: o.storeId as "me" | "ksa",
+        storeId: o.storeId,
         orderNumber: o.orderNumber,
         orderedAt: o.createdAt,
         items: itemsText,
@@ -420,7 +441,7 @@ export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL 
 }
 
 /**
- * Every open order in these stores, derived once per request (React `cache`): the sidebar
+ * Every open order of the operations window in these stores, derived once per request (React `cache`): the sidebar
  * badge, the home page and Needs action share one pass. Callers must not mutate the result.
  */
 const openOrdersCached = cache((db: DB, storesKey: string, nowMs: number) => deriveOrders(db, storesKey ? storesKey.split(",") : [], openOrderCondition(), new Date(nowMs)));
@@ -434,7 +455,7 @@ export const requestNow = cache(() => new Date());
 /** The home card "Not delivered yet": picked up (or with a problem) but not delivered. */
 export const NOT_DELIVERED_STAGES: OrderStage[] = ["on_the_way", "out_for_delivery", "problem"];
 
-const emptyCounts = (): StageCounts => Object.fromEntries(STAGE_ORDER.map((st) => [st, { all: 0, me: 0, ksa: 0 }])) as StageCounts;
+const emptyCounts = (): StageCounts => Object.fromEntries(STAGE_ORDER.map((st) => [st, { all: 0, byStore: {} }])) as StageCounts;
 
 /** A.4 sort: late, problem, new, rest; oldest order first within each group. */
 export function needsActionSort(a: BoardRow, b: BoardRow) {
@@ -445,8 +466,11 @@ const FRESH_RANK: Record<string, number> = { Live: 0, Demo: 0, "Coverage incompl
 
 export async function boardBanners(db: DB, storeIds: string[], now: Date): Promise<BoardResult["banners"]> {
   const conns = await db.select().from(s.sourceConnections);
+  // A carrier connection counts for the stores its carrier account ships for (GeoHaul: KSA).
+  const accountStores = new Map((await db.select({ id: s.carrierAccounts.id, storeIds: s.carrierAccounts.storeIds }).from(s.carrierAccounts)).map((a) => [a.id, a.storeIds ?? []]));
+  const servesScope = (c: (typeof conns)[number]) => (accountStores.get(c.carrierAccountId ?? c.id) ?? []).some((x) => storeIds.includes(x));
   const fresh: FreshnessItem[] = (["shopify", "smsa", "geohaul"] as const).flatMap((kind) => {
-    const cs = conns.filter((c) => c.kind === kind && (kind !== "shopify" || (c.storeId && storeIds.includes(c.storeId))) && (kind !== "geohaul" || storeIds.includes("ksa")));
+    const cs = conns.filter((c) => c.kind === kind && (kind !== "shopify" || (c.storeId && storeIds.includes(c.storeId))) && (kind !== "geohaul" || servesScope(c)));
     if (!cs.length) return [];
     const labels = cs.map((c) => freshness(c, now).label);
     const worst = labels.sort((a, b) => (FRESH_RANK[b] ?? 1) - (FRESH_RANK[a] ?? 1))[0];
@@ -476,13 +500,18 @@ export async function boardSelection(db: DB, actor: Actor, f: BoardFilters, now 
   const q = f.q?.trim().slice(0, 60);
   const ignoreDates = !!f.needsAction || !!q || !!f.orderIds;
   const today = localDate(now, OPS_TZ);
+  const windowDate = opsWindowStartDate(now);
   let from = validDate(f.from) ?? addDays(today, -(DEFAULT_RANGE_DAYS - 1));
   let to = validDate(f.to) ?? today;
   if (from > to) [from, to] = [to, from];
+  // The range never reaches before the operations window (the date inputs' `min` is only a hint).
+  let clamped = false;
+  if (from < windowDate) [from, clamped] = [windowDate, true];
+  if (to < windowDate) [to, clamped] = [windowDate, true];
   const fromUtc = zonedToUtc(from, "00:00", OPS_TZ);
   const toUtc = zonedToUtc(addDays(to, 1), "00:00", OPS_TZ);
 
-  // Open orders: every date, never capped. Closed (delivered / cancelled): only the date range.
+  // Open orders: the whole operations window, never capped. Closed (delivered / cancelled): only the date range.
   let derived: DerivedOrder[];
   let capped = false;
   if (f.orderIds || q) {
@@ -516,17 +545,18 @@ export async function boardSelection(db: DB, actor: Actor, f: BoardFilters, now 
   let selected = base.filter((d) => (stage === "all" ? true : stage === "open" ? OPEN_STAGES.includes(d.row.stage) : stage === "not_delivered" ? NOT_DELIVERED_STAGES.includes(d.row.stage) : d.row.stage === stage));
   if (f.lateOnly) selected = selected.filter((d) => d.row.late);
   selected.sort(f.lateOnly || f.needsAction ? (a, b) => needsActionSort(a.row, b.row) : (a, b) => b.row.orderedAt.getTime() - a.row.orderedAt.getTime());
-  return { stores, base, selected, capped, range: ignoreDates ? null : { from, to } };
+  return { stores, base, selected, capped, range: ignoreDates ? null : { from, to, clamped }, window: { days: opsWindowDays(), startDate: windowDate } };
 }
 
 export async function orderBoard(db: DB, actor: Actor, f: BoardFilters, now = new Date()): Promise<BoardResult> {
   const pageSize = Math.max(1, Math.min(100, Math.floor(f.pageSize ?? 50)));
-  const { stores, base, selected, capped, range } = await boardSelection(db, actor, f, now);
+  const { stores, base, selected, capped, range, window } = await boardSelection(db, actor, f, now);
   const stageCounts = emptyCounts();
   const lateByStage = Object.fromEntries(STAGE_ORDER.map((st) => [st, 0])) as Record<OrderStage, number>;
   for (const { row: r } of base) {
     stageCounts[r.stage].all++;
-    stageCounts[r.stage][r.storeId]++;
+    const by = stageCounts[r.stage].byStore;
+    by[r.storeId] = (by[r.storeId] ?? 0) + 1;
     if (r.late) lateByStage[r.stage]++;
   }
   const total = selected.length;
@@ -545,6 +575,7 @@ export async function orderBoard(db: DB, actor: Actor, f: BoardFilters, now = ne
     needsActionCount: base.filter((d) => d.row.needsAction).length,
     newAlex: { withAlex: fresh.filter((d) => d.row.withAlex).length, notSent: fresh.filter((d) => !d.row.withAlex).length },
     range,
+    window,
     capped,
     banners: await boardBanners(db, stores, now),
     openclaw: { mode: cfg.mode, ...(cfg.reason ? { reason: cfg.reason } : {}) },
@@ -586,7 +617,7 @@ export interface OrderSummary {
   openclawItems: OpenClawItemView[];
 }
 
-/** Plain summary panel for one order (null when missing, a test order or out of scope). */
+/** Plain summary panel for one order (null when missing, a test order, out of scope or placed before the window). */
 export async function orderSummary(db: DB, actor: Actor, orderId: string, now = new Date()): Promise<OrderSummary | null> {
   if (!/^[0-9a-f-]{36}$/i.test(orderId)) return null;
   const [raw] = await deriveOrders(db, storeScope(actor, "all"), eq(s.orders.id, orderId), now);
@@ -613,4 +644,17 @@ export async function orderSummary(db: DB, actor: Actor, orderId: string, now = 
     ],
     openclawItems: items.map(({ i, notifyStatus }) => ({ itemId: i.id, requestId: i.requestId, status: isStaleOpenItem(i, now) ? "expired" : i.status, notifyStatus, createdAt: i.createdAt, acknowledgedAt: i.acknowledgedAt, resultAt: i.resultAt, resultAwb: i.resultAwb, resultNote: i.resultNote, resultSource: i.resultSource })),
   };
+}
+
+/**
+ * Admin / Owner only (Sources page): how many still-open orders in these stores were placed
+ * before the operations window and are therefore hidden. A count only — no order data.
+ */
+export async function hiddenOpenOrdersCount(db: DB, storeIds: string[], now: Date): Promise<number> {
+  if (!storeIds.length) return 0;
+  const [r] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(s.orders)
+    .where(and(inArray(s.orders.storeId, storeIds), eq(s.orders.test, false), lt(s.orders.sourceCreatedAt, opsWindowStart(now)), openOrderCondition()));
+  return r?.n ?? 0;
 }

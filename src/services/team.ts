@@ -12,18 +12,18 @@ import { mean, periodRange, trendDays, type Period } from "@/domain/team-kpi";
 import { freshness } from "@/sync/engine";
 import type { Actor } from "./actor";
 import { boardBanners, deriveOrders, openOrderCondition, openOrders, type BoardResult, type DerivedOrder } from "./board";
-import { storeScope, type StoreFilter } from "./queries";
+import { inOrderWindow, storeScope, type StoreFilter } from "./queries";
 
+/** A count in total and per store id (stores with none are absent). */
 export interface StoreSplit {
   all: number;
-  me: number;
-  ksa: number;
+  byStore: Record<string, number>;
 }
+/** Mean duration overall and per store id (stores with no samples are absent). */
 export interface DurationKpi {
   avgMs: number | null;
   n: number;
-  me: number | null;
-  ksa: number | null;
+  byStore: Record<string, number | null>;
 }
 export interface PersonRow {
   userId: string;
@@ -62,22 +62,22 @@ export interface TeamPerformance {
 export const PROBLEM_FIX_ACTIONS = ["resolve_case", "dismiss_case", "release_hold", "confirm_hold", "submit_handover_proof", "submit_closure", "evidence_accepted", "evidence_rejected"];
 
 const split = (rows: DerivedOrder[], pred: (d: DerivedOrder) => boolean): StoreSplit => {
-  const r = { all: 0, me: 0, ksa: 0 };
+  const r: StoreSplit = { all: 0, byStore: {} };
   for (const d of rows)
     if (pred(d)) {
       r.all++;
-      r[d.row.storeId]++;
+      r.byStore[d.row.storeId] = (r.byStore[d.row.storeId] ?? 0) + 1;
     }
   return r;
 };
 
 function durationKpi(rows: DerivedOrder[], pred: (d: DerivedOrder) => boolean, dur: (d: DerivedOrder) => number | null): DurationKpi {
-  const vals = rows.filter(pred).map((d) => ({ store: d.row.storeId, ms: dur(d) })).filter((x): x is { store: "me" | "ksa"; ms: number } => x.ms != null && x.ms >= 0);
+  const vals = rows.filter(pred).map((d) => ({ store: d.row.storeId, ms: dur(d) })).filter((x): x is { store: string; ms: number } => x.ms != null && x.ms >= 0);
+  const stores = [...new Set(vals.map((v) => v.store))];
   return {
     avgMs: mean(vals.map((v) => v.ms)),
     n: vals.length,
-    me: mean(vals.filter((v) => v.store === "me").map((v) => v.ms)),
-    ksa: mean(vals.filter((v) => v.store === "ksa").map((v) => v.ms)),
+    byStore: Object.fromEntries(stores.map((st) => [st, mean(vals.filter((v) => v.store === st).map((v) => v.ms))])),
   };
 }
 
@@ -90,8 +90,9 @@ export async function teamPerformance(db: DB, actor: Actor, opts: { store: Store
   const windowStart = new Date(Math.min(from.getTime(), zonedToUtc(days[0], "00:00", OPS_TZ).getTime()));
   const iso = windowStart.toISOString();
 
-  // Every open order (any date, never capped — the "right now" cards use only these), plus
-  // closed orders placed in the window or with parcel activity in the window.
+  // Every open order of the operations window (never capped — the "right now" cards use only
+  // these), plus closed orders placed in the period or with parcel activity in it. deriveOrders
+  // keeps both to orders placed in the last 90 days (owner's rule).
   const [open, closed] = await Promise.all([
     openOrders(db, stores, now),
     deriveOrders(
@@ -138,7 +139,7 @@ export async function teamPerformance(db: DB, actor: Actor, opts: { store: Store
     .select({ ob: s.obligations, storeId: s.orders.storeId })
     .from(s.obligations)
     .innerJoin(s.orders, eq(s.orders.id, s.obligations.orderId))
-    .where(and(inArray(s.obligations.storeId, stores), eq(s.orders.test, false), isNotNull(s.obligations.dueBy), gte(s.obligations.dueBy, from), lte(s.obligations.dueBy, to)));
+    .where(and(inArray(s.obligations.storeId, stores), eq(s.orders.test, false), inOrderWindow(now), isNotNull(s.obligations.dueBy), gte(s.obligations.dueBy, from), lte(s.obligations.dueBy, to)));
   const conns = await db.select().from(s.sourceConnections);
   const coverageOk = (storeId: string) => {
     const c = conns.find((x) => x.id === `shopify-${storeId}`);

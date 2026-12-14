@@ -139,7 +139,7 @@ Copy `.env.example` to `.env`. Secrets are read only on the server: they are nev
 | SMSA | `SMSA_{UAE,KSA}_BASE_URL`, `SMSA_{UAE,KSA}_API_KEY`, `SMSA_ENDPOINT_VERIFIED` | Coverage stays incomplete until the endpoint and scan codes are verified |
 | GeoHaul | — | Not connected until GeoHaul supplies API documentation |
 | Alex | `ANTHROPIC_API_KEY`, `ALEX_MODEL` (Sonnet only), `ALEX_*_BUDGET_USD`, `TDAI_*` | Empty key → rule-based answers and briefs; see docs/ALEX.md |
-| Worker | `SYNC_INTERVAL_MINUTES` (default 15), `SYNC_TIME_BUDGET_MS` (default 40000), `SYNC_INITIAL_DAYS` (default 90), `WORKER_CONCURRENCY`, `AGENT_RATE_LIMIT_PER_MINUTE` | Syncs are time-budgeted and resumable (docs/DEPLOY.md §3) |
+| Worker | `SYNC_INTERVAL_MINUTES` (default 15), `SYNC_TIME_BUDGET_MS` (default 40000), `OPS_WINDOW_DAYS` (default 90, clamped 30–90 (never wider than the owner's 90 days): only orders placed in this many days are imported, tracked and shown), `WORKER_CONCURRENCY`, `AGENT_RATE_LIMIT_PER_MINUTE` | Syncs are time-budgeted and resumable (docs/DEPLOY.md §3) |
 
 The connector set-up for each source is in [`docs/CONNECTORS.md`](docs/CONNECTORS.md).
 

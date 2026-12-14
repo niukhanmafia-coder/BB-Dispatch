@@ -11,6 +11,7 @@ import { OrdersFilters, StoreSwitch } from "@/components/orders/orders-filters";
 import { OrdersTable, Pagination } from "@/components/orders/orders-table";
 import { boardHref, readParams, toFilters } from "@/components/orders/params";
 import { OpenClawProvider, SendPendingButton } from "@/components/orders/send-to-openclaw";
+import { opsWindowText } from "@/domain/window";
 
 export const metadata = { title: "Needs action" };
 export const maxDuration = 60;
@@ -38,7 +39,7 @@ export default async function NeedsActionPage({ searchParams }: { searchParams: 
     <>
       <PageHeader
         title={total === 0 ? "Needs action – nothing right now" : `${total} order${total === 1 ? "" : "s"} need${total === 1 ? "s" : ""} action`}
-        subtitle={canView ? "Orders nobody has processed or sent to ALEX yet, orders with a problem, and orders running late. Oldest first." : "New orders with no AWB yet, orders with a problem, and orders running late. Oldest first."}
+        subtitle={`${canView ? "Orders nobody has processed or sent to ALEX yet, orders with a problem, and orders running late." : "New orders with no AWB yet, orders with a problem, and orders running late."} Oldest first. Orders from the ${opsWindowText()} only.`}
         actions={
           canView ? (
             <div className="flex flex-col items-start gap-2 sm:items-end">
@@ -76,7 +77,7 @@ export default async function NeedsActionPage({ searchParams }: { searchParams: 
   );
   if (!canSend) return body;
   return (
-    <OpenClawProvider canSend={canSend} filters={{ store, q: filters.q, needsAction: true, withOpenClaw: filters.withOpenClaw, alexState: filters.alexState }} scopeNote="Every New order (any date) that ALEX does not have yet, oldest first.">
+    <OpenClawProvider canSend={canSend} filters={{ store, q: filters.q, needsAction: true, withOpenClaw: filters.withOpenClaw, alexState: filters.alexState }} scopeNote={`Every New order from the ${opsWindowText()} that ALEX does not have yet, oldest first.`}>
       {body}
     </OpenClawProvider>
   );

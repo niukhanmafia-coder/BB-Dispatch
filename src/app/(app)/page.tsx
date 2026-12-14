@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { listStores } from "@/services/stores";
 import { CircleCheck, PauseCircle } from "lucide-react";
 import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
@@ -19,6 +20,7 @@ import { OpenClawProvider, SendPendingButton } from "@/components/orders/send-to
 import { StageLegend } from "@/components/orders/stage-legend";
 import { StageTiles } from "@/components/orders/stage-tiles";
 import { STAGE_ICONS, TONE_SOFT } from "@/components/orders/stage-badge";
+import { opsWindowNote, opsWindowText } from "@/domain/window";
 
 export const metadata = { title: "Orders" };
 /** "Send to ALEX" runs as a server action on this route (one notify attempt, 20 s timeout). */
@@ -75,11 +77,17 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
   const canView = can(user.role, "openclaw.view");
   const canTrack = can(user.role, "tracking.update");
   // Open orders are derived once per request (shared with the sidebar badge and this list).
-  const [board, needs, recent] = await Promise.all([
+  const [board, needs, recent, storeMeta] = await Promise.all([
     orderBoard(db, actor, filters, now),
     orderBoard(db, actor, { store, needsAction: true, pageSize: 8 }, now),
     canView ? listOpenClawRequests(db, actor, { pageSize: 5 }) : Promise.resolve(null),
+    listStores(db),
   ]);
+  // "ME (UAE)" / "KSA (Saudi)" from the stores table.
+  const storeTitle = (id: string | undefined) => {
+    const m = storeMeta.find((x) => x.id === id);
+    return m ? (m.countryLabel ? `${m.code} (${m.countryLabel})` : m.code) : (id ?? "").toUpperCase();
+  };
   const href = (over: Parameters<typeof boardHref>[2]) => boardHref("/", p, over);
   const range = board.range;
   const active = filters.stage ?? "all";
@@ -93,7 +101,7 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
     <>
       <PageHeader
         title="Orders"
-        subtitle={user.storeIds.length > 1 ? "Every ME and KSA order and where it is right now." : `Every ${user.storeIds[0] === "ksa" ? "KSA (Saudi)" : "ME (UAE)"} order and where it is right now.`}
+        subtitle={user.storeIds.length > 1 ? `Every ${user.storeIds.map((x) => x.toUpperCase()).join(" and ")} order and where it is right now.` : `Every ${storeTitle(user.storeIds[0])} order and where it is right now.`}
         actions={
           canView ? (
             <div className="flex flex-col items-start gap-2 sm:items-end">
@@ -197,7 +205,7 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
               <Link href={href({ stage: "waiting", alex: undefined, late: undefined })} className="hover:underline">
                 {plural(cards.waiting, "order")} on hold / pre-order / out of stock – not counted as late
               </Link>
-              <span className="text-subtle"> · {plural(cards.openTotal, "open order")} in total (any date)</span>
+              <span className="text-subtle"> · {plural(cards.openTotal, "open order")} in total ({opsWindowText()})</span>
             </span>
           </p>
         </section>
@@ -231,14 +239,16 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
             </h2>
           </div>
           <StageLegend />
-          <StageTiles counts={board.stageCounts} active={active} showSplit={showSplit} hrefFor={(st) => href({ stage: st })} newAlex={canView ? board.newAlex : undefined} alexHref={canView ? (a) => href({ stage: "new", alex: a }) : undefined} />
+          <StageTiles counts={board.stageCounts} active={active} showSplit={showSplit} storeIds={user.storeIds} hrefFor={(st) => href({ stage: st })} newAlex={canView ? board.newAlex : undefined} alexHref={canView ? (a) => href({ stage: "new", alex: a }) : undefined} />
           <p className="text-xs text-muted">
+            {opsWindowNote()}{" "}
             {range ? (
               <>
-                Open orders: all dates. Delivered and cancelled: {niceDate(range.from)} – {niceDate(range.to)}.{" "}
+                Open orders: all of them. Delivered and cancelled: {niceDate(range.from)} – {niceDate(range.to)}.{" "}
+                {range.clamped && <>The start date was moved to {niceDate(board.window.startDate)} because older orders are not shown. </>}
               </>
             ) : (
-              <>Showing search results from all dates. </>
+              <>Search results are from the {opsWindowText()} too. </>
             )}
             <Link href={href({ stage: "cancelled" })} className={link}>
               {board.stageCounts.cancelled.all} cancelled
@@ -253,7 +263,7 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
             </h2>
             {canSend && <p className="text-xs text-muted">Tick New orders to send only those to ALEX, or use “Send New orders to ALEX” for all of them.</p>}
           </div>
-          <OrdersFilters base="/" p={p} defaults={range ?? { from: "", to: "" }} alex={canView} />
+          <OrdersFilters base="/" p={p} defaults={range ?? { from: "", to: "" }} minDate={board.window.startDate} alex={canView} />
           <OrdersTable rows={board.rows} now={now} canSend={canSend} canView={canView} canTrack={canTrack} empty="No orders match these filters." caption="Orders" />
           {board.total > 0 && <Pagination total={board.total} page={board.page} pageSize={board.pageSize} hrefFor={(n) => href({ page: String(n) })} />}
         </section>
@@ -269,7 +279,7 @@ export default async function OrdersHome({ searchParams }: { searchParams: Promi
   // Send to ALEX (selection, dialog) exists only for roles that may send.
   if (!canSend) return body;
   return (
-    <OpenClawProvider canSend={canSend} filters={sendFilters} scopeNote="Every New order (any date) that matches your filters and that ALEX does not have yet, oldest first.">
+    <OpenClawProvider canSend={canSend} filters={sendFilters} scopeNote={`Every New order from the ${opsWindowText()} that matches your filters and that ALEX does not have yet, oldest first.`}>
       {body}
     </OpenClawProvider>
   );

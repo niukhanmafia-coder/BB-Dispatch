@@ -70,7 +70,7 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
   await withDeferredReconcile(db, async () => {
   log("Shopify backfill (fixture adapters → writer)");
   for (const id of ["shopify-me", "shopify-ksa"]) {
-    const r = await runShopifySync(db, shopifySourceFor(conn(id), data), { connectionId: id, kind: "backfill", pageSize: 25 });
+    const r = await runShopifySync(db, shopifySourceFor(conn(id), data), { connectionId: id, kind: "backfill", pageSize: 25, now: data.anchor });
     log(`  ${id}: ${r.status} seen=${r.recordsSeen} upserted=${r.recordsUpserted}`);
   }
 
@@ -93,7 +93,7 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
 
   log("Carrier backfill (fixture adapters → writer)");
   for (const id of ["smsa-uae", "smsa-ksa", "geohaul-ksa"]) {
-    const r = await runCarrierSync(db, carrierSourceFor(conn(id), data), { kind: "backfill" });
+    const r = await runCarrierSync(db, carrierSourceFor(conn(id), data), { kind: "backfill", now: data.anchor });
     log(`  ${id}: ${r.status} seen=${r.recordsSeen} notes=${r.notes.length}`);
   }
 
@@ -185,7 +185,7 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
 
   log("Simulated incident: KSA Shopify incremental run throttled (demo)");
   const ksa = new FixtureShopifySource("ksa", data.shopify.ksa, { ...DEFAULT_NORMALIZE, storeId: "ksa" }, "throttle");
-  await runShopifySync(db, ksa, { connectionId: "shopify-ksa", kind: "incremental" });
+  await runShopifySync(db, ksa, { connectionId: "shopify-ksa", kind: "incremental", now: data.anchor });
   await db
     .update(s.sourceConnections)
     .set({ lastSuccessAt: new Date(Date.now() - 140 * 60000), coverageNotes: "DEMO: last successful sync backdated to show a stale feed after a throttled run. Data shown is the last good snapshot." })

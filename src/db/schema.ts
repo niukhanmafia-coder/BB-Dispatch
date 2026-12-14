@@ -40,14 +40,31 @@ const createdAt = () => ts("created_at").notNull().defaultNow();
 
 export type Role = "warehouse" | "dispatch" | "customer_service" | "ops_manager" | "admin" | "openclaw_agent";
 
-export const stores = pgTable("stores", {
-  id: text("id").primaryKey(), // 'me' | 'ksa'
-  name: text("name").notNull(),
-  shopDomain: text("shop_domain"),
-  currency: text("currency").notNull(),
-  orderPrefix: text("order_prefix").notNull().default("#"),
-  createdAt: createdAt(),
-});
+export const stores = pgTable(
+  "stores",
+  {
+    /** Short immutable slug, e.g. 'me', 'ksa' (new stores: ^[a-z][a-z0-9]{1,9}$). */
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    /** The store's xxx.myshopify.com address (lower case). ME/KSA may still use SHOPIFY_*_SHOP_DOMAIN. */
+    shopDomain: text("shop_domain"),
+    currency: text("currency").notNull(),
+    orderPrefix: text("order_prefix").notNull().default("#"),
+    /** ISO-2 country the store sells in, e.g. 'AE'. */
+    country: text("country"),
+    /** Short country name for labels, e.g. 'UAE', 'Saudi'. */
+    countryLabel: text("country_label"),
+    timezone: text("timezone"),
+    /** Warehouse and carrier account the store ships with when nothing else decides. */
+    defaultWarehouseId: text("default_warehouse_id").references(() => warehouses.id),
+    defaultCarrierAccountId: text("default_carrier_account_id").references(() => carrierAccounts.id),
+    /** Carrier used when an order matches no lane (KSA: geohaul, ME: smsa). */
+    defaultCarrier: text("default_carrier").$type<Carrier>(),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("stores_shop_domain_uq").on(sql`lower(${t.shopDomain})`)],
+);
 
 export const users = pgTable(
   "users",
@@ -125,7 +142,7 @@ export const carrierAccounts = pgTable("carrier_accounts", {
   warehouseId: text("warehouse_id").references(() => warehouses.id),
   /** Stores whose order references may appear on this account's AWBs. */
   storeIds: jsonb("store_ids").$type<string[]>().notNull().default([]),
-  /** Reference prefix convention on AWBs, e.g. {"me":"ME-","ksa":"KSA-"}. Unverified until confirmed. */
+  /** Reference prefix convention on AWBs per store id, e.g. {"me":"ME-","ksa":"KSA-"}. Unverified until confirmed. */
   referencePrefixes: jsonb("reference_prefixes").$type<Record<string, string>>().notNull().default({}),
 });
 
@@ -212,7 +229,7 @@ export type ConnectionStatus = "not_connected" | "connected" | "coverage_incompl
 export type ConnectionMode = "demo" | "live" | "disabled";
 
 export const sourceConnections = pgTable("source_connections", {
-  id: text("id").primaryKey(), // 'shopify-me','shopify-ksa','smsa-uae','smsa-ksa','geohaul-ksa','warehouse'
+  id: text("id").primaryKey(), // 'shopify-<storeId>', '<carrierAccountId>' (e.g. 'smsa-uae'), 'warehouse'
   kind: text("kind").$type<"shopify" | "smsa" | "geohaul" | "warehouse">().notNull(),
   label: text("label").notNull(),
   storeId: text("store_id").references(() => stores.id),
@@ -234,11 +251,11 @@ export const sourceConnections = pgTable("source_connections", {
   staleAfterMinutes: integer("stale_after_minutes").notNull().default(90),
   /*
    * Resumable Shopify sync pass (src/sync/engine.ts). A pass reads one or more steps
-   * (e.g. "last 90 days" then "all open unfulfilled orders") page by page within a time
+   * (e.g. "orders placed in the last 90 days") page by page within a time
    * budget; progress is saved after every page so the next run continues instead of
    * restarting. All null when no pass is in progress.
    */
-  /** Current step: 'initial_recent' | 'initial_open' | 'incremental' | 'full'. */
+  /** Current step: 'initial_recent' | 'incremental' | 'full' (Shopify) or 'carrier_round'. Every Shopify step reads only orders placed in the operations window. */
   syncPassStep: text("sync_pass_step"),
   /** Shopify page cursor (endCursor) to continue the current step from. */
   syncCursor: text("sync_cursor"),
@@ -372,6 +389,8 @@ export const orders = pgTable(
   (t) => [
     uniqueIndex("orders_store_shopify_uq").on(t.storeId, t.shopifyOrderId),
     index("orders_number_idx").on(t.orderNumber),
+    // Every operations read is limited to orders placed in the last 90 days (src/domain/window.ts).
+    index("orders_store_created_idx").on(t.storeId, t.sourceCreatedAt),
   ],
 );
 
@@ -1155,4 +1174,59 @@ export const shopifyTrackingUpdates = pgTable(
     index("tracking_updates_store_status_idx").on(t.storeId, t.status),
     index("tracking_updates_awb_idx").on(t.awb),
   ],
+);
+
+// ---------------------------------------------------------------------------
+// Shopify store connections (OAuth authorization code grant, expiring offline tokens)
+// ---------------------------------------------------------------------------
+
+/** connected: tokens usable; needs_reconnect: Shopify refused the refresh, the Admin / Owner must connect again. */
+export type ShopifyCredentialStatus = "connected" | "needs_reconnect";
+
+/**
+ * One row per store connected with "Connect store" (docs/SHOPIFY_CONNECT.md). Token columns
+ * hold AES-256-GCM ciphertext only (src/lib/crypto.ts, key TOKEN_ENCRYPTION_KEY), bound to the
+ * store and shop domain; never plain tokens. Read only on the server.
+ */
+export const shopifyCredentials = pgTable(
+  "shopify_credentials",
+  {
+    storeId: text("store_id").primaryKey().references(() => stores.id),
+    shopDomain: text("shop_domain").notNull(),
+    status: text("status").$type<ShopifyCredentialStatus>().notNull().default("connected"),
+    accessTokenEnc: text("access_token_enc"),
+    accessTokenExpiresAt: ts("access_token_expires_at"),
+    refreshTokenEnc: text("refresh_token_enc"),
+    refreshTokenExpiresAt: ts("refresh_token_expires_at"),
+    /** Which encryption key (TOKEN_ENCRYPTION_KEY_VERSION) sealed the token columns. */
+    keyVersion: integer("key_version").notNull().default(1),
+    scopes: jsonb("scopes").$type<string[]>().notNull().default([]),
+    connectedBy: uuid("connected_by").references(() => users.id),
+    connectedByName: text("connected_by_name"),
+    connectedAt: ts("connected_at"),
+    lastRefreshAt: ts("last_refresh_at"),
+    refreshFailures: integer("refresh_failures").notNull().default(0),
+    lastErrorCode: text("last_error_code"),
+    /** Plain-English message for the Admin / Owner; never a token or a response body. */
+    lastError: text("last_error"),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [index("shopify_credentials_status_idx").on(t.status)],
+);
+
+/** Single-use "Connect store" nonces (only the SHA-256 of the state is stored), valid 10 minutes. */
+export const shopifyOauthStates = pgTable(
+  "shopify_oauth_states",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    stateHash: text("state_hash").notNull(),
+    storeId: text("store_id").notNull().references(() => stores.id),
+    shopDomain: text("shop_domain").notNull(),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    expiresAt: ts("expires_at").notNull(),
+    usedAt: ts("used_at"),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("shopify_oauth_states_hash_uq").on(t.stateHash), index("shopify_oauth_states_expires_idx").on(t.expiresAt)],
 );

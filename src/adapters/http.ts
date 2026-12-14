@@ -21,6 +21,8 @@ export interface HttpOptions {
   method?: "GET" | "POST";
   headers?: Record<string, string>;
   body?: unknown;
+  /** Sent as application/x-www-form-urlencoded instead of a JSON body (OAuth token endpoint). */
+  form?: Record<string, string>;
   timeoutMs?: number;
   maxRetries?: number;
   baseDelayMs?: number;
@@ -59,6 +61,7 @@ export async function httpJson<T = unknown>(opts: HttpOptions): Promise<{ data: 
     method = "GET",
     headers = {},
     body,
+    form,
     timeoutMs = 20000,
     maxRetries = 4,
     baseDelayMs = 500,
@@ -86,8 +89,8 @@ export async function httpJson<T = unknown>(opts: HttpOptions): Promise<{ data: 
     try {
       res = await fetchImpl(url, {
         method,
-        headers: { Accept: "application/json", ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...headers },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        headers: { Accept: "application/json", ...(form ? { "Content-Type": "application/x-www-form-urlencoded" } : body !== undefined ? { "Content-Type": "application/json" } : {}), ...headers },
+        body: form ? new URLSearchParams(form).toString() : body !== undefined ? JSON.stringify(body) : undefined,
         signal: ctrl.signal,
         ...(redirect ? { redirect } : {}),
       });

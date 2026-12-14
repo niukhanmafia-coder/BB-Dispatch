@@ -15,6 +15,7 @@ import { publicTrackingUrl } from "@/lib/tracking-links";
 import { TrackLink } from "@/components/orders/what-to-do";
 import { UpdateAwbCard, type UpdateAwbData } from "@/components/orders/update-awb";
 import { listTrackingUpdates } from "@/services/tracking";
+import { opsWindowText, tooOldMessage } from "@/domain/window";
 
 export const metadata = { title: "Order detail" };
 /** "Send to ALEX" and "Update AWB" (one Shopify read + write, 50 s deadline) run as server actions on this route. */
@@ -38,10 +39,28 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
   if (!/^[0-9a-f-]{36}$/.test(id)) notFound();
   const { user, actor } = await requireActor();
   const db = getDb();
-  const d = await orderDetail(db, actor, id);
-  if (!d) notFound();
-  const o = d.order;
   const now = requestNow();
+  const d = await orderDetail(db, actor, id, now);
+  if (!d) notFound();
+  // Placed before the operations window (owner's rule): no order data, no actions.
+  if (d.tooOld)
+    return (
+      <>
+        <PageHeader title="Order" />
+        <Card>
+          <div role="status" className="p-5 text-sm text-ink">
+            <p>{tooOldMessage()}</p>
+            <p className="mt-2 text-ink-3">Dispatch only shows orders from the {opsWindowText()}.</p>
+            <p className="mt-3">
+              <Link href="/" className={link}>
+                Back to orders
+              </Link>
+            </p>
+          </div>
+        </Card>
+      </>
+    );
+  const o = d.order;
   const canSend = can(user.role, "openclaw.send");
   const canView = can(user.role, "openclaw.view");
   const canTrack = can(user.role, "tracking.update");

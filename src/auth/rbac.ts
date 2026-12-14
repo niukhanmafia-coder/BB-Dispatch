@@ -2,7 +2,8 @@
  * Role permissions (docs/ROLES_AND_TRACKING.md §A, owner decisions §I). Enforced server-side
  * in every action, query, page loader and the agent API; the UI only hides controls.
  *   Admin / Owner          setup account: users, tokens, credentials, calendars, status
- *                          mappings, component maps, SOP approval; can also send to ALEX
+ *                          mappings, component maps, SOP approval, stores (add a store,
+ *                          "Connect store" to Shopify); can also send to ALEX
  *   Operations Specialist  runs the day and is the person who creates AWBs through ALEX
  *                          ("Send to ALEX"); can also update AWBs / Shopify tracking
  *   Logistics (dispatch)   updates order AWBs and pushes them to Shopify as tracking (the
@@ -54,18 +55,20 @@ export type Permission =
   | "kpi.team"
   | "kpi.people"
   // Save an AWB on an order and push it to Shopify as tracking (customer notified)
-  | "tracking.update";
+  | "tracking.update"
+  // Add / edit stores and connect or disconnect their Shopify ("Connect store"): Admin / Owner only
+  | "stores.manage";
 
 const ALL: Permission[] = [
   "queue.view", "queue.assign", "evidence.packing", "evidence.handover.submit", "evidence.review", "evidence.closure.submit",
   "hold.place", "hold.confirm", "hold.release", "stock.notice", "restock.decide", "preorder.eta", "preorder.release",
   "split.record", "split.approve", "case.resolve", "case.assign", "sync.retry", "import.ledger", "import.manifest", "import.orders",
   "admin.users", "admin.calendars", "admin.mappings", "admin.components", "admin.tokens", "admin.credentials", "sop.approve", "docs.download", "alex.use", "parcel.match",
-  "openclaw.view", "openclaw.send", "openclaw.report", "kpi.team", "kpi.people", "tracking.update",
+  "openclaw.view", "openclaw.send", "openclaw.report", "kpi.team", "kpi.people", "tracking.update", "stores.manage",
 ];
 
 /** Admin-only configuration and security rights the Operations Specialist does not get. */
-const LEAD_ONLY: Permission[] = ["admin.users", "admin.calendars", "admin.mappings", "admin.components", "admin.tokens", "admin.credentials", "sop.approve"];
+const LEAD_ONLY: Permission[] = ["admin.users", "admin.calendars", "admin.mappings", "admin.components", "admin.tokens", "admin.credentials", "sop.approve", "stores.manage"];
 /** Only the ALEX service account reports processing results. */
 const AGENT_ONLY: Permission[] = ["openclaw.report"];
 

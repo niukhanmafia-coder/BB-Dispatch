@@ -9,7 +9,7 @@ import * as s from "@/db/schema";
 import { OPS_TZ, localDate, weekdayOf, zonedParts } from "@/domain/time";
 import { syncAll, syncPassInProgress } from "@/services/sync";
 import { generateBrief, sopInsights } from "@/alex/alex";
-import { SYSTEM_ACTOR } from "@/services/actor";
+import { briefStoreScopes, systemActor } from "@/services/stores";
 import { reconcile } from "@/reconcile/engine";
 import { log } from "@/lib/log";
 import { refreshOpenClawItems, retryFailedOpenClawNotifies } from "@/services/openclaw";
@@ -153,8 +153,16 @@ export async function runJob(db: DB, job: { type: JobType; payload: Record<strin
     case "reconcile":
       return reconcile(db, { force: true });
     case "brief": {
-      const b = await generateBrief(db, SYSTEM_ACTOR, { slot: String(job.payload.slot ?? "adhoc"), store: "all", deadline: opts.deadline });
-      return { briefId: b.id, mode: b.mode };
+      // One brief per store scope (every store first), so people who are not given a newly
+      // added store still get their brief. See briefStoreScopes.
+      const system = await systemActor(db);
+      const briefs: { id: string; mode: string; stores: string[] }[] = [];
+      for (const storeIds of await briefStoreScopes(db)) {
+        const b = await generateBrief(db, { ...system, storeIds }, { slot: String(job.payload.slot ?? "adhoc"), store: "all", deadline: opts.deadline });
+        briefs.push({ id: b.id, mode: b.mode, stores: storeIds });
+      }
+      const main = briefs[0];
+      return { briefId: main?.id ?? null, mode: main?.mode ?? null, briefs };
     }
     case "sop_insights":
       return { created: (await sopInsights(db)).length };

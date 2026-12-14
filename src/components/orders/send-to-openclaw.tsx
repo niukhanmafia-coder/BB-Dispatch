@@ -130,7 +130,7 @@ function FollowLink() {
   );
 }
 
-/** Main button: sends the checked rows, or else every New order (any date) matching the filters. */
+/** Main button: sends the checked rows, or else every New order (last 90 days) matching the filters. */
 export function SendPendingButton({ label: text = "Send New orders to ALEX", className }: { label?: string; className?: string }) {
   const c = useOC();
   if (!c?.canSend) return null;

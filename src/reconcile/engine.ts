@@ -4,6 +4,12 @@
  *   deadlines and status → review cases.
  * It never calls a model, never fabricates scans and never changes human decisions
  * (owners, holds, evidence reviews, manual matches).
+ *
+ * Operations window (owner's rule, src/domain/window.ts): orders placed before the window
+ * are frozen. Parcels are still matched against every order (so an AWB of an old order is
+ * matched, not reported as an orphan), but items of old orders are not recomputed, no case is
+ * raised for them, and their existing cases are left exactly as they are (never auto-closed:
+ * that would rewrite history). The screens hide them.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { and, eq, inArray, ne, or } from "drizzle-orm";
@@ -16,6 +22,7 @@ import { buildMatchIndex, matchParcel } from "@/domain/matching";
 import { computeQuantities, type ParcelRef } from "@/domain/quantities";
 import { deriveStatus } from "@/domain/status";
 import { localDate, OPS_TZ } from "@/domain/time";
+import { opsWindowStart } from "@/domain/window";
 import { declaredValueCheck, shopifyFulfilledWasherCheck } from "@/domain/washers";
 import { audit } from "@/services/audit";
 import { CASE_DEFAULTS, upsertCase, type CaseInput } from "./cases";
@@ -129,6 +136,14 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
   // ---------- parcels: matching ----------
   const orderRows = await db.select().from(s.orders);
   const ordersById = new Map(orderRows.map((o) => [o.id, o]));
+  // Frozen (outside the operations window): an order placed before it; a parcel of such an
+  // order, or with no order and booked / added before it.
+  const windowStart = opsWindowStart(now);
+  const oldOrder = (orderId: string | null | undefined) => {
+    const o = orderId ? ordersById.get(orderId) : undefined;
+    return !!o && o.sourceCreatedAt < windowStart;
+  };
+  const oldParcel = (p: { orderId: string | null; bookedAt: Date | null; createdAt: Date }) => (p.orderId ? oldOrder(p.orderId) : (p.bookedAt ?? p.createdAt) < windowStart);
   const fulfillmentRows = await db.select().from(s.shopifyFulfillments);
   const index = buildMatchIndex(
     orderRows.filter((o) => !o.test).map((o) => ({ id: o.id, storeId: o.storeId, orderNumber: o.orderNumber })),
@@ -155,7 +170,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
       p.matchStatus = m.status;
       p.matchBasis = m.basis;
     }
-    if (p.referenceOnly) continue;
+    if (p.referenceOnly || oldParcel(p)) continue;
     const candidates = m.candidates.map((c) => ({ store: c.storeId, order: c.orderNumber, orderId: c.orderId }));
     if (m.status === "ambiguous")
       detected.push({ type: "ambiguous_reference", dedupeKey: `match:${p.id}`, title: `AWB ${p.awb}: reference "${p.reference ?? ""}" matches more than one order`, details: { awb: p.awb, reference: p.reference, carrierAccount: p.carrierAccountId, candidates, basis: m.basis }, parcelId: p.id, now });
@@ -197,6 +212,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     const order = ordersById.get(ob.orderId);
     const line = linesById.get(ob.lineId);
     if (!order || !line) continue;
+    if (order.sourceCreatedAt < windowStart) continue; // frozen: not recomputed, no new cases
     const lane = order.laneId ? lanesById.get(order.laneId) : null;
 
     const allocs = (allocByOb.get(ob.id) ?? []).map((a) => ({ id: a.id, parcelId: a.parcelId, qty: a.qty, status: a.status, manifestLineRef: a.manifestLineRef, confirmedAt: a.confirmedAt }));
@@ -315,7 +331,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
   for (const sp of splitRows.filter((x) => x.policyApplied === "fpa_washer_split" && x.shipNowAwb)) {
     const p = parcelRows.find((x) => x.awb === sp.shipNowAwb!.toUpperCase() && x.pieceId === "");
     const line = linesById.get(sp.lineId);
-    if (!p || !line) continue;
+    if (!p || !line || oldOrder(sp.orderId)) continue;
     const res = declaredValueCheck({ declared: p.declaredValue != null ? Number(p.declaredValue) : null, standaloneFpa: sp.requiredDeclaredValue != null ? Number(sp.requiredDeclaredValue) : null, bundleValue: line.unitPrice != null ? Number(line.unitPrice) : null });
     if (res === "bundle_value_declared" || res === "mismatch")
       detected.push({ type: "declared_value_mismatch", dedupeKey: `declared:${sp.id}`, storeId: sp.storeId, orderId: sp.orderId, parcelId: p.id, title: `AWB ${p.awb}: declared ${p.declaredValue} ${p.declaredCurrency ?? ""} — FPA-only parcel must declare ${sp.requiredDeclaredValue} ${sp.requiredDeclaredCurrency ?? ""}`, details: { result: res, declared: p.declaredValue, required: sp.requiredDeclaredValue, bundleValue: line.unitPrice }, now });
@@ -325,7 +341,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
   for (const p of masters) {
     if (p.referenceOnly || p.matchStatus !== "matched" || !p.orderId) continue;
     const order = ordersById.get(p.orderId);
-    if (!order || order.test) continue;
+    if (!order || order.test || order.sourceCreatedAt < windowStart) continue;
     const lane = order.laneId ? lanesById.get(order.laneId) : null;
     if (!p.handoverAt && p.bookedAt) {
       const versions = lane ? calendarsFor(p.carrierAccountId, lane.warehouseId, lane.id) : calRows.filter((c) => c.carrierAccountId === p.carrierAccountId).map((c) => ({ id: c.id, version: c.version, effectiveFrom: c.effectiveFrom, timezone: c.timezone, config: c.config, verified: c.verified }));
@@ -344,7 +360,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
 
   // ---------- order-level: consignee ID ----------
   for (const o of orderRows) {
-    if (o.test || o.cancelledAt) continue;
+    if (o.test || o.cancelledAt || o.sourceCreatedAt < windowStart) continue;
     if (o.consigneeIdStatus === "missing" || o.consigneeIdStatus === "invalid") {
       const open = obRows.some((ob) => ob.orderId === o.id && ob.stillOwedQty > 0);
       if (open) detected.push({ type: "consignee_id", dedupeKey: `consignee:${o.id}`, storeId: o.storeId, orderId: o.id, laneId: o.laneId, title: `${o.storeId.toUpperCase()} ${o.orderNumber} → ${o.shippingCountry}: consignee ID ${o.consigneeIdStatus}`, details: { country: o.shippingCountry, consigneeIdStatus: o.consigneeIdStatus }, now });
@@ -358,7 +374,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     const ob = obRows.find((x) => x.id === p.obligationId);
     if (!ob || ob.stillOwedQty === 0) continue;
     const order = ordersById.get(ob.orderId);
-    if (!order || order.test) continue;
+    if (!order || order.test || order.sourceCreatedAt < windowStart) continue;
     let problem: string | null = null;
     if (!p.currentPromisedDate) problem = "missing ETA";
     else if (p.currentPromisedDate < today) problem = `ETA ${p.currentPromisedDate} passed without release`;
@@ -375,9 +391,16 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     await upsertCase(db, c);
   }
   let autoResolved = 0;
+  const parcelOf = new Map(parcelRows.map((p) => [p.id, p]));
+  const frozenCase = (c: (typeof openCaseRows)[number]) => {
+    if (c.orderId) return oldOrder(c.orderId);
+    const p = c.parcelId ? parcelOf.get(c.parcelId) : undefined;
+    return !!p && oldParcel(p);
+  };
   for (const c of openCaseRows) {
     if (keys.has(c.dedupeKey)) continue;
     if (c.type === "unmapped_status") continue; // raised by the writer, cleared by mapping
+    if (frozenCase(c)) continue; // outside the operations window: left as it is (hidden on screens)
     if (CASE_DEFAULTS[c.type].auto) {
       await db.update(s.reviewCases).set({ status: "resolved", resolvedAt: now, autoResolved: true, resolution: "Condition no longer detected by reconciliation (system)" }).where(eq(s.reviewCases.id, c.id));
       autoResolved++;

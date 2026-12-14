@@ -2,6 +2,7 @@ import Link from "next/link";
 import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import { getDb } from "@/db/client";
+import { requestNow } from "@/services/board";
 import { currentStore } from "@/lib/view";
 import { ledgerComparison, restockState, washerRows, washerSummary } from "@/services/queries";
 import { WASHER_BUCKET_LABEL, type WasherBucket } from "@/domain/washers";
@@ -22,8 +23,8 @@ export default async function WashersPage({ searchParams }: { searchParams: Prom
   const { user, actor } = await requireActor();
   const store = await currentStore(sp.store);
   const db = getDb();
-  const now = new Date();
-  const [summary, rows, ledger, restock] = await Promise.all([washerSummary(db, actor, store), washerRows(db, actor, store), ledgerComparison(db, actor, store), restockState(db, actor)]);
+  const now = requestNow();
+  const [summary, rows, ledger, restock] = await Promise.all([washerSummary(db, actor, store, now), washerRows(db, actor, store, now), ledgerComparison(db, actor, store, now), restockState(db, actor, now)]);
   const perm = (p: Parameters<typeof can>[1]) => can(user.role, p);
   const openNotices = restock.notices.filter((n) => n.active);
   const pending = restock.proposals.filter((p) => p.p.status === "proposed" && p.p.outcome === "propose_release");

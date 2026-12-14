@@ -5,9 +5,9 @@
  *  - Packing manifest: trusted warehouse packing evidence → parcel + allocation per line.
  *  - Washer ledger (the old Google Sheet export): REFERENCE ONLY. Rows are matched to
  *    orders/obligations for comparison; they never set quantities or close obligations.
- *  - Shopify Orders CSV (historical): for orders the API cannot read (e.g. older than the
- *    ~60-day window without read_all_orders). Goes through the single writer with its
- *    limits recorded.
+ *  - Shopify Orders CSV: for orders inside the operations window (last 90 days) that the API
+ *    could not read. Goes through the single writer with its limits recorded. Orders placed
+ *    before the window are skipped (owner's rule: Dispatch only works on the last 90 days).
  */
 import { and, eq, sql } from "drizzle-orm";
 import type { DB, Executor } from "@/db/client";
@@ -21,6 +21,7 @@ import { ensureParcel, loadRoutingContext, upsertOrder } from "@/sync/writer";
 import { upsertCase } from "@/reconcile/cases";
 import { audit } from "./audit";
 import { requireCan, requireStore, ValidationError, type Actor } from "./actor";
+import { opsWindowDays, opsWindowStart } from "@/domain/window";
 
 export interface ImportResult {
   batchId: string;
@@ -164,6 +165,7 @@ export async function importLedger(db: DB, actor: Actor, input: { filename: stri
   if (missing.length) throw new ValidationError(`Ledger is missing column(s): ${missing.join(", ")}`);
   if (rows.length > MAX_ROWS) throw new ValidationError(`Ledger too large (${rows.length} rows)`);
   const accounts = await db.select().from(s.carrierAccounts);
+  const storeWarehouse = new Map((await db.select({ id: s.stores.id, wh: s.stores.defaultWarehouseId }).from(s.stores)).map((x) => [x.id, x.wh]));
   const errors: { row: number; message: string }[] = [];
   let accepted = 0;
   return db.transaction(async (tx) => {
@@ -179,7 +181,8 @@ export async function importLedger(db: DB, actor: Actor, input: { filename: stri
       let matchStatus: "matched" | "unmatched" | "ambiguous" | "sku_mismatch" = "unmatched";
       let orderId: string | null = null;
       let obligationId: string | null = null;
-      if (!["me", "ksa"].includes(storeId) || !actor.storeIds.includes(storeId)) {
+      // actor.storeIds holds only real stores the importer may see.
+      if (!storeId || !actor.storeIds.includes(storeId)) {
         errors.push({ row: rowNo, message: `Unknown or out-of-scope store "${r.store}"` });
         continue;
       }
@@ -211,7 +214,10 @@ export async function importLedger(db: DB, actor: Actor, input: { filename: stri
       } else accepted++;
       // A ledger AWB is a lead for carrier tracking only; it is NOT packing evidence.
       if (r.awb && /^[A-Z0-9-]{4,40}$/i.test(r.awb)) {
-        const acct = accounts.find((a) => a.carrier === "smsa" && a.storeIds.includes(storeId) && (storeId === "ksa" ? a.id === "smsa-ksa" : a.id === "smsa-uae"));
+        // The store's own SMSA account: the one at its home warehouse (ME: Dubai, KSA: Riyadh).
+        const home = storeWarehouse.get(storeId);
+        const smsa = accounts.filter((a) => a.carrier === "smsa" && a.storeIds.includes(storeId));
+        const acct = smsa.find((a) => home && a.warehouseId === home) ?? (smsa.length === 1 ? smsa[0] : undefined);
         if (acct) await ensureParcel(tx, { carrierAccountId: acct.id, carrier: acct.carrier, awb: r.awb });
       }
     }
@@ -231,8 +237,9 @@ export async function importLedger(db: DB, actor: Actor, input: { filename: stri
 const CSV_LIMITS =
   "Shopify Orders CSV limits: no line item IDs (lines keyed by order + position until the API sees the order), refunds only as an amount (removed quantities unknown — review partially refunded orders), no tracking numbers, no consignee ID attribute. Orders already synced from the API are skipped.";
 
-export async function importShopifyOrdersCsv(db: DB, actor: Actor, input: { storeId: string; filename: string; csv: string }): Promise<ImportResult> {
+export async function importShopifyOrdersCsv(db: DB, actor: Actor, input: { storeId: string; filename: string; csv: string }, now = new Date()): Promise<ImportResult> {
   requireCan(actor, "import.orders");
+  const windowStart = opsWindowStart(now);
   requireStore(actor, input.storeId);
   const { headers, rows } = parseCsvObjects(input.csv);
   const need = ["name", "created_at", "lineitem_quantity", "lineitem_name"];
@@ -262,6 +269,10 @@ export async function importShopifyOrdersCsv(db: DB, actor: Actor, input: { stor
         const f = g.first;
         const created = parseShopifyCsvDate(f.created_at);
         if (!created) throw new Error(`Invalid Created at "${f.created_at}"`);
+        if (created < windowStart) {
+          errors.push({ row: g.firstRow, message: `${name}: placed more than ${opsWindowDays()} days ago — skipped` });
+          continue;
+        }
         const shopifyOrderId = f.id ? `gid://shopify/Order/${f.id}` : `csv:${input.storeId}:${name}`;
         const existing = await tx.select({ importedVia: s.orders.importedVia }).from(s.orders).where(and(eq(s.orders.storeId, input.storeId), eq(s.orders.shopifyOrderId, shopifyOrderId)));
         if (existing[0] && existing[0].importedVia !== "csv_import") {
@@ -327,7 +338,7 @@ export async function importShopifyOrdersCsv(db: DB, actor: Actor, input: { stor
             : [],
           truncated: false,
         };
-        await upsertOrder(tx, o, ctx, { syncRunId: null, importedVia: "csv_import" });
+        await upsertOrder(tx, o, ctx, { syncRunId: null, importedVia: "csv_import", windowStart });
         accepted++;
         if (!minCreated || created < minCreated) minCreated = created;
         if (!maxCreated || created > maxCreated) maxCreated = created;

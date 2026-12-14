@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Layers } from "lucide-react";
+import { opsWindowText } from "@/domain/window";
 import { OPEN_STAGES, STAGE_META, WORKING_STAGES, type OrderStage } from "@/domain/order-stage";
 import type { StageCounts } from "@/services/board";
 import { cx } from "@/components/ui";
@@ -14,6 +15,7 @@ export function StageTiles({
   counts,
   active,
   showSplit,
+  storeIds,
   hrefFor,
   newAlex,
   alexHref,
@@ -21,11 +23,18 @@ export function StageTiles({
   counts: StageCounts;
   active: OrderStage | "all" | "open" | "not_delivered";
   showSplit: boolean;
+  /** Stores in the split, in store order (e.g. ["me", "ksa"]). */
+  storeIds: string[];
   hrefFor: (stage: OrderStage | "all" | "open") => string;
   newAlex?: { withAlex: number; notSent: number };
   alexHref?: (state: "with" | "none") => string;
 }) {
-  const open = OPEN_STAGES.reduce((a, st) => ({ all: a.all + counts[st].all, me: a.me + counts[st].me, ksa: a.ksa + counts[st].ksa }), { all: 0, me: 0, ksa: 0 });
+  const open = OPEN_STAGES.reduce(
+    (a, st) => ({ all: a.all + counts[st].all, byStore: Object.fromEntries(storeIds.map((id) => [id, (a.byStore[id] ?? 0) + (counts[st].byStore[id] ?? 0)])) }),
+    { all: 0, byStore: {} as Record<string, number> },
+  );
+  // "ME 3 · KSA 2" (visible) and "ME 3, KSA 2" (screen readers), one entry per store in scope.
+  const splitText = (c: { byStore: Record<string, number> }, sep: string) => storeIds.map((id) => `${id.toUpperCase()} ${c.byStore[id] ?? 0}`).join(sep);
   const openOn = active === "open";
   return (
     <nav aria-label="Order stages" className="grid grid-cols-2 gap-3 md:grid-cols-4">
@@ -51,7 +60,7 @@ export function StageTiles({
             href={on ? hrefFor("all") : hrefFor(st)}
             aria-current={on ? "true" : undefined}
             title={m.explain}
-            aria-label={`${m.label}: ${c.all} orders${showSplit ? ` (ME ${c.me}, KSA ${c.ksa})` : ""}. ${on ? "Showing these – press to show all stages" : "Show these orders"}`}
+            aria-label={`${m.label}: ${c.all} orders${showSplit ? ` (${splitText(c, ", ")})` : ""}. ${on ? "Showing these – press to show all stages" : "Show these orders"}`}
             className={cx(
               "group flex min-w-0 flex-col rounded-xl border bg-surface p-3.5 transition-colors hover:border-zinc-300",
               on ? "border-accent ring-2 ring-accent/25" : "border-line",
@@ -69,7 +78,7 @@ export function StageTiles({
             </span>
             {showSplit && (
               <span className="tabular mt-1.5 text-xs text-muted">
-                ME {c.me} · KSA {c.ksa}
+                {splitText(c, " · ")}
               </span>
             )}
           </Link>
@@ -87,21 +96,21 @@ export function StageTiles({
         href={openOn ? hrefFor("all") : hrefFor("open")}
         aria-current={openOn ? "true" : undefined}
         title="Every order that is not delivered and not cancelled yet"
-        aria-label={`All open orders, any date (not delivered yet): ${open.all}${showSplit ? ` (ME ${open.me}, KSA ${open.ksa})` : ""}. ${openOn ? "Showing these – press to show all stages" : "Show these orders"}`}
+        aria-label={`All open orders, ${opsWindowText()} (not delivered yet): ${open.all}${showSplit ? ` (${splitText(open, ", ")})` : ""}. ${openOn ? "Showing these – press to show all stages" : "Show these orders"}`}
         className={cx("flex min-w-0 flex-col rounded-xl border border-dashed bg-pane p-3.5 transition-colors hover:border-zinc-400", openOn ? "border-accent ring-2 ring-accent/25" : "border-zinc-300")}
       >
         <span className="flex min-w-0 items-start gap-2">
           <span aria-hidden="true" className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg bg-chip text-ink-3">
             <Layers className="size-4" strokeWidth={2} />
           </span>
-          <span className="min-w-0 text-[13px] font-medium leading-tight text-ink-3">All open orders (any date)</span>
+          <span className="min-w-0 text-[13px] font-medium leading-tight text-ink-3">All open orders ({opsWindowText()})</span>
         </span>
         <span className="mt-auto pt-3">
           <span className="tabular font-display text-[40px] font-medium leading-none text-ink">{open.all}</span>
         </span>
         {showSplit && (
           <span className="tabular mt-1.5 text-xs text-muted">
-            ME {open.me} · KSA {open.ksa}
+            {splitText(open, " · ")}
           </span>
         )}
       </Link>

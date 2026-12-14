@@ -1,11 +1,12 @@
 /**
- * Shopify Admin GraphQL adapter (read-only). One instance per store (ME, KSA). `gql` refuses
- * any document containing a mutation. The app's one Shopify write (tracking on fulfilment,
+ * Shopify Admin GraphQL adapter (read-only). One instance per store. `gql` refuses any
+ * document containing a mutation. The app's one Shopify write (tracking on fulfilment,
  * docs/ROLES_AND_TRACKING.md) lives only in ./tracking-write.ts.
  *
- * Auth: either a static Admin API access token (legacy admin-created custom app) or the
- * client-credentials grant (Dev Dashboard app installed on a store in your organization:
- * POST https://{shop}/admin/oauth/access_token, 24h token, refreshed automatically).
+ * Auth (see ./token-provider.ts): a static Admin API access token (legacy admin-created custom
+ * app), "Connect store" (OAuth authorization code grant with expiring offline tokens, saved
+ * encrypted and refreshed automatically), or the client-credentials grant (Dev Dashboard app
+ * on a store inside the app's own organization: 24 h token, refreshed automatically).
  *
  * Required scope: read_orders. Without read_all_orders, Shopify only returns roughly the
  * last 60 days of orders — reported as Coverage incomplete; older washer orders then need
@@ -17,6 +18,7 @@ import { normalizeShopifyOrder, type ShopifyNormalizeConfig } from "./normalize"
 import { buildOrdersSearch, COST_TARGET, IDENTITY_QUERY, ORDER_QUERY, ORDERS_PAGE_SIZE_MAX, ORDERS_QUERY } from "./query";
 import { identityResponse, orderResponse, ordersResponse, rawOrder, rawOrderTruncated } from "./schema";
 import { requestShopifyToken } from "./token";
+import type { ShopifyTokenProvider } from "./token-provider";
 
 /** Scopes the tracking writer needs (owner-approved, docs/ROLES_AND_TRACKING.md §I.5). */
 export const TRACKING_SCOPE = "write_merchant_managed_fulfillment_orders";
@@ -34,6 +36,8 @@ export interface ShopifyLiveConfig {
   clientId?: string;
   clientSecret?: string;
   normalize: ShopifyNormalizeConfig;
+  /** When set, tokens come from here (OAuth "Connect store", or the env cache) instead of the fields above. */
+  tokenProvider?: ShopifyTokenProvider;
   fetchImpl?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -54,8 +58,13 @@ export class ShopifyGraphqlSource implements ShopifySource {
     return this.cfg.storeId;
   }
 
-  private async getToken(deadline?: number): Promise<string> {
+  private async getToken(deadline?: number, forceRefresh = false): Promise<string> {
+    if (this.cfg.tokenProvider) {
+      const limits = budgetedHttpOptions(deadline);
+      return (await this.cfg.tokenProvider.getToken({ maxRetries: Math.min(2, limits.maxRetries ?? 2), timeoutMs: limits.timeoutMs, deadline: limits.deadline, forceRefresh })).token;
+    }
     if (this.cfg.accessToken) return this.cfg.accessToken;
+    if (forceRefresh) this.token = null;
     if (this.token && this.token.expiresAt - 300_000 > Date.now()) return this.token.value;
     const limits = budgetedHttpOptions(deadline);
     const r = await requestShopifyToken(this.cfg, { maxRetries: Math.min(2, limits.maxRetries ?? 2), timeoutMs: limits.timeoutMs, deadline: limits.deadline });
@@ -66,21 +75,35 @@ export class ShopifyGraphqlSource implements ShopifySource {
   private async gql(query: string, variables: Record<string, unknown>, deadline?: number) {
     // The read adapter can never send a write, whatever a caller passes.
     if (isMutationDocument(query)) throw new Error("The Shopify read adapter refuses mutations");
-    const token = await this.getToken(deadline);
-    const limits = budgetedHttpOptions(deadline);
-    const res = await httpJson<unknown>({
-      url: `https://${this.cfg.shopDomain}/admin/api/${this.cfg.apiVersion}/graphql.json`,
-      method: "POST",
-      headers: { "X-Shopify-Access-Token": token },
-      body: { query, variables },
-      fetchImpl: this.cfg.fetchImpl,
-      sleep: this.cfg.sleep,
-      ...limits,
-      onRetry: () => {
-        this.retries++;
-      },
-    });
-    return res.data;
+    // An expiring token can be rejected (401) just before it was due to refresh, or after the
+    // owner reinstalled the app: get a new one and send the read once more.
+    const canRenew = !!this.cfg.tokenProvider || !this.cfg.accessToken;
+    for (let attempt = 0; ; attempt++) {
+      const token = await this.getToken(deadline, attempt > 0);
+      const limits = budgetedHttpOptions(deadline);
+      try {
+        const res = await httpJson<unknown>({
+          url: `https://${this.cfg.shopDomain}/admin/api/${this.cfg.apiVersion}/graphql.json`,
+          method: "POST",
+          headers: { "X-Shopify-Access-Token": token },
+          body: { query, variables },
+          fetchImpl: this.cfg.fetchImpl,
+          sleep: this.cfg.sleep,
+          ...limits,
+          onRetry: () => {
+            this.retries++;
+          },
+        });
+        return res.data;
+      } catch (e) {
+        if (attempt === 0 && canRenew && e instanceof SourceHttpError && e.status === 401) {
+          this.cfg.tokenProvider?.invalidate();
+          this.retries++;
+          continue;
+        }
+        throw e;
+      }
+    }
   }
 
   /** Wait for Shopify's cost bucket to refill, unless that would overrun the run's deadline. */

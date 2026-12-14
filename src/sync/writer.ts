@@ -75,8 +75,20 @@ export async function upsertOrder(
   db: Executor,
   o: NormalizedOrder,
   ctx: RoutingContext,
-  meta: { syncRunId: string | null; importedVia: "api" | "csv_import" | "fixture" },
-): Promise<{ orderId: string; skipped: boolean }> {
+  meta: {
+    syncRunId: string | null;
+    importedVia: "api" | "csv_import" | "fixture";
+    /**
+     * Operations window start (src/domain/window.ts): an order placed before it is not written
+     * (owner's rule: only the last 90 days are imported). Existing rows are left untouched.
+     */
+    windowStart: Date | null;
+  },
+): Promise<{ orderId: string; skipped: boolean; tooOld?: boolean }> {
+  if (meta.windowStart && o.createdAt < meta.windowStart) {
+    const [old] = await db.select({ id: s.orders.id }).from(s.orders).where(and(eq(s.orders.storeId, o.storeId), eq(s.orders.shopifyOrderId, o.shopifyOrderId)));
+    return { orderId: old?.id ?? "", skipped: true, tooOld: true };
+  }
   const hash = createHash("sha256").update(JSON.stringify(o)).digest("hex").slice(0, 24);
   const existing = await db
     .select({ id: s.orders.id, sourceUpdatedAt: s.orders.sourceUpdatedAt, sourceHash: s.orders.sourceHash })

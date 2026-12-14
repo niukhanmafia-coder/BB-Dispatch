@@ -1,9 +1,9 @@
 /**
  * Resumable, time-budgeted sync (Vercel Hobby: 60 s functions). PGlite + mocked fetch; no
  * network. Covers: Shopify passes continued across budget-limited runs (cursor saved,
- * watermark only at the end, no duplicates), the first-import window (last N days + every
- * open unfulfilled order of any age), an expired cursor, the tick's total budget, the
- * Sources page "Sync now" rule, and carrier sync batches.
+ * watermark only at the end, no duplicates), the operations window (only orders placed in the
+ * last 90 days are fetched, upserted or re-read; no any-age pass), an expired cursor, the
+ * tick's total budget, the Sources page "Sync now" rule, and carrier sync batches.
  */
 import { beforeEach, describe, expect, it } from "vitest";
 import { count, eq, sql } from "drizzle-orm";
@@ -14,7 +14,8 @@ import { MAX_REREAD_ATTEMPTS, runCarrierSync, runShopifySync } from "@/sync/engi
 import { FixtureShopifySource } from "@/adapters/shopify/fixture";
 import { DEFAULT_NORMALIZE } from "@/adapters/shopify/normalize";
 import { ShopifyGraphqlSource, nextPageSize } from "@/adapters/shopify/adapter";
-import { ORDER_QUERY, ORDERS_PAGE_SIZE, ORDERS_QUERY, OPEN_UNFULFILLED_SEARCH, buildOrdersSearch } from "@/adapters/shopify/query";
+import { ORDER_QUERY, ORDERS_PAGE_SIZE, ORDERS_QUERY, buildOrdersSearch } from "@/adapters/shopify/query";
+import { opsWindowStart } from "@/domain/window";
 import { estimateQueryCost } from "@/adapters/shopify/cost";
 import { SmsaSource } from "@/adapters/smsa/adapter";
 import { budgetedHttpOptions, httpJson, SourceHttpError, SyncBudgetError } from "@/adapters/http";
@@ -71,14 +72,24 @@ function node(n: number, o: { created: number; updated: number; fulfilled?: bool
   };
 }
 
-/** 20 recent orders (some fulfilled), 3 old open unfulfilled, 2 old fulfilled. */
+/**
+ * 20 recent orders (some fulfilled) and #T26 placed 89 days ago: inside the 90-day window (21).
+ * Outside it: 3 old open unfulfilled (400 days), 2 old fulfilled (500 days) and #T27 placed 91
+ * days ago but changed 2 days ago (an updated_at-only search would return it).
+ */
 function storeNodes() {
   const nodes = [];
   for (let i = 1; i <= 20; i++) nodes.push(node(i, { created: NOW - (40 - i) * DAY, updated: NOW - (30 - i) * DAY, fulfilled: i % 3 === 0 }));
   for (let i = 21; i <= 23; i++) nodes.push(node(i, { created: NOW - 400 * DAY, updated: NOW - 300 * DAY + i * 60000 }));
   for (let i = 24; i <= 25; i++) nodes.push(node(i, { created: NOW - 500 * DAY, updated: NOW - 300 * DAY, fulfilled: true }));
+  nodes.push(node(26, { created: NOW - 89 * DAY, updated: NOW - 5 * DAY }));
+  nodes.push(node(27, { created: NOW - 91 * DAY, updated: NOW - 2 * DAY }));
   return nodes;
 }
+const IN_WINDOW = 21;
+/** Newest updatedAt among the orders placed inside the window (the watermark after the first import). */
+const windowMaxUpdated = (nodes: ReturnType<typeof node>[]) =>
+  Math.max(...nodes.filter((n) => new Date(n.createdAt) >= opsWindowStart(new Date())).map((n) => new Date(n.updatedAt).getTime()));
 
 /** A fake clock that moves `stepMs` every time the source fetches a page. */
 function timed(source: ShopifySource, stepMs: number) {
@@ -105,7 +116,7 @@ const conn = async (id: string) => (await db.select().from(s.sourceConnections).
 const orderCount = async () => (await db.select({ n: count() }).from(s.orders))[0].n;
 
 describe("Shopify sync is resumable and time-budgeted", () => {
-  it("continues across budget-limited runs: cursor saved, watermark only at the end, no duplicates, open old orders included", async () => {
+  it("continues across budget-limited runs: cursor saved, watermark only at the end, no duplicates, only the last 90 days", async () => {
     const nodes = storeNodes();
     const { source, clock } = timed(new FixtureShopifySource("me", nodes, normalize), 10_000);
     // 25 s budget, 10 s per page: two pages per run.
@@ -116,14 +127,16 @@ describe("Shopify sync is resumable and time-budgeted", () => {
     expect(first.inProgress).toBe(true);
     expect(first.notes).toContain("Imported 10 orders so far — continuing on the next sync");
     let c = await conn("shopify-me");
-    // Open unfulfilled orders (what dispatch needs now) come first.
-    expect(c.syncPassStep).toBe("initial_open");
+    // One step only: orders placed in the operations window (no any-age pass).
+    expect(c.syncPassStep).toBe("initial_recent");
     expect(c.syncCursor).toBeTruthy();
-    expect(c.syncPassQuery).toBe(OPEN_UNFULFILLED_SEARCH);
+    expect(c.syncPassQuery).toMatch(/^created_at:>='\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z'$/);
+    expect(c.syncPassSince!.getTime()).toBe(opsWindowStart(new Date()).getTime());
     expect(c.syncPassRecords).toBe(10);
     expect(c.completedWatermark).toBeNull();
     expect(c.status).toBe("coverage_incomplete");
-    expect(syncProgressText(c)).toBe("Importing open unfulfilled orders of any age: 10 orders so far — continuing on the next sync.");
+    expect(syncProgressText(c)).toMatch(/^Importing orders placed since \d{4}-\d{2}-\d{2}: 10 orders so far — continuing on the next sync\.$/);
+    expect(first.notes[0]).toMatch(/^First import: orders placed in the last 90 days \(since \d{4}-\d{2}-\d{2}\); older orders are not imported$/);
     expect(describeOutcome(first, "Continue sync")).toMatch(/^Imported 10 orders so far — continuing on the next sync\. Press “Continue sync”/);
     expect(describeOutcome(first)).toBe("Imported 10 orders so far — continuing on the next sync. It carries on with the 15-minute schedule.");
 
@@ -143,25 +156,28 @@ describe("Shopify sync is resumable and time-budgeted", () => {
     expect(outcomes.length).toBeGreaterThan(2);
     expect(last.status).toBe("succeeded");
     expect(last.inProgress).toBe(false);
-    expect(outcomes.some((o) => o.notes.some((n) => n.startsWith("Finished open unfulfilled orders of any age; now importing orders updated since")))).toBe(true);
+    expect(outcomes.flatMap((o) => o.notes).some((n) => /any age|unfulfilled/.test(n))).toBe(false);
 
     c = await conn("shopify-me");
-    // 20 recent + 3 old open unfulfilled; the 2 old fulfilled orders are outside the window.
-    expect(await orderCount()).toBe(23);
-    const maxRecent = Math.max(...nodes.slice(0, 20).map((n) => new Date(n.updatedAt).getTime()));
+    // 20 recent + the 89-day-old order; every order placed more than 90 days ago is left out.
+    expect(await orderCount()).toBe(IN_WINDOW);
+    const numbers = (await db.select({ n: s.orders.orderNumber }).from(s.orders)).map((x) => x.n);
+    expect(numbers).toContain("#T26");
+    for (const old of ["#T21", "#T22", "#T23", "#T24", "#T25", "#T27"]) expect(numbers).not.toContain(old);
+    const maxRecent = windowMaxUpdated(nodes);
     expect(c.completedWatermark?.getTime()).toBe(maxRecent);
     expect(c.syncPassStep).toBeNull();
     expect(c.syncCursor).toBeNull();
     expect(c.lastSuccessAt).not.toBeNull();
     expect(c.oldestCoveredAt!.getTime()).toBeGreaterThan(NOW - 91 * DAY);
-    expect(c.coverageNotes).toMatch(/^First Shopify import: orders from \d{4}-\d{2}-\d{2}, plus all open unfulfilled orders of any age\.$/);
+    expect(c.coverageNotes).toMatch(/^First Shopify import: orders placed since \d{4}-\d{2}-\d{2} \(last 90 days\)\.$/);
     const runs = await db.select().from(s.syncRuns).where(eq(s.syncRuns.connectionId, "shopify-me"));
     expect(runs.filter((r) => r.watermarkAdvanced)).toHaveLength(1);
 
     // Re-running is idempotent, and the next pass is incremental from the watermark (minus overlap).
     const again = await run();
     expect(again.status).toBe("succeeded");
-    expect(await orderCount()).toBe(23);
+    expect(await orderCount()).toBe(IN_WINDOW);
     const lastRun = (await db.select().from(s.syncRuns).where(eq(s.syncRuns.id, again.runId)))[0];
     expect(lastRun.cursorFrom?.getTime()).toBe(maxRecent - 15 * 60000);
   });
@@ -181,7 +197,7 @@ describe("Shopify sync is resumable and time-budgeted", () => {
     const r2 = await runShopifySync(db, spy, { connectionId: "shopify-me", kind: "incremental", pageSize: 5 });
     expect(seenCursors[0]).toBe("10");
     expect(r2.status).toBe("succeeded");
-    expect(await orderCount()).toBe(23);
+    expect(await orderCount()).toBe(IN_WINDOW);
   });
 
   it("a pass that runs out of time before its first page saves nothing wrong and says it continues", async () => {
@@ -219,8 +235,9 @@ function mockShop(nodes: ReturnType<typeof node>[], hooks: { badCursor?: string;
     if (hooks.badCursor && v.after === hooks.badCursor) return json({ errors: [{ message: "Invalid cursor for current pagination sort.", extensions: { code: "BAD_REQUEST" } }] });
     const q = v.query ?? "";
     const since = /updated_at:>='([^']+)'/.exec(q)?.[1];
+    const placed = /created_at:>='([^']+)'/.exec(q)?.[1];
     const list = nodes
-      .filter((n) => (!since || n.updatedAt >= new Date(since).toISOString()) && (!q.includes(OPEN_UNFULFILLED_SEARCH) || n.displayFulfillmentStatus !== "FULFILLED"))
+      .filter((n) => (!since || n.updatedAt >= new Date(since).toISOString()) && (!placed || n.createdAt >= new Date(placed).toISOString()))
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
     const start = v.after ? Number(v.after.replace("c", "")) : 0;
     const page = list.slice(start, start + v.first);
@@ -233,30 +250,125 @@ function mockShop(nodes: ReturnType<typeof node>[], hooks: { badCursor?: string;
 }
 
 describe("first import window (live adapter, mocked Shopify)", () => {
-  it("reads every open unfulfilled order of any age first, then the last N days, with valid search strings", async () => {
+  it("the first import reads only orders placed in the last 90 days (one created_at search, no any-age pass)", async () => {
     const nodes = storeNodes();
     const { source, sent } = mockShop(nodes);
-    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "retry", initialDays: 90 });
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "retry" });
     expect(r.status).toBe("succeeded");
     const queries = [...new Set(sent.filter((x) => x.op === "Orders").map((x) => x.variables.query))];
-    expect(queries).toHaveLength(2);
-    expect(queries[0]).toBe("status:open -fulfillment_status:fulfilled");
-    expect(queries[1]).toMatch(/^updated_at:>='\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z'$/);
-    expect(new Date(/'(.+)'/.exec(queries[1])![1]).getTime()).toBeGreaterThan(NOW - 91 * DAY);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toMatch(/^created_at:>='\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z'$/);
+    const start = new Date(/'(.+)'/.exec(queries[0])![1]).getTime();
+    expect(start).toBe(opsWindowStart(new Date()).getTime());
+    expect(start).toBeGreaterThan(NOW - 90 * DAY);
+    expect(start).toBeLessThanOrEqual(NOW - 89 * DAY);
+    expect(sent.some((x) => /status:open|fulfillment_status/.test(String(x.variables.query ?? "")))).toBe(false);
     expect(sent.every((x) => x.op !== "Orders" || x.variables.first <= 50)).toBe(true);
-    // The three 400-day-old open unfulfilled orders are in; the old fulfilled ones are not.
+    // 89 days old: in. 91, 400 and 500 days old (open or not): out.
     const numbers = (await db.select({ n: s.orders.orderNumber }).from(s.orders)).map((x) => x.n);
-    expect(numbers).toEqual(expect.arrayContaining(["#T21", "#T22", "#T23"]));
-    expect(numbers).not.toContain("#T24");
-    expect(await orderCount()).toBe(23);
+    expect(numbers).toContain("#T26");
+    for (const old of ["#T21", "#T22", "#T23", "#T24", "#T25", "#T27"]) expect(numbers).not.toContain(old);
+    expect(await orderCount()).toBe(IN_WINDOW);
     const c = await conn("shopify-me");
     expect(c.status).toBe("connected");
-    expect(c.completedWatermark?.getTime()).toBe(Math.max(...nodes.slice(0, 20).map((n) => new Date(n.updatedAt).getTime())));
+    expect(c.completedWatermark?.getTime()).toBe(windowMaxUpdated(nodes));
+
+    // Incremental: changed since the watermark AND placed in the window. #T27 (91 days old,
+    // changed 2 days ago) is newer than the watermark but is still not fetched.
+    sent.length = 0;
+    const r2 = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(r2.status).toBe("succeeded");
+    const inc = [...new Set(sent.filter((x) => x.op === "Orders").map((x) => x.variables.query))];
+    expect(inc).toHaveLength(1);
+    expect(inc[0]).toMatch(/^created_at:>='[^']+' updated_at:>='[^']+'$/);
+    expect(await orderCount()).toBe(IN_WINDOW);
+    expect((await db.select({ n: s.orders.orderNumber }).from(s.orders)).map((x) => x.n)).not.toContain("#T27");
+  });
+
+  it("an order placed before the window is never upserted, even if a source returns it", async () => {
+    // A source that ignores the created_at floor (returns every order).
+    const fx = new FixtureShopifySource("me", storeNodes(), normalize);
+    const leaky: ShopifySource = { storeId: "me", mode: "live", checkConnection: () => fx.checkConnection(), fetchOrdersPage: (a) => fx.fetchOrdersPage({ ...a, createdSince: null }) };
+    const r = await runShopifySync(db, leaky, { connectionId: "shopify-me", kind: "retry", pageSize: 50 });
+    expect(r.status).toBe("succeeded");
+    expect(r.recordsSeen).toBe(27);
+    expect(r.recordsUpserted).toBe(IN_WINDOW);
+    expect(await orderCount()).toBe(IN_WINDOW);
+  });
+
+  it("an order on the re-read list that turns out to be older than 90 days is dropped, not imported", async () => {
+    const old = node(27, { created: NOW - 91 * DAY, updated: NOW - 2 * DAY });
+    const { source, sent } = mockShop([], { full: { [old.id]: old } });
+    await db
+      .update(s.sourceConnections)
+      .set({ completedWatermark: new Date(NOW - DAY), syncRetryOrders: [{ id: old.id, label: "#T27", reason: "rejected: schema", attempts: 0, firstSeenAt: new Date(NOW - DAY).toISOString() }], status: "coverage_incomplete" })
+      .where(eq(s.sourceConnections.id, "shopify-me"));
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(sent.filter((x) => x.op === "Order")).toHaveLength(1);
+    expect(r.notes).toContain("Order #T27 was placed more than 90 days ago; not imported and removed from the re-read list");
+    expect(await orderCount()).toBe(0);
+    const c = await conn("shopify-me");
+    expect(c.syncRetryOrders).toBeNull();
+    expect(c.status).toBe("connected");
+  });
+
+  it("a first import saved mid-way by the old version (any-age step) continues as the 90-day import from its start", async () => {
+    const nodes = storeNodes();
+    const { source, sent } = mockShop(nodes);
+    await db
+      .update(s.sourceConnections)
+      .set({ syncPassStep: "initial_open", syncCursor: "c3", syncPassQuery: "status:open -fulfillment_status:fulfilled", syncPassSince: opsWindowStart(new Date()), syncPassStartedAt: new Date(NOW - DAY), syncPassRecords: 3, syncPassIssues: 0 })
+      .where(eq(s.sourceConnections.id, "shopify-me"));
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    const orders = sent.filter((x) => x.op === "Orders");
+    expect(orders[0].variables.after).toBeNull();
+    expect(orders.every((x) => /^created_at:>='[^']+'$/.test(x.variables.query))).toBe(true);
+    expect(await orderCount()).toBe(IN_WINDOW);
+    expect((await conn("shopify-me")).syncPassStep).toBeNull();
+  });
+
+  it("a pass saved long ago (failed runs since) searches and writes only today's window; its old position is dropped", async () => {
+    const nodes = storeNodes();
+    // #T28: placed 120 days ago, inside the window the day the pass was saved.
+    nodes.push(node(28, { created: NOW - 120 * DAY, updated: NOW - 3 * DAY }));
+    const { source, sent } = mockShop(nodes);
+    const oldSince = opsWindowStart(new Date(NOW - 35 * DAY));
+    const oldQuery = buildOrdersSearch({ updatedSince: null, createdSince: oldSince });
+    await db
+      .update(s.sourceConnections)
+      .set({ syncPassStep: "initial_recent", syncCursor: "c2", syncPassQuery: oldQuery, syncPassSince: oldSince, syncPassStartedAt: new Date(NOW - 35 * DAY), syncPassRecords: 2, syncPassIssues: 0 })
+      .where(eq(s.sourceConnections.id, "shopify-me"));
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    expect(r.notes.some((n) => /window moved on, so orders placed since \d{4}-\d{2}-\d{2} restarted from its beginning/.test(n))).toBe(true);
+    const orders = sent.filter((x) => x.op === "Orders");
+    expect(orders[0].variables.after).toBeNull();
+    const today = opsWindowStart(new Date()).toISOString();
+    expect(orders.every((x) => x.variables.query === `created_at:>='${today}'`)).toBe(true);
+    const numbers = (await db.select({ n: s.orders.orderNumber }).from(s.orders)).map((x) => x.n);
+    expect(numbers).not.toContain("#T28");
+    expect(numbers).not.toContain("#T27");
+    expect(await orderCount()).toBe(IN_WINDOW);
+
+    // The writer's floor is today's window too, even when a source ignores the search.
+    await db.delete(s.orders);
+    const fx = new FixtureShopifySource("me", nodes, normalize);
+    const leaky: ShopifySource = { storeId: "me", mode: "live", checkConnection: () => fx.checkConnection(), fetchOrdersPage: (a) => fx.fetchOrdersPage({ ...a, createdSince: null }) };
+    await db
+      .update(s.sourceConnections)
+      .set({ completedWatermark: null, syncPassStep: "incremental", syncCursor: null, syncPassQuery: null, syncPassSince: new Date(NOW - 200 * DAY), syncPassStartedAt: new Date(NOW - 35 * DAY), syncPassRecords: 0, syncPassIssues: 0 })
+      .where(eq(s.sourceConnections.id, "shopify-me"));
+    await runShopifySync(db, leaky, { connectionId: "shopify-me", kind: "incremental", pageSize: 50 });
+    const written = await db.select({ n: s.orders.orderNumber, at: s.orders.sourceCreatedAt }).from(s.orders);
+    expect(written.length).toBeGreaterThan(0);
+    expect(written.every((o) => o.at >= opsWindowStart(new Date()))).toBe(true);
   });
 
   it("search strings and page cost stay within Shopify's limits; the page size adapts to the reported cost", () => {
     expect(buildOrdersSearch({ updatedSince: new Date("2026-09-15T06:00:00Z") })).toBe("updated_at:>='2026-09-15T06:00:00.000Z'");
-    expect(buildOrdersSearch({ updatedSince: null, openUnfulfilled: true })).toBe("status:open -fulfillment_status:fulfilled");
+    expect(buildOrdersSearch({ updatedSince: null, createdSince: new Date("2026-09-15T20:00:00Z") })).toBe("created_at:>='2026-09-15T20:00:00.000Z'");
+    expect(buildOrdersSearch({ updatedSince: new Date("2026-12-14T06:00:00Z"), createdSince: new Date("2026-09-15T20:00:00Z") })).toBe("created_at:>='2026-09-15T20:00:00.000Z' updated_at:>='2026-12-14T06:00:00.000Z'");
     expect(buildOrdersSearch({ updatedSince: null })).toBeNull();
     expect(ORDERS_PAGE_SIZE).toBeGreaterThan(1);
     expect(estimateQueryCost(ORDERS_QUERY, { first: ORDERS_PAGE_SIZE })).toBeLessThan(1000);
@@ -287,15 +399,15 @@ describe("first import window (live adapter, mocked Shopify)", () => {
     const { source, sent } = mockShop(nodes, { badCursor: "stale-cursor" });
     await db
       .update(s.sourceConnections)
-      .set({ syncPassStep: "initial_open", syncCursor: "stale-cursor", syncPassSince: new Date(NOW - 90 * DAY), syncPassStartedAt: new Date(NOW - DAY), syncPassRecords: 7, syncPassIssues: 0 })
+      .set({ syncPassStep: "initial_recent", syncCursor: "stale-cursor", syncPassSince: opsWindowStart(new Date()), syncPassStartedAt: new Date(NOW - DAY), syncPassRecords: 7, syncPassIssues: 0 })
       .where(eq(s.sourceConnections.id, "shopify-me"));
     const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
     expect(r.status).toBe("succeeded");
-    expect(r.notes.some((n) => /no longer accepted the saved position for open unfulfilled orders of any age, so that step restarted from its beginning/.test(n))).toBe(true);
+    expect(r.notes.some((n) => /no longer accepted the saved position for orders placed since \d{4}-\d{2}-\d{2}, so that step restarted from its beginning/.test(n))).toBe(true);
     const orders = sent.filter((x) => x.op === "Orders");
     expect(orders[0].variables.after).toBe("stale-cursor");
     expect(orders[1].variables.after).toBeNull();
-    expect(await orderCount()).toBe(23);
+    expect(await orderCount()).toBe(IN_WINDOW);
     expect((await conn("shopify-me")).syncCursor).toBeNull();
   });
 
@@ -348,7 +460,7 @@ describe("Sync now on the Sources page", () => {
     expect(syncNowButton({ ...base, id: "geohaul-ksa", kind: "geohaul", storeId: null, carrierAccountId: "geohaul-ksa" }, { GeoHaul: false })).toBeNull();
   });
   it("says Continue sync while a pass is in progress; hidden for the warehouse and disabled sources; demo needs no credentials", () => {
-    expect(syncNowButton({ ...base, syncPassStep: "initial_open" }, { "Shopify ME": true })).toEqual({ label: "Continue sync" });
+    expect(syncNowButton({ ...base, syncPassStep: "initial_recent" }, { "Shopify ME": true })).toEqual({ label: "Continue sync" });
     expect(syncNowButton({ ...base, id: "warehouse", kind: "warehouse", storeId: null }, { "Shopify ME": true })).toBeNull();
     expect(syncNowButton({ ...base, mode: "disabled" }, { "Shopify ME": true })).toBeNull();
     expect(syncNowButton({ ...base, mode: "demo" }, {})).toEqual({ label: "Sync now" });
@@ -429,7 +541,7 @@ describe("orders that cannot be read completely never block the import", () => {
     expect(c.syncRetryOrders).toEqual([expect.objectContaining({ id: (good as { id: string }).id, attempts: 1 })]);
     expect(c.lastError).toMatch(/^1 order\(s\) could not be read completely and are re-read on their own: /);
     expect(describeOutcome(r1)).toMatch(/1 order\(s\) could not be read completely/);
-    expect(await orderCount()).toBe(22);
+    expect(await orderCount()).toBe(IN_WINDOW - 1);
 
     // Next run: an incremental pass from the watermark (not a new 90-day import), and a re-read by ID.
     const r2 = await runShopifySync(db, fx, { connectionId: "shopify-me", kind: "incremental", pageSize: 50 });
@@ -452,7 +564,7 @@ describe("orders that cannot be read completely never block the import", () => {
     expect(c.syncRetryOrders).toBeNull();
     expect(c.lastError).toBeNull();
     expect(c.status).toBe("connected");
-    expect(await orderCount()).toBe(23);
+    expect(await orderCount()).toBe(IN_WINDOW);
   });
 
   it("a page cut short while re-reading large orders keeps the orders read so far, and the pass moves forward every run", async () => {
@@ -495,7 +607,7 @@ describe("one sync per source at a time", () => {
     expect(Math.min(a.calls, b.calls)).toBe(0);
     const runs = await db.select().from(s.syncRuns).where(eq(s.syncRuns.connectionId, "shopify-me"));
     expect(runs).toHaveLength(1);
-    expect(await orderCount()).toBe(23);
+    expect(await orderCount()).toBe(IN_WINDOW);
     // The lock is released when the run ends.
     expect((await runShopifySync(db, a, { connectionId: "shopify-me", kind: "retry", pageSize: 50 })).skipped).toBeFalsy();
   });
@@ -655,6 +767,111 @@ describe("carrier rounds always complete", () => {
     expect(r.recordsRejected).toBe(1);
     expect(r.notes.filter((n) => n.includes("3300000001"))).toHaveLength(1);
     expect((await conn("smsa-uae")).lastError).toMatch(/1 AWB answer\(s\) could not be read/);
+  });
+
+  it("parcels of orders placed more than 90 days ago are not tracked any more; recent ones and fresh unmatched AWBs are", async () => {
+    const [oldOrder, recentOrder] = await db
+      .insert(s.orders)
+      .values([
+        { storeId: "me", shopifyOrderId: "gid://shopify/Order/9100", orderNumber: "#9100", sourceCreatedAt: new Date(NOW - 91 * DAY), sourceUpdatedAt: new Date(NOW - 91 * DAY) },
+        { storeId: "me", shopifyOrderId: "gid://shopify/Order/8900", orderNumber: "#8900", sourceCreatedAt: new Date(NOW - 89 * DAY), sourceUpdatedAt: new Date(NOW - 89 * DAY) },
+      ])
+      .returning({ id: s.orders.id });
+    const parcel = (awb: string, extra: Partial<typeof s.parcels.$inferInsert>) => ({ carrierAccountId: "smsa-uae", carrier: "smsa" as const, awb, pieceId: "", source: "manual" as const, ...extra });
+    await db.insert(s.parcels).values([
+      parcel("3500000091", { orderId: oldOrder.id, storeId: "me", matchStatus: "matched", bookedAt: new Date(NOW - 5 * DAY) }),
+      parcel("3500000089", { orderId: recentOrder.id, storeId: "me", matchStatus: "matched", bookedAt: new Date(NOW - 88 * DAY) }),
+      parcel("3500000000", {}), // added today, no order yet
+      parcel("3500000100", { bookedAt: new Date(NOW - 100 * DAY), createdAt: new Date(NOW - 100 * DAY) }), // no order, booked 100 days ago
+    ]);
+    const asked: string[] = [];
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/track/statuslookup")) return json([]);
+      const batch = JSON.parse(String(init?.body)) as string[];
+      asked.push(...batch);
+      return json(batch.map((a) => ({ AWB: a, Reference: null, Pieces: 1, Scans: [] })));
+    };
+    const smsa = new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, sleep: async () => {} });
+    const r = await runCarrierSync(db, smsa, { kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    expect(asked.sort()).toEqual(["3500000000", "3500000089"]);
+    expect(r.notes).toContain("Round complete: 2 parcel(s) checked");
+    // Nothing is deleted: the old order's parcel is still there, just not asked.
+    const kept = await db.select({ awb: s.parcels.awb, lastTrackedAt: s.parcels.lastTrackedAt }).from(s.parcels).where(eq(s.parcels.awb, "3500000091"));
+    expect(kept).toHaveLength(1);
+    expect(kept[0].lastTrackedAt).toBeNull();
+  });
+
+  it("a carrier that lists shipments by date: parcels of orders older than 90 days are skipped, not written", async () => {
+    const [oldOrder, recentOrder] = await db
+      .insert(s.orders)
+      .values([
+        { storeId: "me", shopifyOrderId: "gid://shopify/Order/9500", orderNumber: "#9500", sourceCreatedAt: new Date(NOW - 95 * DAY), sourceUpdatedAt: new Date(NOW - 95 * DAY) },
+        { storeId: "me", shopifyOrderId: "gid://shopify/Order/8800", orderNumber: "#8800", sourceCreatedAt: new Date(NOW - 10 * DAY), sourceUpdatedAt: new Date(NOW - 10 * DAY) },
+      ])
+      .returning({ id: s.orders.id });
+    const parcel = (awb: string, extra: Partial<typeof s.parcels.$inferInsert>) => ({ carrierAccountId: "smsa-uae", carrier: "smsa" as const, awb, pieceId: "", source: "manual" as const, ...extra });
+    await db.insert(s.parcels).values([
+      parcel("GH00000095", { orderId: oldOrder.id, storeId: "me", matchStatus: "matched", bookedAt: new Date(NOW - 94 * DAY), physicalState: "delivered", deliveredAt: new Date(NOW - 80 * DAY) }),
+      parcel("GH00000010", { orderId: recentOrder.id, storeId: "me", matchStatus: "matched", bookedAt: new Date(NOW - 9 * DAY) }),
+      parcel("GH00000100", { bookedAt: new Date(NOW - 100 * DAY), createdAt: new Date(NOW - 100 * DAY) }), // unmatched, booked 100 days ago
+    ]);
+    const scan = (awb: string) => ({ awb, pieceId: "", rawCode: "OFD", rawDescription: "Out for delivery", occurredAt: new Date(NOW - 3_600_000), sourceTimezone: "Asia/Riyadh", sourceLocalTime: null, tzAssumed: false, location: null, sourceEventId: `${awb}-1` });
+    const shipment = (awb: string, bookedAt: Date | null) => ({ awb, pieceId: "", parentAwb: null, reference: null, pieceCount: 1, bookedAt, destinationCountry: "AE", declaredValue: null, declaredCurrency: null, events: [scan(awb)] });
+    const sinceAsked: Date[] = [];
+    const lister = {
+      connectionId: "smsa-uae",
+      carrierAccountId: "smsa-uae",
+      carrier: "geohaul" as const,
+      mode: "live" as const,
+      capabilities: { trackByAwb: false, listByDate: true, trackByReference: false },
+      checkConnection: async () => ({ ok: true, status: "connected" as const, coverageNotes: [], endpointVerified: true }),
+      trackAwbs: async () => ({ shipments: [], notFound: [], errors: [] }),
+      // A listing returns every shipment with a new scan, whatever its order's age.
+      listShipments: async (a: { since: Date; cursor: string | null }) => {
+        sinceAsked.push(a.since);
+        return {
+          shipments: [shipment("GH00000095", new Date(NOW - 94 * DAY)), shipment("GH00000010", new Date(NOW - 9 * DAY)), shipment("GH00000100", new Date(NOW - 100 * DAY)), shipment("GH00000777", new Date(NOW - 98 * DAY)), shipment("GH00000001", new Date(NOW - DAY))],
+          nextCursor: null,
+        };
+      },
+    };
+    const r = await runCarrierSync(db, lister, { kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    expect(+sinceAsked[0]).toBe(+opsWindowStart(new Date()));
+    expect(r.notes).toContain("3 parcel(s) of orders older than 90 days skipped (not tracked any more)");
+    const rows = await db.select({ awb: s.parcels.awb, physicalState: s.parcels.physicalState, lastTrackedAt: s.parcels.lastTrackedAt }).from(s.parcels);
+    const byAwb = Object.fromEntries(rows.map((x) => [x.awb, x]));
+    // The old order's parcel keeps its state and is not stamped; no scan was written for it.
+    expect(byAwb.GH00000095.physicalState).toBe("delivered");
+    expect(byAwb.GH00000095.lastTrackedAt).toBeNull();
+    expect(byAwb.GH00000100.lastTrackedAt).toBeNull();
+    expect(byAwb.GH00000777).toBeUndefined(); // unknown and booked 98 days ago: not added
+    expect(byAwb.GH00000010.lastTrackedAt).not.toBeNull();
+    expect(byAwb.GH00000001).toBeDefined(); // new and recent: added
+    const events = await db.select({ awb: s.parcels.awb }).from(s.carrierEvents).innerJoin(s.parcels, eq(s.parcels.id, s.carrierEvents.parcelId));
+    expect(new Set(events.map((e) => e.awb))).toEqual(new Set(["GH00000010", "GH00000001"]));
+  });
+
+  it("a carrier round that keeps continuing uses today's window, not the window of the day it started", async () => {
+    const [order] = await db
+      .insert(s.orders)
+      .values({ storeId: "me", shopifyOrderId: "gid://shopify/Order/9200", orderNumber: "#9200", sourceCreatedAt: new Date(NOW - 92 * DAY), sourceUpdatedAt: new Date(NOW - 92 * DAY) })
+      .returning({ id: s.orders.id });
+    await db.insert(s.parcels).values({ carrierAccountId: "smsa-uae", carrier: "smsa" as const, awb: "3600000092", pieceId: "", source: "manual" as const, orderId: order.id, storeId: "me", matchStatus: "matched", bookedAt: new Date(NOW - 91 * DAY) });
+    // A round that began 14 days ago (failures kept it open): back then the order was inside the window.
+    await db.update(s.sourceConnections).set({ syncPassStep: "carrier_round", syncPassStartedAt: new Date(NOW - 14 * DAY), syncPassRecords: 0, syncPassIssues: 0 }).where(eq(s.sourceConnections.id, "smsa-uae"));
+    const asked: string[] = [];
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/track/statuslookup")) return json([]);
+      const batch = JSON.parse(String(init?.body)) as string[];
+      asked.push(...batch);
+      return json(batch.map((a) => ({ AWB: a, Reference: null, Pieces: 1, Scans: [] })));
+    };
+    const smsa = new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, sleep: async () => {} });
+    const r = await runCarrierSync(db, smsa, { kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    expect(asked).toEqual([]);
   });
 
   it("a failed carrier call keeps those AWBs due: the round stays open and they are asked again", async () => {

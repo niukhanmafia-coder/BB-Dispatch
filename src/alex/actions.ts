@@ -16,18 +16,21 @@ import { can, type Permission } from "@/auth/rbac";
 import { requireCan, requireStore, ValidationError, type Actor } from "@/services/actor";
 import * as A from "@/services/actions";
 import { describeOutcome, retrySource } from "@/services/sync";
+import { caseInWindow } from "@/services/queries";
+import { inOpsWindow, tooOldMessage } from "@/domain/window";
 
 const uuid = z.string().uuid();
 const why = z.string().min(5).max(300);
 
 async function obligationLabel(db: DB, actor: Actor, ids: string[]) {
   const rows = await db
-    .select({ id: s.obligations.id, storeId: s.obligations.storeId, sku: s.obligations.componentSku, orderNumber: s.orders.orderNumber })
+    .select({ id: s.obligations.id, storeId: s.obligations.storeId, sku: s.obligations.componentSku, orderNumber: s.orders.orderNumber, createdAt: s.orders.sourceCreatedAt })
     .from(s.obligations)
     .innerJoin(s.orders, eq(s.orders.id, s.obligations.orderId))
     .where(inArray(s.obligations.id, ids));
   if (rows.length !== new Set(ids).size) throw new ValidationError("One or more items were not found — look them up again with the tools");
   for (const r of rows) requireStore(actor, r.storeId);
+  if (rows.some((r) => !inOpsWindow(r.createdAt, new Date()))) throw new ValidationError(tooOldMessage());
   const parts = rows.slice(0, 4).map((r) => `${r.storeId.toUpperCase()} ${r.orderNumber} ${r.sku}`);
   return parts.join(", ") + (rows.length > 4 ? ` and ${rows.length - 4} more` : "");
 }
@@ -44,6 +47,8 @@ async function caseLabel(db: DB, actor: Actor, id: string) {
   const [c] = await db.select().from(s.reviewCases).where(eq(s.reviewCases.id, id));
   if (!c) throw new ValidationError("Case not found");
   if (c.storeId) requireStore(actor, c.storeId);
+  const [inWindow] = await db.select({ id: s.reviewCases.id }).from(s.reviewCases).where(and(eq(s.reviewCases.id, c.id), caseInWindow(new Date())));
+  if (!inWindow) throw new ValidationError(tooOldMessage());
   return `case "${c.title.slice(0, 80)}"`;
 }
 
@@ -51,7 +56,8 @@ async function holdLabel(db: DB, actor: Actor, id: string) {
   const [h] = await db.select().from(s.holds).where(and(eq(s.holds.id, id), eq(s.holds.active, true)));
   if (!h) throw new ValidationError("Active hold not found");
   requireStore(actor, h.storeId);
-  const [o] = h.orderId ? await db.select({ n: s.orders.orderNumber }).from(s.orders).where(eq(s.orders.id, h.orderId)) : [];
+  const [o] = h.orderId ? await db.select({ n: s.orders.orderNumber, createdAt: s.orders.sourceCreatedAt }).from(s.orders).where(eq(s.orders.id, h.orderId)) : [];
+  if (o && !inOpsWindow(o.createdAt, new Date())) throw new ValidationError(tooOldMessage());
   return `the ${h.reasonCode.replace(/_/g, " ")} hold on ${h.storeId?.toUpperCase() ?? ""} ${o?.n ?? "order"}`;
 }
 
@@ -120,6 +126,8 @@ export const ACTIONS = [
         const [o] = await db.select().from(s.orders).where(eq(s.orders.id, p.orderId!));
         if (!o) throw new ValidationError("Order not found");
         requireStore(actor, o.storeId);
+        // An order placed before the window is not named on the confirm card at all.
+        if (!inOpsWindow(o.sourceCreatedAt, new Date())) throw new ValidationError(tooOldMessage());
         target = `the whole order ${o.storeId.toUpperCase()} ${o.orderNumber}`;
       }
       return `Place a ${p.reasonCode.replace(/_/g, " ")} hold on ${target}: "${p.reason}"`;

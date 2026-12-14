@@ -92,8 +92,8 @@ export interface OrdersPage {
 export interface FetchOrdersArgs {
   /** Orders updated at or after this time (null: no time filter). */
   updatedSince: Date | null;
-  /** Only orders that are still open and not fully fulfilled, of any age. */
-  openUnfulfilled?: boolean;
+  /** Only orders placed at or after this instant (the operations window; null: no floor). */
+  createdSince?: Date | null;
   cursor: string | null;
   pageSize: number;
   /** Epoch ms by which the call must be finished (run time budget); see SyncBudgetError. */

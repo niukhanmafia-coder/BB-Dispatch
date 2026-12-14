@@ -4,6 +4,7 @@ import { setStoreAction } from "@/app/actions";
 import { STAGE_META, WORKING_STAGES } from "@/domain/order-stage";
 import { btn, cx, input, label } from "@/components/ui";
 import type { BoardParams } from "./params";
+import { opsWindowText } from "@/domain/window";
 
 /** Store view buttons (same cookie as the sidebar switcher). */
 export function StoreSwitch({ store, storeIds }: { store: string; storeIds: string[] }) {
@@ -24,7 +25,8 @@ export function StoreSwitch({ store, storeIds }: { store: string; storeIds: stri
  * Filters as a plain GET form: the URL holds all state and it works without JavaScript.
  * `dates=false` on Needs action (that list ignores the date range).
  */
-export function OrdersFilters({ base, p, defaults, dates = true, stage = true, alex = true }: { base: string; p: BoardParams; defaults: { from: string; to: string }; dates?: boolean; stage?: boolean; /** ALEX filter (openclaw.view only). */ alex?: boolean }) {
+export function OrdersFilters({ base, p, defaults, minDate, dates = true, stage = true, alex = true }: { base: string; p: BoardParams; defaults: { from: string; to: string }; /** First day of the operations window (YYYY-MM-DD); the server clamps to it too. */ minDate?: string; dates?: boolean; stage?: boolean; /** ALEX filter (openclaw.view only). */ alex?: boolean }) {
+  const atLeastMin = (v: string) => (minDate && v && v < minDate ? minDate : v);
   const active = !!(p.q || p.late || (alex && p.alex) || (p.stage && p.stage !== "all") || (dates && (p.from || p.to)));
   return (
     <form action={base} method="get" role="search" aria-label="Filter orders" className="rounded-xl border border-line bg-surface p-4">
@@ -63,13 +65,13 @@ export function OrdersFilters({ base, p, defaults, dates = true, stage = true, a
               <label htmlFor="f-from" className={label}>
                 From
               </label>
-              <input id="f-from" type="date" name="from" defaultValue={p.from ?? defaults.from} className={cx(input, "mt-1")} />
+              <input id="f-from" type="date" name="from" min={minDate} defaultValue={atLeastMin(p.from ?? defaults.from)} className={cx(input, "mt-1")} />
             </div>
             <div className="col-span-1 md:col-span-3">
               <label htmlFor="f-to" className={label}>
                 To
               </label>
-              <input id="f-to" type="date" name="to" defaultValue={p.to ?? defaults.to} className={cx(input, "mt-1")} />
+              <input id="f-to" type="date" name="to" min={minDate} defaultValue={atLeastMin(p.to ?? defaults.to)} className={cx(input, "mt-1")} />
             </div>
           </>
         )}
@@ -97,7 +99,7 @@ export function OrdersFilters({ base, p, defaults, dates = true, stage = true, a
             Reset
           </Link>
         )}
-        {dates && <span className="text-xs text-muted">Open orders are always shown, from any date. The dates (order date, UAE time) only limit delivered and cancelled orders. Searching by order # or AWB looks at all dates.</span>}
+        {dates && <span className="text-xs text-muted">Only orders from the {opsWindowText()} are shown. Open orders from that time are always shown; the dates (order date, UAE time) only limit delivered and cancelled orders and cannot go further back. Searching by order # or AWB also looks only at the {opsWindowText()}.</span>}
       </div>
     </form>
   );

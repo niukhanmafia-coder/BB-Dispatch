@@ -8,8 +8,10 @@ import { loadDemo } from "@/services/demo";
 import { toActor } from "@/auth/actor";
 import type { Actor } from "@/services/actor";
 
-/** Fixed demo anchor: Wednesday 9 Dec 2026, 13:21 GST. */
-export const ANCHOR = new Date("2026-12-09T09:21:00Z");
+import { ANCHOR } from "./support/anchor";
+
+/** Fixed demo anchor: Wednesday 9 Dec 2026, 13:21 GST (test files run on this clock: tests/support/clock.ts). */
+export { ANCHOR };
 export const PASSWORD = "test-password-123";
 
 export async function freshDb(): Promise<DB> {

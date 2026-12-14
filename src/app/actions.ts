@@ -15,6 +15,8 @@ import * as A from "@/services/actions";
 import { importLedger, importManifest, importShopifyOrdersCsv, manifestRowsFromCsv } from "@/services/imports";
 import { continueLabel, describeOutcome, retrySource } from "@/services/sync";
 import { checkLiveCredentials, type LiveCheckReport } from "@/services/credential-check";
+import { addStore, updateStore } from "@/services/stores";
+import { disconnectShopifyStore } from "@/services/shopify-connect";
 import { after } from "next/server";
 import { chatWithAlex, deleteConversation, generateBrief, type ChatReply } from "@/alex/alex";
 import { cancelAction, executeAction } from "@/alex/actions";
@@ -24,6 +26,7 @@ import { exportOrdersCsv, ordersCsvParams } from "@/exports/orders-export";
 import type { ActionResult } from "@/components/action-form";
 import { cancelOpenClawItem, previewOpenClaw, retryOpenClawNotify, sendOrdersToOpenClaw, type OpenClawPreview } from "@/services/openclaw";
 import type { BoardFilters } from "@/services/board";
+import { parseStoreFilter } from "@/services/queries";
 import { previewTrackingUpdate, pushTrackingUpdate, retryTrackingUpdate, type TrackingPreview } from "@/services/tracking";
 
 const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
@@ -61,9 +64,11 @@ export async function logoutAction() {
 }
 
 export async function setStoreAction(fd: FormData) {
-  const v = str(fd, "store");
+  const user = await getCurrentUser();
+  // Only a store this user may see is saved (checked on the server).
+  const v = parseStoreFilter(str(fd, "store"), user?.storeIds ?? []);
   const jar = await cookies();
-  jar.set("bbd_store", ["me", "ksa"].includes(v) ? v : "all", { path: "/", sameSite: "lax", httpOnly: true, maxAge: 60 * 60 * 24 * 180 });
+  jar.set("bbd_store", v, { path: "/", sameSite: "lax", httpOnly: true, maxAge: 60 * 60 * 24 * 180 });
   revalidatePath("/", "layout");
 }
 
@@ -356,6 +361,51 @@ export async function bundleAction(_: ActionResult, fd: FormData) {
     return "Component map saved (applies to orders as they sync)";
   });
 }
+// ---------------------------------------------------------------- stores & "Connect store" (Admin / Owner only)
+
+export async function addStoreAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    requireCan(actor, "stores.manage");
+    const r = await addStore(getDb(), actor, {
+      id: str(fd, "id"),
+      name: str(fd, "name"),
+      shopDomain: str(fd, "shopDomain"),
+      currency: str(fd, "currency"),
+      timezone: str(fd, "timezone"),
+      orderPrefix: str(fd, "orderPrefix") || "#",
+      country: str(fd, "country"),
+      countryLabel: str(fd, "countryLabel"),
+      warehouseId: str(fd, "warehouseId"),
+      carrierAccountId: str(fd, "carrierAccountId"),
+      referencePrefix: str(fd, "referencePrefix"),
+    });
+    return [`Store ${r.storeId.toUpperCase()} added. Press Connect store next to it to approve the app on Shopify.`, ...r.warnings].join(" ");
+  }, ["/sources", "/admin", "/"]);
+}
+
+export async function updateStoreAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    requireCan(actor, "stores.manage");
+    await updateStore(getDb(), actor, { id: str(fd, "id"), name: str(fd, "name"), shopDomain: str(fd, "shopDomain"), orderPrefix: fd.has("orderPrefix") ? str(fd, "orderPrefix") : undefined, countryLabel: str(fd, "countryLabel"), timezone: str(fd, "timezone") });
+    return "Store saved";
+  }, ["/sources", "/admin", "/"]);
+}
+
+export async function disconnectShopifyStoreAction(_: ActionResult, fd: FormData) {
+  return run(async () => {
+    const { actor } = await requireActor();
+    requireCan(actor, "stores.manage");
+    const r = await disconnectShopifyStore(getDb(), actor, str(fd, "storeId"));
+    return [
+      "Disconnected. The saved Shopify token was deleted.",
+      r.sourceDisabled ? "The app no longer reads this store's orders." : "The app still reads this store's orders with the access token set on the server (SHOPIFY_ME_ACCESS_TOKEN / SHOPIFY_KSA_ACCESS_TOKEN).",
+      "To remove the app completely, uninstall it in that store's Shopify admin (Settings → Apps).",
+    ].join(" ");
+  }, ["/sources"]);
+}
+
 export async function createUserAction(_: ActionResult, fd: FormData) {
   return run(async () => {
     const { actor } = await requireActor();
@@ -434,7 +484,8 @@ export async function alexChatAction(input: { question: string; conversationId?:
     requireCan(actor, "alex.use");
     const q = String(input.question ?? "").trim();
     if (!q) return { ok: false, error: "Ask a question" };
-    const store = (["all", "me", "ksa"].includes(String(input.store)) ? input.store : "all") as "all" | "me" | "ksa";
+    // A store the user cannot see is kept (queries then find nothing), never widened to all.
+    const store = parseStoreFilter(input.store);
     const reply = await chatWithAlex(getDb(), actor, { question: q.slice(0, 2000), conversationId: input.conversationId || null, store }, { defer: (fn) => after(fn) });
     revalidatePath("/alex", "layout");
     return { ok: true, reply };
@@ -494,7 +545,7 @@ function boardFiltersFrom(v: unknown): BoardFilters {
   const sv = (k: string, max = 60) => (typeof f[k] === "string" ? (f[k] as string).slice(0, max) : undefined);
   const stage = sv("stage");
   return {
-    store: (["all", "me", "ksa"].includes(sv("store") ?? "") ? sv("store") : "all") as BoardFilters["store"],
+    store: parseStoreFilter(sv("store")),
     stage: stage as BoardFilters["stage"],
     q: sv("q"),
     from: sv("from", 10),

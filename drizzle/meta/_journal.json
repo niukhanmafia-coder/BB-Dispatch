@@ -57,6 +57,20 @@
       "when": 1797272892574,
       "tag": "0007_resumable_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797274714839,
+      "tag": "0008_store_oauth",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797277138293,
+      "tag": "0009_orders_created_index",
+      "breakpoints": true
     }
   ]
 }

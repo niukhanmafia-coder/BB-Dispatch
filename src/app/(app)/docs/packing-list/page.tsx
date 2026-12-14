@@ -1,4 +1,5 @@
 import { notFound } from "next/navigation";
+import { storeScopeText } from "@/lib/store-scope";
 import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import { Forbidden } from "@/components/ui";
@@ -25,7 +26,7 @@ export default async function PackingListPage({ searchParams }: { searchParams: 
       <header className="flex flex-wrap items-start justify-between gap-4 border-b border-black pb-4">
         <div>
           <h1 className="font-display text-[30px] font-medium leading-tight tracking-tight">Packing list · {sp.account}</h1>
-          <p className="text-sm text-zinc-600">{date ? `${date} ${slot ?? ""} run` : "All open units"} · {store === "all" ? "ME + KSA" : store.toUpperCase()} · generated {formatInZone(d.generatedAt)} GST</p>
+          <p className="text-sm text-zinc-600">{date ? `${date} ${slot ?? ""} run` : "All open units"} · {storeScopeText(store, user.storeIds)} · generated {formatInZone(d.generatedAt)} GST</p>
         </div>
         <PrintButton />
       </header>

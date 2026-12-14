@@ -2,6 +2,7 @@ import Link from "next/link";
 import { requireActor } from "@/auth/actor";
 import { can, ROLE_LABEL } from "@/auth/rbac";
 import { getDb } from "@/db/client";
+import { requestNow } from "@/services/board";
 import { currentStore } from "@/lib/view";
 import { pendingEvidence, reviewCaseRows } from "@/services/queries";
 import * as act from "@/app/actions";
@@ -23,11 +24,11 @@ export default async function ReviewPage({ searchParams }: { searchParams: Promi
   const store = await currentStore(sp.store);
   const db = getDb();
   const status = sp.status === "closed" ? "closed" : "open";
+  const now = requestNow();
   const [rows, evidence] = await Promise.all([
-    reviewCaseRows(db, actor, { store, status, type: sp.type || undefined, role: sp.role || undefined }),
-    can(user.role, "evidence.review") ? pendingEvidence(db, actor) : Promise.resolve([]),
+    reviewCaseRows(db, actor, { store, status, type: sp.type || undefined, role: sp.role || undefined }, now),
+    can(user.role, "evidence.review") ? pendingEvidence(db, actor, now) : Promise.resolve([]),
   ]);
-  const now = new Date();
   const types = [...new Set(rows.map((r) => r.c.type))];
   const link = (over: Record<string, string | undefined>) => {
     const p = new URLSearchParams();

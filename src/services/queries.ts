@@ -2,6 +2,11 @@
  * Read models for the screens, the agent API and Alex. Every query is scoped to the
  * actor's stores. Overview counts and queue filters share ONE bucket definition
  * (`bucketCondition`) so a count always equals the rows behind its link.
+ *
+ * Operations window (owner's rule, src/domain/window.ts): every read of orders, items, cases,
+ * evidence and parcels here is limited to orders placed in the last 90 days (`inOrderWindow`,
+ * `caseInWindow`). Older orders stay in the database but are never shown or counted. The audit
+ * log, sync runs, sources and admin data are not limited.
  */
 import { and, asc, desc, eq, gte, ilike, inArray, isNotNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import type { DB } from "@/db/client";
@@ -14,8 +19,19 @@ import { onTimeKpi } from "@/domain/kpi";
 import { STATUS_LABEL, OPEN_STATUSES } from "@/domain/status";
 import type { Actor } from "./actor";
 import { can } from "@/auth/rbac";
+import { inOpsWindow, opsWindowStart } from "@/domain/window";
 
-export type StoreFilter = "all" | "me" | "ksa";
+/** "all", or one store id (e.g. "me", "ksa"); queries intersect it with the actor's stores. */
+export type StoreFilter = "all" | (string & {});
+/** Store ids are short immutable slugs. */
+export const STORE_SLUG_RE = /^[a-z][a-z0-9]{1,9}$/;
+
+/** "all" or a store id the caller may see (`allowed`, when given); anything else is "all". */
+export function parseStoreFilter(v: unknown, allowed?: readonly string[]): StoreFilter {
+  if (typeof v !== "string" || v === "all" || !STORE_SLUG_RE.test(v)) return "all";
+  if (allowed && !allowed.includes(v)) return "all";
+  return v;
+}
 export type Bucket =
   | "open"
   | "overdue"
@@ -48,6 +64,48 @@ export const BUCKET_LABEL: Record<Bucket, string> = {
 export function storeScope(actor: Actor, store: StoreFilter | undefined): string[] {
   const want = !store || store === "all" ? actor.storeIds : actor.storeIds.filter((x) => x === store);
   return want.length ? want : ["__none__"];
+}
+
+/**
+ * The brief to show someone: the newest one whose stores are all theirs; when one scheduled
+ * slot wrote several (one per store scope, src/worker/jobs.ts), the one covering the most of
+ * their stores. `rows` newest first.
+ */
+export function latestVisibleBrief<T extends { scopeStores: string[]; runDate: string; runSlot: string }>(rows: T[], storeIds: readonly string[]): T | null {
+  const visible = rows.filter((b) => b.scopeStores.every((x) => storeIds.includes(x)));
+  const first = visible[0];
+  if (!first) return null;
+  if (first.runSlot === "adhoc") return first;
+  return visible.filter((b) => b.runDate === first.runDate && b.runSlot === first.runSlot).reduce((best, b) => (b.scopeStores.length > best.scopeStores.length ? b : best), first);
+}
+
+/** SQL: the order (joined as `orders`) was placed inside the operations window. */
+export function inOrderWindow(now: Date): SQL {
+  return gte(s.orders.sourceCreatedAt, opsWindowStart(now));
+}
+
+/**
+ * SQL: a review case belongs to the operations window. A case of an order follows the order;
+ * a parcel-only case follows the parcel's order, or (no order) the parcel's booking time; a
+ * store-level case (sync, unmapped status) has no order and is always kept.
+ */
+export function caseInWindow(now: Date): SQL {
+  const start = opsWindowStart(now).toISOString();
+  return sql`(
+    (${s.reviewCases.orderId} is null and ${s.reviewCases.parcelId} is null)
+    or exists (select 1 from orders wo where wo.id = ${s.reviewCases.orderId} and wo.source_created_at >= ${start}::timestamptz)
+    or (${s.reviewCases.orderId} is null and exists (
+      select 1 from parcels wp left join orders wpo on wpo.id = wp.order_id
+      where wp.id = ${s.reviewCases.parcelId}
+        and (wpo.source_created_at >= ${start}::timestamptz or (wp.order_id is null and coalesce(wp.booked_at, wp.created_at) >= ${start}::timestamptz))
+    ))
+  )`;
+}
+
+/** SQL: evidence that is not about an order placed before the window (`evidence` table). */
+function evidenceInWindow(now: Date): SQL {
+  const start = opsWindowStart(now).toISOString();
+  return sql`(${s.evidence.orderId} is null or exists (select 1 from orders wo where wo.id = ${s.evidence.orderId} and wo.source_created_at >= ${start}::timestamptz))`;
 }
 
 const DISPATCHABLE: s.ObligationStatus[] = ["ready", "booked_no_pickup"];
@@ -88,7 +146,7 @@ export interface QueueFilters {
 }
 
 function queueWhere(actor: Actor, f: QueueFilters, now: Date) {
-  const conds: (SQL | undefined)[] = [inArray(s.obligations.storeId, storeScope(actor, f.store)), eq(s.orders.test, false), bucketCondition(f.bucket ?? "open", now)];
+  const conds: (SQL | undefined)[] = [inArray(s.obligations.storeId, storeScope(actor, f.store)), eq(s.orders.test, false), inOrderWindow(now), bucketCondition(f.bucket ?? "open", now)];
   if (f.sku) conds.push(eq(s.obligations.componentSku, f.sku.toUpperCase()));
   if (f.laneId) conds.push(eq(s.orders.laneId, f.laneId));
   if (f.carrierAccountId) conds.push(sql`${s.orders.laneId} like ${f.carrierAccountId + ":%"}`);
@@ -239,13 +297,13 @@ export async function overview(db: DB, actor: Actor, store: StoreFilter, now = n
   const cases = await db
     .select({ severity: s.reviewCases.severity, n: sql<number>`count(*)::int` })
     .from(s.reviewCases)
-    .where(and(inArray(s.reviewCases.status, ["open", "in_progress"]), or(inArray(s.reviewCases.storeId, stores), sql`${s.reviewCases.storeId} is null`)))
+    .where(and(inArray(s.reviewCases.status, ["open", "in_progress"]), or(inArray(s.reviewCases.storeId, stores), sql`${s.reviewCases.storeId} is null`), caseInWindow(now)))
     .groupBy(s.reviewCases.severity);
-  const washers = await washerSummary(db, actor, store);
+  const washers = await washerSummary(db, actor, store, now);
   const sources = await sourcesStatus(db);
   // The Alex brief: only for roles with Alex, and only a brief within the actor's stores.
   const brief = can(actor.role, "alex.use")
-    ? ((await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(20)).find((b) => b.scopeStores.every((x) => actor.storeIds.includes(x))) ?? null)
+    ? latestVisibleBrief(await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(20), actor.storeIds)
     : null;
   const runs = await todaysRuns(db, actor, store, now);
   return { counts, cases: Object.fromEntries(cases.map((c) => [c.severity, c.n])) as Record<string, number>, washers, sources, brief: brief ?? null, runs, now };
@@ -258,7 +316,7 @@ export async function todaysRuns(db: DB, actor: Actor, store: StoreFilter, now =
     .select({ laneId: s.orders.laneId, runSlot: s.obligations.runSlot, runDate: s.obligations.runDate, status: s.obligations.status, owed: s.obligations.stillOwedQty })
     .from(s.obligations)
     .innerJoin(s.orders, eq(s.orders.id, s.obligations.orderId))
-    .where(and(inArray(s.obligations.storeId, storeScope(actor, store)), eq(s.orders.test, false), inArray(s.obligations.status, ["ready", "booked_no_pickup"])));
+    .where(and(inArray(s.obligations.storeId, storeScope(actor, store)), eq(s.orders.test, false), inOrderWindow(now), inArray(s.obligations.status, ["ready", "booked_no_pickup"])));
   const out = new Map<string, { account: string; slot: string; when: "today" | "earlier"; ready: number; booked: number }>();
   for (const r of rows) {
     const account = (r.laneId ?? "").split(":")[0] || "unassigned";
@@ -275,13 +333,13 @@ export async function todaysRuns(db: DB, actor: Actor, store: StoreFilter, now =
 
 // ---------------------------------------------------------------- washers
 
-export async function washerRows(db: DB, actor: Actor, store: StoreFilter) {
-  const lines = await queueLines(db, actor, { store, bucket: "all", washersOnly: true }, new Date(), 2000);
+export async function washerRows(db: DB, actor: Actor, store: StoreFilter, now = new Date()) {
+  const lines = await queueLines(db, actor, { store, bucket: "all", washersOnly: true }, now, 2000);
   return lines.map((l) => ({ ...l, bucket: washerBucket(l.status, l.reasons) }));
 }
 
-export async function washerSummary(db: DB, actor: Actor, store: StoreFilter) {
-  const rows = await washerRows(db, actor, store);
+export async function washerSummary(db: DB, actor: Actor, store: StoreFilter, now = new Date()) {
+  const rows = await washerRows(db, actor, store, now);
   const buckets = Object.fromEntries((Object.keys(WASHER_BUCKET_LABEL) as WasherBucket[]).map((b) => [b, { lines: 0, units: 0, white: 0, black: 0 }])) as Record<WasherBucket, { lines: number; units: number; white: number; black: number }>;
   for (const r of rows) {
     const units = r.bucket === "handed_over" ? r.handedOver : r.stillOwed;
@@ -296,7 +354,7 @@ export async function washerSummary(db: DB, actor: Actor, store: StoreFilter) {
 }
 
 /** Live comparison of each ledger row with verified state (the ledger is never the source of truth). */
-export async function ledgerComparison(db: DB, actor: Actor, store: StoreFilter) {
+export async function ledgerComparison(db: DB, actor: Actor, store: StoreFilter, now = new Date()) {
   const [latest] = await db.select().from(s.importBatches).where(eq(s.importBatches.kind, "washer_ledger")).orderBy(desc(s.importBatches.createdAt)).limit(1);
   if (!latest) return { batch: null, rows: [], notInLedger: [] };
   const entries = await db
@@ -304,7 +362,8 @@ export async function ledgerComparison(db: DB, actor: Actor, store: StoreFilter)
     .from(s.washerLedgerEntries)
     .leftJoin(s.obligations, eq(s.obligations.id, s.washerLedgerEntries.obligationId))
     .leftJoin(s.orders, eq(s.orders.id, s.washerLedgerEntries.orderId))
-    .where(and(eq(s.washerLedgerEntries.importBatchId, latest.id), inArray(s.washerLedgerEntries.storeId, storeScope(actor, store))))
+    // Rows matched to an order placed before the window are hidden; unmatched rows are kept.
+    .where(and(eq(s.washerLedgerEntries.importBatchId, latest.id), inArray(s.washerLedgerEntries.storeId, storeScope(actor, store)), or(sql`${s.orders.id} is null`, inOrderWindow(now))))
     .orderBy(asc(s.washerLedgerEntries.rowNumber));
   const parcels = await db.select({ awb: s.parcels.awb, physicalState: s.parcels.physicalState, handoverAt: s.parcels.handoverAt, latestEventCode: s.parcels.latestEventCode }).from(s.parcels).where(eq(s.parcels.pieceId, ""));
   const rows = entries.map(({ e, ob, order }) => {
@@ -329,42 +388,43 @@ export async function ledgerComparison(db: DB, actor: Actor, store: StoreFilter)
     return { entry: e, orderNumber: order?.orderNumber ?? e.orderNumberRaw, orderId: order?.id ?? null, obligationStatus: ob?.status ?? null, stillOwed: ob?.stillOwedQty ?? null, verdict, agrees };
   });
   const ledgerObIds = new Set(entries.map((x) => x.e.obligationId).filter(Boolean));
-  const all = await washerRows(db, actor, store);
+  const all = await washerRows(db, actor, store, now);
   const notInLedger = all.filter((r) => r.stillOwed > 0 && !ledgerObIds.has(r.id) && r.status !== "canceled_refunded");
   return { batch: latest, rows, notInLedger };
 }
 
-export async function restockState(db: DB, actor: Actor) {
+export async function restockState(db: DB, actor: Actor, now = new Date()) {
   const notices = await db.select().from(s.stockNotices).orderBy(desc(s.stockNotices.effectiveAt));
   const proposals = await db
     .select({ p: s.restockProposals, orderNumber: s.orders.orderNumber, storeId: s.orders.storeId, orderId: s.orders.id, orderCreatedAt: s.orders.sourceCreatedAt, sku: s.obligations.componentSku })
     .from(s.restockProposals)
     .innerJoin(s.obligations, eq(s.obligations.id, s.restockProposals.obligationId))
     .innerJoin(s.orders, eq(s.orders.id, s.obligations.orderId))
-    .where(and(ne(s.restockProposals.status, "superseded"), inArray(s.orders.storeId, actor.storeIds)))
+    .where(and(ne(s.restockProposals.status, "superseded"), inArray(s.orders.storeId, actor.storeIds), inOrderWindow(now)))
     .orderBy(asc(s.restockProposals.rank));
   return { notices, proposals };
 }
 
 // ---------------------------------------------------------------- preorders
 
-export async function preorderRows(db: DB, actor: Actor, store: StoreFilter) {
+export async function preorderRows(db: DB, actor: Actor, store: StoreFilter, now = new Date()) {
   return db
     .select({ p: s.preorders, ob: s.obligations, orderNumber: s.orders.orderNumber, orderId: s.orders.id, storeId: s.orders.storeId, createdAt: s.orders.sourceCreatedAt, ownerName: s.users.name })
     .from(s.preorders)
     .innerJoin(s.obligations, eq(s.obligations.id, s.preorders.obligationId))
     .innerJoin(s.orders, eq(s.orders.id, s.obligations.orderId))
     .leftJoin(s.users, eq(s.users.id, s.preorders.ownerUserId))
-    .where(and(inArray(s.orders.storeId, storeScope(actor, store)), eq(s.orders.test, false)))
+    .where(and(inArray(s.orders.storeId, storeScope(actor, store)), eq(s.orders.test, false), inOrderWindow(now)))
     .orderBy(sql`${s.preorders.currentPromisedDate} asc nulls first`);
 }
 
 // ---------------------------------------------------------------- review cases
 
-export async function reviewCaseRows(db: DB, actor: Actor, f: { store?: StoreFilter; status?: "open" | "closed"; type?: string; role?: string }) {
+export async function reviewCaseRows(db: DB, actor: Actor, f: { store?: StoreFilter; status?: "open" | "closed"; type?: string; role?: string }, now = new Date()) {
   const stores = storeScope(actor, f.store);
   const conds: (SQL | undefined)[] = [
     or(inArray(s.reviewCases.storeId, stores), sql`${s.reviewCases.storeId} is null`),
+    caseInWindow(now),
     f.status === "closed" ? inArray(s.reviewCases.status, ["resolved", "dismissed"]) : inArray(s.reviewCases.status, ["open", "in_progress"]),
   ];
   if (f.type) conds.push(eq(s.reviewCases.type, f.type as s.ReviewCaseType));
@@ -380,14 +440,15 @@ export async function reviewCaseRows(db: DB, actor: Actor, f: { store?: StoreFil
     .limit(500);
 }
 
-export async function caseDetail(db: DB, actor: Actor, caseId: string) {
+/** One case; null when missing, out of scope, or about an order placed before the operations window. */
+export async function caseDetail(db: DB, actor: Actor, caseId: string, now = new Date()) {
   const [row] = await db
     .select({ c: s.reviewCases, orderNumber: s.orders.orderNumber, awb: s.parcels.awb, ownerName: s.users.name })
     .from(s.reviewCases)
     .leftJoin(s.orders, eq(s.orders.id, s.reviewCases.orderId))
     .leftJoin(s.parcels, eq(s.parcels.id, s.reviewCases.parcelId))
     .leftJoin(s.users, eq(s.users.id, s.reviewCases.ownerUserId))
-    .where(eq(s.reviewCases.id, caseId));
+    .where(and(eq(s.reviewCases.id, caseId), caseInWindow(now)));
   if (!row) return null;
   if (row.c.storeId && !actor.storeIds.includes(row.c.storeId)) return null;
   // Parcel-only cases (orphan/ambiguous) — candidates are listed in details; restrict to actor's stores.
@@ -401,9 +462,14 @@ export async function caseDetail(db: DB, actor: Actor, caseId: string) {
 
 // ---------------------------------------------------------------- order detail
 
-export async function orderDetail(db: DB, actor: Actor, orderId: string) {
+/**
+ * Everything the order page shows. null when missing or out of scope; `{ tooOld: true }` (no
+ * order data at all) when the order was placed before the operations window.
+ */
+export async function orderDetail(db: DB, actor: Actor, orderId: string, now = new Date()) {
   const [order] = await db.select().from(s.orders).where(eq(s.orders.id, orderId));
   if (!order || !actor.storeIds.includes(order.storeId)) return null;
+  if (!inOpsWindow(order.sourceCreatedAt, now)) return { tooOld: true as const };
   const [lines, obligations, fulfillments, splits, holds, evidence, cases, preorders, ledger] = await Promise.all([
     db.select().from(s.orderLines).where(eq(s.orderLines.orderId, orderId)),
     db.select({ ob: s.obligations, ownerName: s.users.name }).from(s.obligations).leftJoin(s.users, eq(s.users.id, s.obligations.ownerUserId)).where(eq(s.obligations.orderId, orderId)),
@@ -434,6 +500,7 @@ export async function orderDetail(db: DB, actor: Actor, orderId: string) {
   const skuRows = await db.select().from(s.skus);
   const allCases = [...cases, ...parcelCases.filter((c) => !cases.some((x) => x.id === c.id))];
   return {
+    tooOld: false as const,
     order,
     lane,
     calendar,
@@ -454,18 +521,31 @@ export async function orderDetail(db: DB, actor: Actor, orderId: string) {
   };
 }
 
-export async function findOrders(db: DB, actor: Actor, q: string) {
+/** Orders by number (with or without '#') or AWB, exact, placed inside the operations window. */
+export async function findOrders(db: DB, actor: Actor, q: string, now = new Date()) {
+  return findOrdersMatching(db, actor, q, inOrderWindow(now));
+}
+
+/**
+ * How many orders in the actor's stores match `q` but were placed before the operations window
+ * (a count only — no order data), so search can say why nothing is shown.
+ */
+export async function countOrdersBeforeWindow(db: DB, actor: Actor, q: string, now = new Date()): Promise<number> {
+  return (await findOrdersMatching(db, actor, q, lt(s.orders.sourceCreatedAt, opsWindowStart(now)))).length;
+}
+
+async function findOrdersMatching(db: DB, actor: Actor, q: string, when: SQL) {
   const n = q.trim().replace(/^#/, "");
   if (!n) return [];
   const byNumber = await db
     .select({ id: s.orders.id, storeId: s.orders.storeId, orderNumber: s.orders.orderNumber })
     .from(s.orders)
-    .where(and(inArray(s.orders.storeId, actor.storeIds), sql`regexp_replace(${s.orders.orderNumber}, '^#', '') = ${n}`));
+    .where(and(inArray(s.orders.storeId, actor.storeIds), when, sql`regexp_replace(${s.orders.orderNumber}, '^#', '') = ${n}`));
   const byAwb = await db
     .select({ id: s.orders.id, storeId: s.orders.storeId, orderNumber: s.orders.orderNumber })
     .from(s.parcels)
     .innerJoin(s.orders, eq(s.orders.id, s.parcels.orderId))
-    .where(and(inArray(s.orders.storeId, actor.storeIds), sql`upper(${s.parcels.awb}) = upper(${n})`));
+    .where(and(inArray(s.orders.storeId, actor.storeIds), when, sql`upper(${s.parcels.awb}) = upper(${n})`));
   const seen = new Set<string>();
   return [...byNumber, ...byAwb].filter((o) => (seen.has(o.id) ? false : (seen.add(o.id), true)));
 }
@@ -477,7 +557,19 @@ export async function sourcesStatus(db: DB) {
   return conns.map((c) => ({ ...c, fresh: freshness(c) }));
 }
 
-export async function sourcesDetail(db: DB) {
+/**
+ * SQL: a master parcel (`parcels`) inside the operations window — its order was placed in it,
+ * or (no order yet) the parcel itself was booked / added in it. Same rule as the carrier sync.
+ */
+export function parcelInWindow(now: Date): SQL {
+  const start = opsWindowStart(now).toISOString();
+  return sql`(
+    exists (select 1 from orders wo where wo.id = ${s.parcels.orderId} and wo.source_created_at >= ${start}::timestamptz)
+    or (${s.parcels.orderId} is null and coalesce(${s.parcels.bookedAt}, ${s.parcels.createdAt}) >= ${start}::timestamptz)
+  )`;
+}
+
+export async function sourcesDetail(db: DB, now = new Date()) {
   const conns = await sourcesStatus(db);
   const runs = await db.select().from(s.syncRuns).orderBy(desc(s.syncRuns.startedAt)).limit(60);
   const imports = await db.select().from(s.importBatches).orderBy(desc(s.importBatches.createdAt)).limit(20);
@@ -493,7 +585,8 @@ export async function sourcesDetail(db: DB) {
       latestEvent: sql<Date | null>`max(${s.parcels.latestEventAt})`,
     })
     .from(s.parcels)
-    .where(eq(s.parcels.pieceId, ""))
+    // Parcels of orders placed before the operations window are not counted (owner's rule).
+    .where(and(eq(s.parcels.pieceId, ""), parcelInWindow(now)))
     .groupBy(s.parcels.carrierAccountId);
   return { conns, runs, imports, mappings, unmapped, carrierHealth };
 }
@@ -507,7 +600,7 @@ export async function weeklyReview(db: DB, actor: Actor, store: StoreFilter, wee
     .select({ ob: s.obligations, laneId: s.orders.laneId, storeId: s.orders.storeId })
     .from(s.obligations)
     .innerJoin(s.orders, eq(s.orders.id, s.obligations.orderId))
-    .where(and(inArray(s.obligations.storeId, storeScope(actor, store)), eq(s.orders.test, false), isNotNull(s.obligations.dueBy)));
+    .where(and(inArray(s.obligations.storeId, storeScope(actor, store)), eq(s.orders.test, false), inOrderWindow(to), isNotNull(s.obligations.dueBy)));
   const conns = await sourcesStatus(db);
   const coverageOk = (storeId: string) => {
     const c = conns.find((x) => x.id === `shopify-${storeId}`);
@@ -521,10 +614,10 @@ export async function weeklyReview(db: DB, actor: Actor, store: StoreFilter, wee
   const casesByCause = await db
     .select({ cause: s.reviewCases.cause, type: s.reviewCases.type, opened: sql<number>`count(*) filter (where ${s.reviewCases.openedAt} >= ${from.toISOString()}::timestamptz)::int`, open: sql<number>`count(*) filter (where ${s.reviewCases.status} in ('open','in_progress'))::int`, resolved: sql<number>`count(*) filter (where ${s.reviewCases.resolvedAt} >= ${from.toISOString()}::timestamptz)::int` })
     .from(s.reviewCases)
-    .where(or(inArray(s.reviewCases.storeId, stores), sql`${s.reviewCases.storeId} is null`))
+    .where(and(or(inArray(s.reviewCases.storeId, stores), sql`${s.reviewCases.storeId} is null`), caseInWindow(to)))
     .groupBy(s.reviewCases.cause, s.reviewCases.type)
     .orderBy(desc(sql`count(*)`));
-  const washers = await washerSummary(db, actor, store);
+  const washers = await washerSummary(db, actor, store, to);
   const experiments = await db.select().from(s.sopExperiments).orderBy(desc(s.sopExperiments.createdAt));
   return { from, to, overall, byLane, byStore, casesByCause, washers, experiments, coverage: conns.filter((c) => c.kind === "shopify").map((c) => ({ id: c.id, label: c.fresh.label, status: c.status, oldestCoveredAt: c.oldestCoveredAt })) };
 }
@@ -534,7 +627,8 @@ export async function weeklyReview(db: DB, actor: Actor, store: StoreFilter, wee
 export async function usersList(db: DB) {
   const users = await db.select({ id: s.users.id, email: s.users.email, name: s.users.name, role: s.users.role, active: s.users.active, lastLoginAt: s.users.lastLoginAt }).from(s.users).orderBy(asc(s.users.name));
   const scopes = await db.select().from(s.userStores);
-  return users.map((u) => ({ ...u, storeIds: u.role === "admin" ? ["me", "ksa"] : scopes.filter((x) => x.userId === u.id).map((x) => x.storeId) }));
+  const allStores = (await db.select({ id: s.stores.id }).from(s.stores).orderBy(asc(s.stores.sortOrder), asc(s.stores.id))).map((x) => x.id);
+  return users.map((u) => ({ ...u, storeIds: u.role === "admin" ? allStores : allStores.filter((id) => scopes.some((x) => x.userId === u.id && x.storeId === id)) }));
 }
 
 export async function assignableUsers(db: DB, storeIds: string[]) {
@@ -555,13 +649,13 @@ export async function adminConfig(db: DB) {
   return { calendars, components, skus, tokens, lanes, accounts, warehouses };
 }
 
-export async function pendingEvidence(db: DB, actor: Actor) {
+export async function pendingEvidence(db: DB, actor: Actor, now = new Date()) {
   return db
     .select({ e: s.evidence, by: s.users.name, orderNumber: s.orders.orderNumber })
     .from(s.evidence)
     .leftJoin(s.users, eq(s.users.id, s.evidence.submittedBy))
     .leftJoin(s.orders, eq(s.orders.id, s.evidence.orderId))
-    .where(and(eq(s.evidence.reviewStatus, "pending"), inArray(s.evidence.storeId, actor.storeIds)))
+    .where(and(eq(s.evidence.reviewStatus, "pending"), inArray(s.evidence.storeId, actor.storeIds), evidenceInWindow(now)))
     .orderBy(asc(s.evidence.submittedAt));
 }
 

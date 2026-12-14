@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { storeScopeText } from "@/lib/store-scope";
 import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import { getDb } from "@/db/client";
+import { requestNow } from "@/services/board";
 import { currentStore } from "@/lib/view";
 import { isEmbeddedDemoDb } from "@/lib/demo";
 import { CsvExportButton } from "@/components/csv-export-button";
@@ -16,7 +18,7 @@ export default async function BatchesPage({ searchParams }: { searchParams: Prom
   const { user, actor } = await requireActor();
   const store = await currentStore(sp.store);
   const db = getDb();
-  const now = new Date();
+  const now = requestNow();
   const today = localDate(now);
   const [runs, lines] = await Promise.all([todaysRuns(db, actor, store, now), queueLines(db, actor, { store, bucket: "open" }, now, 1000)]);
   const kw = [...new Map(lines.filter((l) => l.country === "KW").map((l) => [l.orderId, l])).values()];
@@ -56,7 +58,7 @@ export default async function BatchesPage({ searchParams }: { searchParams: Prom
         <div className="grid gap-4 lg:grid-cols-2">
           <Card title="Exports">
             <ul className="divide-y divide-line-2 text-sm">
-              <li className="pb-2">{csv("open", <>Orders CSV — everything still owed ({store === "all" ? "ME + KSA" : store.toUpperCase()})</>)}</li>
+              <li className="pb-2">{csv("open", <>Orders CSV — everything still owed ({storeScopeText(store, user.storeIds)})</>)}</li>
               <li className="py-2">{csv("due_today", "Orders CSV — due today")}</li>
               <li className="py-2">{csv("overdue", "Orders CSV — overdue")}</li>
               {(accounts.length ? accounts : ["smsa-uae", "smsa-ksa", "geohaul-ksa"]).map((a) => (

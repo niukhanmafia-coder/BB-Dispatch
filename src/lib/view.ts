@@ -1,9 +1,13 @@
 import "server-only";
 import { cookies } from "next/headers";
-import type { StoreFilter } from "@/services/queries";
+import { parseStoreFilter, type StoreFilter } from "@/services/queries";
 
-/** The store switcher value (All / ME / KSA), from an explicit ?store= or the saved cookie. */
-export async function currentStore(param?: string | null): Promise<StoreFilter> {
+/**
+ * The store switcher value ("all" or a store id), from an explicit ?store= or the saved
+ * cookie. With `allowed` (the user's stores) a store outside it reads as "all"; every query
+ * also intersects the value with the actor's stores (storeScope), so a stale cookie is harmless.
+ */
+export async function currentStore(param?: string | null, allowed?: readonly string[]): Promise<StoreFilter> {
   const v = param ?? (await cookies()).get("bbd_store")?.value;
-  return v === "me" || v === "ksa" ? v : "all";
+  return parseStoreFilter(v, allowed);
 }

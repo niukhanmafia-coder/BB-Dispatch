@@ -17,7 +17,7 @@ import { hashToken, loadUserScope } from "@/auth/session";
 import { toActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import type { Actor } from "@/services/actor";
-import type { Bucket, StoreFilter } from "@/services/queries";
+import { latestVisibleBrief, parseStoreFilter, type Bucket, type StoreFilter } from "@/services/queries";
 import * as T from "@/alex/tools";
 import { agentListProcessRequests, agentReportResult, OpenClawApiError } from "@/services/openclaw";
 
@@ -67,7 +67,7 @@ export async function authenticate(db: DB, header: string | null): Promise<Agent
   return { actor, tokenId: t.id, scopes: scopes.length ? scopes : ["read"] };
 }
 
-const store = (v: string | null): StoreFilter => (v === "me" || v === "ksa" ? v : "all");
+const store = (v: string | null): StoreFilter => parseStoreFilter(v);
 const limit = (v: string | null) => Math.max(1, Math.min(50, Number(v) || 20));
 
 export const ENDPOINTS = [
@@ -167,7 +167,9 @@ export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchP
       return T.toolSkuSummary(db, actor, { store: store(q.get("store")) });
     case "orders": {
       if (!arg || arg.length > 40) throw new AgentError(400, "Order number required");
-      const r = await T.toolGetOrder(db, actor, { orderNumber: arg, store: q.get("store") === "me" || q.get("store") === "ksa" ? (q.get("store") as "me" | "ksa") : undefined });
+      // A store the caller cannot see is kept as asked (so nothing is found), never widened.
+      const st = parseStoreFilter(q.get("store"));
+      const r = await T.toolGetOrder(db, actor, { orderNumber: arg, store: st === "all" ? undefined : st });
       const out: Record<string, unknown> = { ...r };
       // Read-only: the latest Shopify tracking update the app recorded for this order.
       if (r.found && "orderId" in r && typeof r.orderId === "string") {
@@ -195,7 +197,7 @@ export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchP
       // Briefs belong to Alex: roles with Alex, and the ALEX agent service account.
       if (!can(actor.role, "alex.use") && !can(actor.role, "openclaw.report")) throw new AgentError(403, "Token user cannot read Alex briefs");
       const rows = await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(20);
-      const b = rows.find((r) => r.scopeStores.every((x) => actor.storeIds.includes(x)));
+      const b = latestVisibleBrief(rows, actor.storeIds);
       return b ? { generatedAt: b.generatedAt, slot: b.runSlot, mode: b.mode, stores: b.scopeStores, summary: b.summary } : { brief: null };
     }
     default:

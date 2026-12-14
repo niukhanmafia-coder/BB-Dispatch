@@ -8,8 +8,10 @@ import type * as s from "@/db/schema";
 import { DEFAULT_GEOHAUL_CALENDAR, DEFAULT_SMSA_CALENDAR } from "@/domain/calendar";
 
 export const STORES: (typeof s.stores.$inferInsert)[] = [
-  { id: "me", name: "Baby Brezza ME", currency: "AED", orderPrefix: "#" },
-  { id: "ksa", name: "Baby Brezza KSA", currency: "SAR", orderPrefix: "#" },
+  // Store business rules live in these columns (and in carrier_accounts / lanes), not in code:
+  // ME = UAE store shipping with SMSA from Dubai; KSA = Saudi store shipping with GeoHaul (or SMSA KSA) from Riyadh.
+  { id: "me", name: "Baby Brezza ME", currency: "AED", orderPrefix: "#", country: "AE", countryLabel: "UAE", timezone: "Asia/Dubai", defaultWarehouseId: "dxb", defaultCarrierAccountId: "smsa-uae", defaultCarrier: "smsa", sortOrder: 0 },
+  { id: "ksa", name: "Baby Brezza KSA", currency: "SAR", orderPrefix: "#", country: "SA", countryLabel: "Saudi", timezone: "Asia/Riyadh", defaultWarehouseId: "ruh", defaultCarrierAccountId: "geohaul-ksa", defaultCarrier: "geohaul", sortOrder: 1 },
 ];
 
 export const WAREHOUSES: (typeof s.warehouses.$inferInsert)[] = [

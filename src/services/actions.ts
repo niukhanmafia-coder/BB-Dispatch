@@ -7,7 +7,7 @@
  * inventory, refund, or message customers. Its one Shopify write — tracking on fulfilment
  * (docs/ROLES_AND_TRACKING.md) — lives in services/tracking.ts, not here.
  */
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, ne, sql } from "drizzle-orm";
 import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
 import type { DB, Executor } from "@/db/client";
@@ -21,25 +21,44 @@ import { ensureParcel, remapEvents } from "@/sync/writer";
 import { audit } from "./audit";
 import { requireCan, requireStore, ValidationError, type Actor } from "./actor";
 import { can, ROLE_LABEL } from "@/auth/rbac";
+import { inOpsWindow, opsWindowStart, tooOldMessage } from "@/domain/window";
+import { caseInWindow } from "./queries";
 
 const txt = (v: unknown, max = 500) => String(v ?? "").trim().slice(0, max);
 
-async function obligationInScope(db: Executor, actor: Actor, obligationId: string) {
+/**
+ * Operations window (owner's rule): an order placed before it is hidden from operations and
+ * cannot be changed here — enforced on the server, so a crafted form post or an ALEX action
+ * cannot change it either.
+ */
+async function requireOrderInWindow(db: Executor, orderId: string | null | undefined, now: Date) {
+  if (!orderId) return;
+  const [o] = await db.select({ createdAt: s.orders.sourceCreatedAt }).from(s.orders).where(eq(s.orders.id, orderId));
+  if (o && !inOpsWindow(o.createdAt, now)) throw new ValidationError(tooOldMessage());
+}
+
+async function obligationInScope(db: Executor, actor: Actor, obligationId: string, now = new Date()) {
   const [ob] = await db.select().from(s.obligations).where(eq(s.obligations.id, obligationId));
   if (!ob) throw new ValidationError("Item not found");
   requireStore(actor, ob.storeId);
+  await requireOrderInWindow(db, ob.orderId, now);
   return ob;
 }
-async function orderInScope(db: Executor, actor: Actor, orderId: string) {
+async function orderInScope(db: Executor, actor: Actor, orderId: string, now = new Date()) {
   const [o] = await db.select().from(s.orders).where(eq(s.orders.id, orderId));
   if (!o) throw new ValidationError("Order not found");
   requireStore(actor, o.storeId);
+  if (!inOpsWindow(o.sourceCreatedAt, now)) throw new ValidationError(tooOldMessage());
   return o;
 }
-async function caseInScope(db: Executor, actor: Actor, caseId: string) {
+/** A case the actor may change: in one of their stores, and inside the operations window (caseInWindow). */
+async function caseInScope(db: Executor, actor: Actor, caseId: string, now = new Date()) {
   const [c] = await db.select().from(s.reviewCases).where(eq(s.reviewCases.id, caseId));
   if (!c) throw new ValidationError("Case not found");
   if (c.storeId) requireStore(actor, c.storeId);
+  // A case of an order placed before the window (or of an old unmatched parcel) is frozen.
+  const [inWindow] = await db.select({ id: s.reviewCases.id }).from(s.reviewCases).where(and(eq(s.reviewCases.id, c.id), caseInWindow(now)));
+  if (!inWindow) throw new ValidationError(tooOldMessage());
   return c;
 }
 async function assertAssignee(db: Executor, userId: string | null, storeId: string | null) {
@@ -149,6 +168,7 @@ export async function submitHandoverProof(db: DB, actor: Actor, input: { parcelI
     const [p] = await tx.select().from(s.parcels).where(eq(s.parcels.id, input.parcelId));
     if (!p) throw new ValidationError("Parcel not found");
     requireStore(actor, p.storeId);
+    await requireOrderInWindow(tx, p.orderId, new Date());
     const [ev] = await tx
       .insert(s.evidence)
       .values({ kind: "handover_proof", storeId: p.storeId, orderId: p.orderId, parcelId: p.id, summary, externalUrl: url, metadata: { handoverAt: input.handoverAt.toISOString() }, submittedBy: actor.id, reviewStatus: "pending" })
@@ -180,6 +200,7 @@ export async function reviewEvidence(db: DB, actor: Actor, input: { evidenceId: 
     const [ev] = await tx.select().from(s.evidence).where(eq(s.evidence.id, input.evidenceId));
     if (!ev) throw new ValidationError("Evidence not found");
     requireStore(actor, ev.storeId);
+    await requireOrderInWindow(tx, ev.orderId, new Date());
     if (ev.reviewStatus !== "pending") throw new ValidationError("Evidence already reviewed");
     if (ev.submittedBy && ev.submittedBy === actor.id && input.decision === "accepted") throw new ValidationError("Evidence must be accepted by someone other than the submitter");
     await tx.update(s.evidence).set({ reviewStatus: input.decision, reviewedBy: actor.id, reviewedAt: new Date(), reviewNote: txt(input.note) || null }).where(eq(s.evidence.id, ev.id));
@@ -199,8 +220,8 @@ export async function placeHold(db: DB, actor: Actor, input: { obligationId?: st
   let id = "";
   await db.transaction(async (tx) => {
     let storeId: string;
-    if (input.obligationId) storeId = (await obligationInScope(tx, actor, input.obligationId)).storeId;
-    else if (input.orderId) storeId = (await orderInScope(tx, actor, input.orderId)).storeId;
+    if (input.obligationId) storeId = (await obligationInScope(tx, actor, input.obligationId, input.at)).storeId;
+    else if (input.orderId) storeId = (await orderInScope(tx, actor, input.orderId, input.at)).storeId;
     else throw new ValidationError("Choose an item or order");
     const orderId = input.orderId ?? (await tx.select({ o: s.obligations.orderId }).from(s.obligations).where(eq(s.obligations.id, input.obligationId!)))[0].o;
     const [h] = await tx
@@ -220,6 +241,7 @@ export async function confirmHold(db: DB, actor: Actor, input: { holdId: string 
     const [h] = await tx.select().from(s.holds).where(eq(s.holds.id, input.holdId));
     if (!h || !h.active) throw new ValidationError("Active hold not found");
     requireStore(actor, h.storeId);
+    await requireOrderInWindow(tx, h.orderId, new Date());
     await tx.update(s.holds).set({ confirmedBy: actor.id, confirmedAt: new Date() }).where(eq(s.holds.id, h.id));
     await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: "confirm_hold", entityType: "hold", entityId: h.id, storeId: h.storeId });
   });
@@ -233,6 +255,7 @@ export async function releaseHold(db: DB, actor: Actor, input: { holdId: string;
     const [h] = await tx.select().from(s.holds).where(eq(s.holds.id, input.holdId));
     if (!h || !h.active) throw new ValidationError("Active hold not found");
     requireStore(actor, h.storeId);
+    await requireOrderInWindow(tx, h.orderId, new Date());
     await tx.update(s.holds).set({ active: false, releasedBy: actor.id, releasedAt: new Date(), releaseNote: note }).where(eq(s.holds.id, h.id));
     await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: "release_hold", entityType: "hold", entityId: h.id, storeId: h.storeId, reason: note });
   });
@@ -276,7 +299,8 @@ export async function generateRestockProposals(db: DB, actor: Actor, input: { no
       .select({ ob: s.obligations, order: s.orders })
       .from(s.obligations)
       .innerJoin(s.orders, eq(s.orders.id, s.obligations.orderId))
-      .where(and(eq(s.obligations.componentSku, n.sku), eq(s.orders.warehouseId, n.warehouseId), eq(s.orders.test, false), inArray(s.obligations.status, ["blocked", "ready", "booked_no_pickup", "on_hold", "needs_review"])));
+      // Only orders inside the operations window: stock is never proposed for hidden orders.
+      .where(and(eq(s.obligations.componentSku, n.sku), eq(s.orders.warehouseId, n.warehouseId), eq(s.orders.test, false), gte(s.orders.sourceCreatedAt, opsWindowStart(new Date())), inArray(s.obligations.status, ["blocked", "ready", "booked_no_pickup", "on_hold", "needs_review"])));
     const approvedIds = new Set(alreadyApproved.map((p) => p.obligationId));
     const holds = await tx.select().from(s.holds).where(eq(s.holds.active, true));
     const cases = await tx.select().from(s.reviewCases).where(inArray(s.reviewCases.status, ["open", "in_progress"]));
@@ -308,7 +332,7 @@ export async function decideRestockProposal(db: DB, actor: Actor, input: { propo
     const [p] = await tx.select().from(s.restockProposals).where(eq(s.restockProposals.id, input.proposalId));
     if (!p || p.status !== "proposed") throw new ValidationError("Open proposal not found");
     if (input.decision === "approved" && p.outcome !== "propose_release") throw new ValidationError("This candidate failed a check and cannot be approved");
-    const ob = await obligationInScope(tx, actor, p.obligationId);
+    const ob = await obligationInScope(tx, actor, p.obligationId, input.at);
     await tx.update(s.restockProposals).set({ status: input.decision, decidedBy: actor.id, decidedAt: input.at ?? new Date() }).where(eq(s.restockProposals.id, p.id));
     await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: `restock_${input.decision}`, entityType: "obligation", entityId: ob.id, storeId: ob.storeId, newValue: { proposalId: p.id, qty: p.qty } });
   });
@@ -340,7 +364,7 @@ export async function updatePreorderEta(db: DB, actor: Actor, input: { obligatio
 export async function releasePreorder(db: DB, actor: Actor, input: { obligationId: string; at?: Date }) {
   requireCan(actor, "preorder.release");
   await db.transaction(async (tx) => {
-    const ob = await obligationInScope(tx, actor, input.obligationId);
+    const ob = await obligationInScope(tx, actor, input.obligationId, input.at);
     const [p] = await tx.select().from(s.preorders).where(eq(s.preorders.obligationId, ob.id));
     if (!p) throw new ValidationError("This item is not a preorder");
     if (p.reservationStatus === "released") throw new ValidationError("Already released");
@@ -359,6 +383,7 @@ export async function recordSplit(db: DB, actor: Actor, input: { lineId: string;
     if (!line) throw new ValidationError("Line not found");
     requireStore(actor, line.storeId);
     const [order] = await tx.select().from(s.orders).where(eq(s.orders.id, line.orderId));
+    if (!inOpsWindow(order.sourceCreatedAt, input.at ?? new Date())) throw new ValidationError(tooOldMessage());
     const obs = await tx.select().from(s.obligations).where(eq(s.obligations.lineId, line.id));
     const skuRows = obs.length ? await tx.select().from(s.skus).where(inArray(s.skus.sku, obs.map((o) => o.componentSku))) : [];
     const existing = await tx.select().from(s.fulfillmentSplits).where(and(eq(s.fulfillmentSplits.lineId, line.id), ne(s.fulfillmentSplits.status, "voided")));
@@ -411,6 +436,7 @@ export async function approveSplit(db: DB, actor: Actor, input: { splitId: strin
     const [sp] = await tx.select().from(s.fulfillmentSplits).where(eq(s.fulfillmentSplits.id, input.splitId));
     if (!sp || sp.status !== "recorded") throw new ValidationError("Split awaiting approval not found");
     requireStore(actor, sp.storeId);
+    await requireOrderInWindow(tx, sp.orderId, new Date());
     await tx.update(s.fulfillmentSplits).set({ status: "approved", approvedBy: actor.id, approvedAt: new Date() }).where(eq(s.fulfillmentSplits.id, sp.id));
     await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: "approve_split", entityType: "order_line", entityId: sp.lineId, storeId: sp.storeId, newValue: { splitId: sp.id } });
   });
@@ -425,6 +451,7 @@ export async function voidSplit(db: DB, actor: Actor, input: { splitId: string; 
     const [sp] = await tx.select().from(s.fulfillmentSplits).where(eq(s.fulfillmentSplits.id, input.splitId));
     if (!sp || sp.status === "voided") throw new ValidationError("Split not found");
     requireStore(actor, sp.storeId);
+    await requireOrderInWindow(tx, sp.orderId, new Date());
     if (sp.status === "approved" && actor.role !== "admin") throw new ValidationError("Only the Admin / Owner can void an approved split");
     await tx.update(s.fulfillmentSplits).set({ status: "voided" }).where(eq(s.fulfillmentSplits.id, sp.id));
     await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: "void_split", entityType: "order_line", entityId: sp.lineId, storeId: sp.storeId, reason });

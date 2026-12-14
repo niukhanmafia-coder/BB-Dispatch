@@ -267,7 +267,7 @@ Sorting: default newest order date first. "Late only" and the needs-action view 
 ### B.3 Needs action (`/needs-action`)
 
 - The same table component, with `needsAction=true`.
-- **Ignores the date range**: all open orders of any age.
+- **Ignores the date range**: all open orders placed in the last 90 days (the operations window; older orders are not shown).
 - Sorted per A.4.
 - Shows a reason chip per row: "Late", "Problem" or "Not processed".
 - Top text: "Orders that are not processed yet, have a problem, or are running late. Oldest first."

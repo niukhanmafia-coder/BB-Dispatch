@@ -25,7 +25,8 @@ import { log } from "@/lib/log";
 import type { FulfillmentState, FoState, FulfillmentRef } from "@/domain/tracking-plan";
 import { SourceHttpError, httpJson, type FetchLike } from "../http";
 import { FulfillmentOrderLinesPageSchema, FulfillmentOrdersPageSchema, FulfillmentStateSchema, MutationOutcomeSchema, foNode, fulfillmentNode } from "./schema";
-import { getShopifyToken, invalidateShopifyToken, type ShopifyCreds } from "./token";
+import { getShopifyToken, invalidateShopifyToken, LEGACY_SHOPIFY_ENV_KEY, type ShopifyCreds, type ShopifyTokenInfo, type TokenCallOptions } from "./token";
+import type { ShopifyTokenProvider } from "./token-provider";
 import type { z } from "zod";
 
 export const TRACKING_WRITE_SCOPES = ["write_merchant_managed_fulfillment_orders"] as const;
@@ -165,8 +166,14 @@ const READ_TIMEOUT_MS = 8_000;
 const MUTATION_TIMEOUT_MS = 15_000;
 
 export class TrackingWriteBlocked extends Error {
-  constructor(public readonly code: "demo" | "not_configured") {
-    super(code === "demo" ? "Shopify tracking writes are never made in demo mode" : "Shopify credentials are not configured for this store");
+  constructor(public readonly code: "demo" | "not_configured" | "needs_reconnect") {
+    super(
+      code === "demo"
+        ? "Shopify tracking writes are never made in demo mode"
+        : code === "needs_reconnect"
+          ? "Shopify needs to be reconnected by the Admin / Owner before tracking can be sent"
+          : "Shopify credentials are not configured for this store",
+    );
     this.name = "TrackingWriteBlocked";
   }
 }
@@ -219,9 +226,13 @@ export function cleanShopifyText(v: unknown, max = 200): string {
 
 export interface TrackingWriterConfig extends ShopifyCreds {
   storeId: string;
+  /** When set, tokens come from here ("Connect store" OAuth, or the env cache) — see ./token-provider.ts. */
+  tokenProvider?: ShopifyTokenProvider;
 }
 
-type Sent = { ok: true; json: unknown } | { ok: false; httpStatus: number | null; error: "timeout" | "network" | "http" | "parse" | "token" };
+type Sent = { ok: true; json: unknown } | { ok: false; httpStatus: number | null; error: "timeout" | "network" | "http" | "parse" | "token" | "reconnect" };
+
+const RECONNECT_TEXT = "Shopify needs to be reconnected by the Admin / Owner (Carriers & sources → Reconnect) before tracking can be sent.";
 
 export class ShopifyTrackingWriter {
   /** Calls actually posted (tests and logs). */
@@ -237,15 +248,31 @@ export class ShopifyTrackingWriter {
     return this.cfg.storeId;
   }
 
+  /** The current token from the provider ("Connect store") or the env cache. */
+  private token(o: TokenCallOptions, refresh = false): Promise<ShopifyTokenInfo> {
+    if (this.cfg.tokenProvider) return this.cfg.tokenProvider.getToken({ ...o, forceRefresh: refresh });
+    if (refresh) invalidateShopifyToken(this.cfg.shopDomain);
+    return getShopifyToken(this.cfg, o);
+  }
+
+  private dropToken() {
+    if (this.cfg.tokenProvider) this.cfg.tokenProvider.invalidate();
+    else invalidateShopifyToken(this.cfg.shopDomain);
+  }
+
   /** Granted scopes of the current token, and how old the token is. */
   async tokenScopes(d: Deadline, opts: { refresh?: boolean } = {}): Promise<{ scopes: string[]; ageMs: number }> {
-    if (opts.refresh) invalidateShopifyToken(this.cfg.shopDomain);
-    const t = await getShopifyToken(this.cfg, { timeoutMs: this.callTimeout(d, READ_TIMEOUT_MS), maxRetries: 1, redirect: "manual", now: d.now });
+    const t = await this.token(this.tokenCall(d), opts.refresh);
     return { scopes: t.scopes, ageMs: d.now() - t.fetchedAt };
   }
 
   async grantedScopes(d: Deadline = makeDeadline(20_000)): Promise<string[]> {
     return (await this.tokenScopes(d)).scopes;
+  }
+
+  /** Token request limits inside the push's deadline (a refresh never outlasts the push). */
+  private tokenCall(d: Deadline): TokenCallOptions {
+    return { timeoutMs: this.callTimeout(d, READ_TIMEOUT_MS), maxRetries: 1, redirect: "manual", now: d.now, deadline: d.at - 1_000 };
   }
 
   private callTimeout(d: Deadline, own: number) {
@@ -258,11 +285,12 @@ export class ShopifyTrackingWriter {
     if (query === undefined) throw new Error("Operation not allowed");
     let token: { token: string };
     try {
-      token = await getShopifyToken(this.cfg, { timeoutMs: this.callTimeout(d, READ_TIMEOUT_MS), maxRetries: 1, redirect: "manual", now: d.now });
+      token = await this.token(this.tokenCall(d));
     } catch (e) {
       // Nothing was posted to the Admin API.
-      log.warn("shopify tracking token failed", { store: this.cfg.storeId, op, httpStatus: e instanceof SourceHttpError ? e.status : null });
-      return { ok: false, httpStatus: e instanceof SourceHttpError ? e.status : null, error: "token" };
+      const reconnect = e instanceof SourceHttpError && e.name === "ShopifyReconnectRequired";
+      log.warn("shopify tracking token failed", { store: this.cfg.storeId, op, httpStatus: e instanceof SourceHttpError ? e.status : null, reconnect });
+      return { ok: false, httpStatus: reconnect ? null : e instanceof SourceHttpError ? e.status : null, error: reconnect ? "reconnect" : "token" };
     }
     this.calls.push(op);
     try {
@@ -297,9 +325,10 @@ export class ShopifyTrackingWriter {
       const r = await this.send(op, variables, d, false);
       if (!r.ok) {
         if (r.httpStatus === 401 && attempt === 0) {
-          invalidateShopifyToken(this.cfg.shopDomain);
+          this.dropToken();
           continue;
         }
+        if (r.error === "reconnect") throw new TrackingReadError("refused", RECONNECT_TEXT);
         if (r.error === "token") throw new TrackingReadError("refused", "Shopify did not give the app an access token for this store.");
         if (r.httpStatus === 402 || r.httpStatus === 403 || r.httpStatus === 423) throw new TrackingReadError("refused", "Shopify refused access for this store.");
         if (r.httpStatus === 429) throw new TrackingReadError("throttled", "Shopify is busy – try again in a minute.");
@@ -380,10 +409,11 @@ export class ShopifyTrackingWriter {
       if (!r.ok) {
         if (r.httpStatus === 401 && !resent) {
           // 401: Shopify did not run it. New token, resend once.
-          invalidateShopifyToken(this.cfg.shopDomain);
+          this.dropToken();
           resent = true;
           continue;
         }
+        if (r.error === "reconnect") return { kind: "failed", code: "refused", message: `${RECONNECT_TEXT} Nothing was sent.` };
         if (r.error === "token") return { kind: "failed", code: "refused", message: "Shopify did not give the app an access token for this store – nothing was sent." };
         if (r.httpStatus === null || r.httpStatus >= 500 || r.error === "parse") return { kind: "unknown", reason: r.httpStatus === null ? r.error : r.error === "parse" ? "unreadable answer" : `HTTP ${r.httpStatus}` };
         if (r.httpStatus === 402 || r.httpStatus === 403 || r.httpStatus === 423) return { kind: "failed", code: "refused", message: "Shopify refused access for this store." };
@@ -493,13 +523,15 @@ export interface WriterOptions {
 }
 
 /**
- * The writer for a store, from server env (same credential precedence as liveShopifySource).
+ * The writer for ME or KSA from server env alone (static token or client credentials).
  * Refuses in demo mode and with the embedded demo database; the fixture source never gets one.
+ * Stores connected with "Connect store" use resolveTrackingWriter (src/adapters/registry.ts).
  */
-export function trackingWriterFor(storeId: "me" | "ksa", opts: WriterOptions = {}): ShopifyTrackingWriter {
+export function trackingWriterFor(storeId: string, opts: WriterOptions = {}): ShopifyTrackingWriter {
   if (isDemoMode() || isEmbeddedDemoDb()) throw new TrackingWriteBlocked("demo");
   const e = env();
-  const key = storeId === "ksa" ? "KSA" : "ME";
+  const key = LEGACY_SHOPIFY_ENV_KEY[storeId];
+  if (!key) throw new TrackingWriteBlocked("not_configured");
   const domain = e[`SHOPIFY_${key}_SHOP_DOMAIN`];
   const token = e[`SHOPIFY_${key}_ACCESS_TOKEN`];
   const clientId = e[`SHOPIFY_${key}_CLIENT_ID`] ?? e.SHOPIFY_CLIENT_ID;

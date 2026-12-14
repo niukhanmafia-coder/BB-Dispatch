@@ -253,7 +253,7 @@ export function UpdateAwbCard({ data }: { data: UpdateAwbData }) {
                 );
               })}
             </div>
-            {byCarrier("geohaul").length === 0 && <p className="mt-1 text-xs text-muted">GeoHaul is only used for KSA orders.</p>}
+            {byCarrier("geohaul").length === 0 && <p className="mt-1 text-xs text-muted">GeoHaul does not ship for this store.</p>}
           </fieldset>
 
           {accounts.length > 1 && (

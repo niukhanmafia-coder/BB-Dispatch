@@ -100,6 +100,7 @@ const MATRIX: Record<Permission, string> = {
   "kpi.team": "XXXXX.",
   "kpi.people": "XX....",
   "tracking.update": "XXX...",
+  "stores.manage": "X.....",
 };
 
 describe("permission matrix", () => {

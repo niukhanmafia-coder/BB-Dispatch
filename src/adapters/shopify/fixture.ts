@@ -54,11 +54,8 @@ export class FixtureShopifySource implements ShopifySource {
       .filter((n) => {
         const u = new Date((n as { updatedAt: string }).updatedAt);
         if (args.updatedSince && u < args.updatedSince) return false;
-        // Same meaning as the live search "status:open -fulfillment_status:fulfilled".
-        if (args.openUnfulfilled) {
-          const o = n as { cancelledAt?: string | null; closed?: boolean; displayFulfillmentStatus?: string | null };
-          if (o.cancelledAt || o.closed || (o.displayFulfillmentStatus ?? "").toUpperCase() === "FULFILLED") return false;
-        }
+        // Same meaning as the live search "created_at:>='…'" (the operations window).
+        if (args.createdSince && new Date((n as { createdAt: string }).createdAt) < args.createdSince) return false;
         if (this.coverage.oldestReadable && new Date((n as { createdAt: string }).createdAt) < this.coverage.oldestReadable) return false;
         return true;
       })

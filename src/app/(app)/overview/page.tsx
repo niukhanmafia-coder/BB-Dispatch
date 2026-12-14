@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { storeScopeText } from "@/lib/store-scope";
 import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import { getDb } from "@/db/client";
@@ -31,7 +32,7 @@ export default async function DispatchOverviewPage() {
         title="Dispatch overview (advanced)"
         subtitle={
           <>
-            What still needs to leave the warehouse, line by line · {store === "all" ? "ME + KSA combined" : `${store.toUpperCase()} only`} · as of {formatInZone(o.now)} · deadlines in Asia/Dubai time
+            What still needs to leave the warehouse, line by line · {store === "all" ? `${storeScopeText(store, user.storeIds)} combined` : `${store.toUpperCase()} only`} · as of {formatInZone(o.now)} · deadlines in Asia/Dubai time
           </>
         }
         actions={

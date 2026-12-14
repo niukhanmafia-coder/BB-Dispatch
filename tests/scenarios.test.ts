@@ -60,7 +60,7 @@ describe("washer recovery & bundles", () => {
   });
   it("washer buckets add up to the washer lines", async () => {
     const lead = await actorFor(db, "lead@demo.local");
-    const w = await washerSummary(db, lead, "all");
+    const w = await washerSummary(db, lead, "all", ANCHOR);
     expect(w.buckets.release_needed.units).toBeGreaterThan(0);
     expect(w.buckets.booked_no_pickup.units).toBeGreaterThan(0);
     expect(w.buckets.handed_over.units).toBeGreaterThan(0);

@@ -3,7 +3,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, asc, eq, gt, sql } from "drizzle-orm";
 import { getDb } from "@/db/client";
 import * as s from "@/db/schema";
 import { can, canSignIn, ForbiddenError, type Permission } from "./rbac";
@@ -27,9 +27,18 @@ export async function loadUserScope(userId: string): Promise<CurrentUser | null>
   const db = getDb();
   const [u] = await db.select().from(s.users).where(and(eq(s.users.id, userId), eq(s.users.active, true)));
   if (!u) return null;
+  // In store order (ME, KSA, then stores added later). Admins see every store.
   let storeIds: string[];
-  if (u.role === "admin") storeIds = (await db.select({ id: s.stores.id }).from(s.stores)).map((x) => x.id);
-  else storeIds = (await db.select({ id: s.userStores.storeId }).from(s.userStores).where(eq(s.userStores.userId, u.id))).map((x) => x.id);
+  if (u.role === "admin") storeIds = (await db.select({ id: s.stores.id }).from(s.stores).orderBy(asc(s.stores.sortOrder), asc(s.stores.id))).map((x) => x.id);
+  else
+    storeIds = (
+      await db
+        .select({ id: s.userStores.storeId })
+        .from(s.userStores)
+        .innerJoin(s.stores, eq(s.stores.id, s.userStores.storeId))
+        .where(eq(s.userStores.userId, u.id))
+        .orderBy(asc(s.stores.sortOrder), asc(s.stores.id))
+    ).map((x) => x.id);
   return { id: u.id, email: u.email, name: u.name, role: u.role, storeIds };
 }
 

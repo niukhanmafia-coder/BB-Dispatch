@@ -6,7 +6,7 @@
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
-import { carrierSourceFor, shopifySourceFor } from "@/adapters/registry";
+import { carrierSourceFor, resolveShopifySource } from "@/adapters/registry";
 import { CARRIER_ROUND, passStepLabel, runCarrierSync, runShopifySync, type BudgetOptions, type SyncOutcome } from "@/sync/engine";
 import { syncTimeBudgetMs } from "@/lib/env";
 import { log } from "@/lib/log";
@@ -42,7 +42,7 @@ export async function syncConnection(db: DB, connectionId: string, opts: SyncCal
   const budget = { deadline: opts.deadline, budgetMs: opts.budgetMs, clock: opts.clock };
   const outcome =
     conn.kind === "shopify"
-      ? await runShopifySync(db, shopifySourceFor(conn, demo), { connectionId: conn.id, kind, triggeredBy: opts.actor?.id ?? null, ...budget })
+      ? await runShopifySync(db, await resolveShopifySource(db, conn, demo), { connectionId: conn.id, kind, triggeredBy: opts.actor?.id ?? null, ...budget })
       : await runCarrierSync(db, carrierSourceFor(conn, demo), { kind, triggeredBy: opts.actor?.id ?? null, ...budget });
   if (!opts.skipReconcile) await reconcile(db);
   return outcome;
@@ -89,10 +89,20 @@ export function describeOutcome(o: SyncOutcome | null, button?: "Sync now" | "Co
 
 type ConnLike = Pick<typeof s.sourceConnections.$inferSelect, "id" | "kind" | "mode" | "storeId" | "carrierAccountId" | "syncPassStep">;
 
-/** configuredSecrets() name (names only, never values) holding a connection's credentials. */
+const SMSA_SECRET: Readonly<Record<string, string>> = { "smsa-uae": "SMSA UAE", "smsa-ksa": "SMSA KSA" };
+
+/** Secret-status name of a store's Shopify connection: "Shopify ME" / "Shopify KSA" (env), else "Shopify <CODE>". */
+export function shopifySecretName(storeId: string): string {
+  return `Shopify ${storeId.toUpperCase()}`;
+}
+
+/**
+ * configuredSecrets() name (names only, never values) holding a connection's credentials. A
+ * store connected with "Connect store" is added to the map by the page under the same name.
+ */
 export function secretNameFor(c: Pick<ConnLike, "kind" | "storeId" | "carrierAccountId">): string | null {
-  if (c.kind === "shopify") return c.storeId === "ksa" ? "Shopify KSA" : "Shopify ME";
-  if (c.kind === "smsa") return c.carrierAccountId === "smsa-ksa" ? "SMSA KSA" : "SMSA UAE";
+  if (c.kind === "shopify") return c.storeId ? shopifySecretName(c.storeId) : null;
+  if (c.kind === "smsa") return c.carrierAccountId ? (SMSA_SECRET[c.carrierAccountId] ?? null) : null;
   if (c.kind === "geohaul") return "GeoHaul";
   return null;
 }
@@ -123,7 +133,7 @@ export function syncProgressText(c: Pick<typeof s.sourceConnections.$inferSelect
 export const MIN_SOURCE_MS = 5_000;
 
 /**
- * Scheduled run: Shopify ME, Shopify KSA, then carriers, then one reconcile — within one
+ * Scheduled run: Shopify stores (in store order: ME, KSA, then stores added later), then carriers, then one reconcile — within one
  * total time budget (`deadline`). Each source gets a fair share of what is left, so one slow
  * first import cannot starve the others; time a source does not use rolls over, and any
  * left at the end goes to Shopify imports still in progress. Sources reached after the
@@ -133,8 +143,10 @@ export async function syncAll(db: DB, opts: BudgetOptions & { skipReconcile?: bo
   const clock = opts.clock ?? Date.now;
   const deadline = opts.deadline ?? clock() + (opts.budgetMs ?? syncTimeBudgetMs());
   const conns = await db.select().from(s.sourceConnections).where(inArray(s.sourceConnections.mode, ["live", "demo"]));
-  const rank = (c: (typeof conns)[number]) => (c.kind === "shopify" ? (c.storeId === "ksa" ? 1 : 0) : c.kind === "smsa" ? 2 : 3);
-  const order = conns.filter((c) => c.kind !== "warehouse").sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id));
+  const storeOrder = new Map((await db.select({ id: s.stores.id, sortOrder: s.stores.sortOrder }).from(s.stores)).map((x) => [x.id, x.sortOrder]));
+  const kindRank = (c: (typeof conns)[number]) => (c.kind === "shopify" ? 0 : c.kind === "smsa" ? 1 : 2);
+  const storeRank = (c: (typeof conns)[number]) => (c.kind === "shopify" ? (storeOrder.get(c.storeId ?? "") ?? 1_000) : 0);
+  const order = conns.filter((c) => c.kind !== "warehouse").sort((a, b) => kindRank(a) - kindRank(b) || storeRank(a) - storeRank(b) || a.id.localeCompare(b.id));
   const results: Record<string, SyncOutcome | null> = {};
   const skipped: string[] = [];
   const run = async (id: string, share: number) => {

@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { storeScopeText } from "@/lib/store-scope";
 import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import { getDb } from "@/db/client";
+import { requestNow } from "@/services/board";
 import { currentStore } from "@/lib/view";
 import { BUCKET_LABEL, assignableUsers, queueByOrder, queueBySku, queueCount, queueLines, type Bucket, type QueueFilters } from "@/services/queries";
 import { assignAction } from "@/app/actions";
@@ -21,7 +23,7 @@ export default async function QueuePage({ searchParams }: { searchParams: Promis
   const bucket = (BUCKETS.includes(sp.bucket as Bucket) ? sp.bucket : "open") as Bucket;
   const basis: Basis = sp.basis === "sku" || sp.basis === "order" ? sp.basis : "line";
   const f: QueueFilters = { store, bucket, sku: sp.sku || undefined, carrierAccountId: sp.carrier || undefined, ownerUserId: sp.owner || undefined, q: sp.q || undefined };
-  const now = new Date();
+  const now = requestNow();
   const count = await queueCount(db, actor, f, now);
   const keep = (over: Record<string, string | undefined>) => {
     const p = new URLSearchParams();
@@ -37,7 +39,7 @@ export default async function QueuePage({ searchParams }: { searchParams: Promis
         title="Dispatch queue"
         subtitle={
           <>
-            <strong className="text-ink">{BUCKET_LABEL[bucket]}</strong>: <span className="tabular">{count.units} units · {count.orders} orders · {count.lines} lines</span> ({store === "all" ? "ME + KSA" : store.toUpperCase()}). Bundles are expanded to physical SKUs; each row is store + order + line + SKU.
+            <strong className="text-ink">{BUCKET_LABEL[bucket]}</strong>: <span className="tabular">{count.units} units · {count.orders} orders · {count.lines} lines</span> ({storeScopeText(store, user.storeIds)}). Bundles are expanded to physical SKUs; each row is store + order + line + SKU.
           </>
         }
       />

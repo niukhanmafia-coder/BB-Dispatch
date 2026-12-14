@@ -4,6 +4,7 @@ import { can, ROLE_LABEL, SIGN_IN_ROLES } from "@/auth/rbac";
 import { staticGate } from "@/services/tracking";
 import { getDb } from "@/db/client";
 import { adminConfig, recentAudit, usersList } from "@/services/queries";
+import { listStores } from "@/services/stores";
 import { formatInZone } from "@/domain/time";
 import * as act from "@/app/actions";
 import { ActionForm } from "@/components/action-form";
@@ -30,10 +31,11 @@ export default async function AdminPage() {
   const isAdmin = can(user.role, "admin.users");
   if (!isAdmin && !can(user.role, "admin.calendars")) redirect("/");
   const db = getDb();
-  const [users, cfg, audit] = await Promise.all([usersList(db), adminConfig(db), recentAudit(db, actor, 60)]);
+  const [users, cfg, audit, stores] = await Promise.all([usersList(db), adminConfig(db), recentAudit(db, actor, 60), listStores(db)]);
+  const storeIds = stores.map((x) => x.id);
   const parents = [...new Set(cfg.components.map((c) => c.parentSku))];
   const trackingStatus = await Promise.all(
-    (["me", "ksa"] as const).map(async (storeId) => {
+    storeIds.map(async (storeId) => {
       const g = await staticGate(db, { storeId, importedVia: "api", shopifyOrderId: "gid://shopify/Order/1" });
       return { storeId, live: g.live, text: g.live ? "On – sends tracking to Shopify (the fulfillment scopes are checked before every send; see Check live credentials)" : (TRACKING_STATUS[g.code] ?? g.message) };
     }),
@@ -63,7 +65,7 @@ export default async function AdminPage() {
                           <input type="hidden" name="userId" value={u.id} />
                           <input type="hidden" name="storeScope" value="1" />
                           <select name="role" defaultValue={u.role} className={input} aria-label="Role">{ROLES.map((r) => <option key={r} value={r}>{roleOption(r)}</option>)}</select>
-                          <div className="flex gap-3 text-ink-3">{["me", "ksa"].map((st) => <label key={st} className="flex items-center gap-1"><input type="checkbox" name="storeIds" value={st} defaultChecked={u.storeIds.includes(st)} className="accent-accent" /> {st.toUpperCase()}</label>)}</div>
+                          <div className="flex flex-wrap gap-3 text-ink-3">{stores.map((st) => <label key={st.id} className="flex items-center gap-1" title={st.name}><input type="checkbox" name="storeIds" value={st.id} defaultChecked={u.storeIds.includes(st.id)} className="accent-accent" /> {st.code}</label>)}</div>
                           <select name="active" defaultValue={u.active ? "1" : "0"} className={input} aria-label="Active"><option value="1">Active</option><option value="0">Deactivated</option></select>
                         </ActionForm>
                       </details>
@@ -82,7 +84,7 @@ export default async function AdminPage() {
               <div className="space-y-1"><label className={label} htmlFor="nu-email">Email</label><input id="nu-email" name="email" type="email" required className={input} autoComplete="off" /></div>
               <div className="space-y-1"><label className={label} htmlFor="nu-role">Role</label><select id="nu-role" name="role" className={input}>{ROLES.map((r) => <option key={r} value={r}>{roleOption(r)}</option>)}</select></div>
               <div className="space-y-1"><label className={label} htmlFor="nu-pw">Initial password (12+ characters; not used for the ALEX agent)</label><input id="nu-pw" name="password" type="password" minLength={12} required className={input} autoComplete="new-password" /></div>
-              <fieldset className="flex gap-3 text-sm text-ink-3 sm:col-span-2"><legend className={cx(label, "mb-1")}>Stores</legend>{["me", "ksa"].map((st) => <label key={st} className="flex items-center gap-1"><input type="checkbox" name="storeIds" value={st} className="accent-accent" /> {st.toUpperCase()}</label>)}</fieldset>
+              <fieldset className="flex flex-wrap gap-3 text-sm text-ink-3 sm:col-span-2"><legend className={cx(label, "mb-1")}>Stores</legend>{stores.map((st) => <label key={st.id} className="flex items-center gap-1" title={st.name}><input type="checkbox" name="storeIds" value={st.id} className="accent-accent" /> {st.code}</label>)}</fieldset>
             </ActionForm>
           </details>
         )}

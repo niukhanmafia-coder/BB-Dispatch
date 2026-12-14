@@ -39,6 +39,9 @@ export interface TokenCallOptions {
   deadline?: number;
 }
 
+/** ME/KSA keep their SHOPIFY_ME_* / SHOPIFY_KSA_* variables; any other store has none (explicit map, no default). */
+export const LEGACY_SHOPIFY_ENV_KEY: Readonly<Record<string, "ME" | "KSA">> = { me: "ME", ksa: "KSA" };
+
 const REFRESH_BEFORE_MS = 300_000;
 const STATIC_TOKEN_TTL_MS = 3_600_000; // re-read a static token's scopes hourly
 
@@ -68,7 +71,7 @@ export async function requestShopifyToken(creds: ShopifyCreds, opts: TokenCallOp
     maxRetries: opts.maxRetries ?? 2,
     ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
     ...(opts.redirect ? { redirect: opts.redirect } : {}),
-    ...(opts.deadline != null ? { deadline: opts.deadline } : {}),
+    ...(opts.deadline != null ? { deadline: opts.deadline, ...(opts.now ? { now: opts.now } : {}) } : {}),
   });
   if (!data?.access_token) throw new SourceHttpError("Token endpoint returned no access_token", null, false);
   return { token: data.access_token, expiresInS: data.expires_in ?? 3600, scopes: data.scope !== undefined ? parseScopes(data.scope) : null };
@@ -85,6 +88,7 @@ async function readAccessScopes(creds: ShopifyCreds, token: string, opts: TokenC
     maxRetries: opts.maxRetries ?? 1,
     ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
     ...(opts.redirect ? { redirect: opts.redirect } : {}),
+    ...(opts.deadline != null ? { deadline: opts.deadline, ...(opts.now ? { now: opts.now } : {}) } : {}),
   });
   return (data?.data?.currentAppInstallation?.accessScopes ?? []).map((s) => s.handle).filter((h) => typeof h === "string");
 }

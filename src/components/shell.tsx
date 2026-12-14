@@ -1,4 +1,5 @@
 import Image from "next/image";
+import { storeScopeText } from "@/lib/store-scope";
 import Link from "next/link";
 import { Suspense } from "react";
 import { LogOut, Plus, Settings, SquarePen } from "lucide-react";
@@ -204,14 +205,14 @@ export function Shell({
         </div>
       </div>
 
-      <StatusBar status={status} store={store} demo={demo} canChat={can(user.role, "alex.use")} />
+      <StatusBar status={status} store={store} storeIds={user.storeIds} demo={demo} canChat={can(user.role, "alex.use")} />
     </div>
   );
 }
 
-function StatusBar({ status, store, demo, canChat }: { status: ShellStatus; store: string; demo: boolean; canChat: boolean }) {
+function StatusBar({ status, store, storeIds, demo, canChat }: { status: ShellStatus; store: string; storeIds: string[]; demo: boolean; canChat: boolean }) {
   const chip = "inline-flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-0.5";
-  const scope = store === "all" ? "ME + KSA" : store.toUpperCase();
+  const scope = storeScopeText(store, storeIds);
   const ok = status.problems.length === 0;
   return (
     <footer aria-label="Status" className="no-print quiet-scroll flex items-center justify-end gap-2 overflow-x-auto border-t border-line bg-canvas px-3 py-1.5 font-mono text-[11.5px] text-ink-3 lg:fixed lg:inset-x-0 lg:bottom-0 lg:z-30 lg:border-0 lg:bg-canvas/95 lg:py-1 lg:backdrop-blur">

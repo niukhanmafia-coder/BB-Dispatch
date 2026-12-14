@@ -1,0 +1,23 @@
+# Shopify app configuration for Baby Brezza Dispatch Control (example).
+# Copy to shopify.app.toml, put the app's real Client ID below, then release a version
+# (`shopify app deploy`, or Dev Dashboard -> Versions -> New version). Never put the client
+# secret in this file. See docs/SHOPIFY_CONNECT.md.
+
+client_id = "YOUR_CLIENT_ID"
+# The app's name in the Dev Dashboard (organization Babygrow FZC).
+name = "Dispatch Control"
+application_url = "https://bb-dispatch.vercel.app"
+# The app runs on its own site, not inside the Shopify admin.
+embedded = false
+
+[access_scopes]
+# Read orders (and orders older than 60 days), put tracking on fulfillment orders.
+scopes = "read_orders,read_all_orders,read_merchant_managed_fulfillment_orders,write_merchant_managed_fulfillment_orders,read_third_party_fulfillment_orders,write_third_party_fulfillment_orders"
+# Install with the authorization-code grant (the Connect store button), not the legacy flow.
+use_legacy_install_flow = false
+
+[auth]
+redirect_urls = [ "https://bb-dispatch.vercel.app/api/shopify/callback" ]
+
+[webhooks]
+api_version = "2026-10"

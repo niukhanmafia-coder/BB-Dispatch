@@ -12,6 +12,10 @@ export interface Actor {
   storeIds: string[];
 }
 
+/**
+ * The demo/seed system actor (the demo data has exactly the ME and KSA stores). Scheduled work
+ * on a live install uses systemActor(db) (src/services/stores.ts), which sees every store.
+ */
 export const SYSTEM_ACTOR: Actor = { id: null, name: "system", role: "admin", storeIds: ["me", "ksa"] };
 
 export function requireCan(actor: Actor, p: Permission) {

@@ -31,6 +31,16 @@ const schema = z.object({
   SHOPIFY_KSA_CLIENT_ID: z.string().optional(),
   SHOPIFY_KSA_CLIENT_SECRET: z.string().optional(),
   SHOPIFY_COD_APPROVED_TAG: z.string().default("cod-approved"),
+  // "Connect store" (OAuth authorization code grant, docs/SHOPIFY_CONNECT.md). Tokens are
+  // stored encrypted with TOKEN_ENCRYPTION_KEY (32 random bytes, base64; checked by
+  // tokenKeyStatus() in src/lib/crypto.ts — a bad value only disables "Connect store").
+  // Never logged, never sent to the browser.
+  TOKEN_ENCRYPTION_KEY: z.string().optional(),
+  TOKEN_ENCRYPTION_KEY_PREVIOUS: z.string().optional(),
+  TOKEN_ENCRYPTION_KEY_VERSION: z.coerce.number().int().min(1).max(1000).optional().catch(undefined),
+  // Override for the OAuth redirect URL; default `${APP_BASE_URL}/api/shopify/callback`. It must
+  // exactly match an "Allowed redirection URL" on the released app version.
+  SHOPIFY_OAUTH_REDIRECT_URI: z.string().url().optional().catch(undefined),
 
   // "Update AWB" → Shopify tracking (docs/ROLES_AND_TRACKING.md). Kill switch, default off;
   // set only in the Vercel Production scope. Read through trackingWriteEnabled().
@@ -64,8 +74,12 @@ const schema = z.object({
   OPENCLAW_ALLOW_IN_DEMO: bool,
 
   SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(1440).default(15),
-  // Read through syncTimeBudgetMs() / syncInitialDays() (clamped; a bad value never stops the app).
+  // Read through syncTimeBudgetMs() (clamped; a bad value never stops the app).
   SYNC_TIME_BUDGET_MS: z.string().optional(),
+  // Operations window in days (default 90, clamped 30–90: never wider than the owner's 90 days): only orders placed in this window
+  // are shown, imported and tracked. Read through opsWindowDays() in src/domain/window.ts.
+  OPS_WINDOW_DAYS: z.string().optional(),
+  // No longer read: the first Shopify import covers the operations window (OPS_WINDOW_DAYS).
   SYNC_INITIAL_DAYS: z.string().optional(),
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
 });
@@ -124,11 +138,25 @@ export function syncTimeBudgetMs(): number {
 }
 
 /**
- * First Shopify import window in days (default 90, clamped 1–730): orders updated in this
- * window, plus every still-open order that is not fully fulfilled, of any age.
+ * The OAuth redirect URL Shopify sends the Admin / Owner back to after "Connect store":
+ * SHOPIFY_OAUTH_REDIRECT_URI, else APP_BASE_URL (or Vercel's production URL) +
+ * /api/shopify/callback. Null when no public URL is known. Must be https (localhost excepted).
  */
-export function syncInitialDays(): number {
-  return intFromEnv("SYNC_INITIAL_DAYS", 90, 1, 730);
+export function shopifyRedirectUri(): string | null {
+  const read = (k: string) => process.env[k]?.trim() || undefined;
+  const explicit = read("SHOPIFY_OAUTH_REDIRECT_URI");
+  const base = read("APP_BASE_URL") ?? (read("VERCEL_PROJECT_PRODUCTION_URL") ? `https://${read("VERCEL_PROJECT_PRODUCTION_URL")}` : undefined);
+  const raw = explicit ?? (base ? `${base.replace(/\/+$/, "")}/api/shopify/callback` : undefined);
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";
+    if (u.protocol !== "https:" && !(local && u.protocol === "http:")) return null;
+    if (u.search || u.hash || u.username || u.password) return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
 }
 
 /** Which secrets are present — names only, never values (for diagnostics UI). */
@@ -138,6 +166,7 @@ export function configuredSecrets(): Record<string, boolean> {
     "Shopify ME": !!(e.SHOPIFY_ME_SHOP_DOMAIN && (e.SHOPIFY_ME_ACCESS_TOKEN || ((e.SHOPIFY_ME_CLIENT_ID ?? e.SHOPIFY_CLIENT_ID) && (e.SHOPIFY_ME_CLIENT_SECRET ?? e.SHOPIFY_CLIENT_SECRET)))),
     "Shopify KSA": !!(e.SHOPIFY_KSA_SHOP_DOMAIN && (e.SHOPIFY_KSA_ACCESS_TOKEN || ((e.SHOPIFY_KSA_CLIENT_ID ?? e.SHOPIFY_CLIENT_ID) && (e.SHOPIFY_KSA_CLIENT_SECRET ?? e.SHOPIFY_CLIENT_SECRET)))),
     "SMSA UAE": !!(e.SMSA_UAE_BASE_URL && e.SMSA_UAE_API_KEY),
+    "Shopify token encryption key": !!e.TOKEN_ENCRYPTION_KEY,
     "SMSA KSA": !!(e.SMSA_KSA_BASE_URL && e.SMSA_KSA_API_KEY),
     GeoHaul: false,
     Anthropic: !!process.env.ANTHROPIC_API_KEY,

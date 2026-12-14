@@ -119,19 +119,24 @@ describe("imports", () => {
     await importManifest(db, lead, { filename: "m.csv", rows: parsed.rows, parseErrors: parsed.errors });
     expect(await countOf(s.allocations)).toBe(allocs);
   });
-  it("Shopify Orders CSV import states its limits and never overwrites API-synced orders", async () => {
+  it("Shopify Orders CSV import states its limits, never overwrites API-synced orders and skips orders older than 90 days", async () => {
     const lead = await actorFor(db, "lead@demo.local");
     const meOrder = await order(db, "me", "#1008");
     const id = meOrder.shopifyOrderId.split("/").pop();
     const csv = [
       "Name,Id,Created at,Financial Status,Lineitem quantity,Lineitem name,Lineitem sku,Shipping Country",
       `#1008,${id},2026-12-01 10:00:00 +0400,paid,1,Whatever,STR-0001,AE`,
+      "#0902,,2026-11-01 10:00:00 +0400,paid,1,Bottle Washer Pro – White,BRZ0103,AE",
       "#0901,,2026-08-01 10:00:00 +0400,paid,1,Bottle Washer Pro – White,BRZ0103,AE",
     ].join("\n");
-    const r = await importShopifyOrdersCsv(db, lead, { storeId: "me", filename: "orders_export.csv", csv });
+    const r = await importShopifyOrdersCsv(db, lead, { storeId: "me", filename: "orders_export.csv", csv }, ANCHOR);
     expect(r.limitsNote).toBeTruthy();
     expect(r.rowsAccepted).toBe(1);
     expect(r.errors.some((e) => /already synced/.test(e.message))).toBe(true);
+    // Placed before the 90-day window (window starts 10 Sep 2026 for the 9 Dec anchor): skipped, not imported.
+    expect(r.errors).toContainEqual(expect.objectContaining({ message: "#0901: placed more than 90 days ago — skipped" }));
+    expect((await db.select().from(s.orders).where(and(eq(s.orders.storeId, "me"), eq(s.orders.orderNumber, "#0901")))).length).toBe(0);
+    expect((await order(db, "me", "#0902")).importedVia).toBe("csv_import");
     const again = await order(db, "me", "#1008");
     expect(again.importedVia).not.toBe("csv_import");
   });

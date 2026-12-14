@@ -28,9 +28,11 @@ describe("orders board", () => {
     const lead = await actorFor(db, "lead@demo.local");
     const b = await orderBoard(db, lead, ALL_DATES, ANCHOR);
     for (const st of WORKING_STAGES) {
-      expect(b.stageCounts[st].me, `ME ${st}`).toBeGreaterThan(0);
-      expect(b.stageCounts[st].ksa, `KSA ${st}`).toBeGreaterThan(0);
-      expect(b.stageCounts[st].all).toBe(b.stageCounts[st].me + b.stageCounts[st].ksa);
+      expect(b.stageCounts[st].byStore.me, `ME ${st}`).toBeGreaterThan(0);
+      expect(b.stageCounts[st].byStore.ksa, `KSA ${st}`).toBeGreaterThan(0);
+      // Only the two demo stores exist, and they add up to the total.
+      expect(Object.keys(b.stageCounts[st].byStore).sort()).toEqual(["ksa", "me"]);
+      expect(b.stageCounts[st].all).toBe(b.stageCounts[st].byStore.me + b.stageCounts[st].byStore.ksa);
     }
     expect(b.stageCounts.cancelled.all).toBeGreaterThan(0);
   });
@@ -125,10 +127,11 @@ describe("orders board", () => {
     for (let i = 1; i < p1.rows.length; i++) expect(p1.rows[i - 1].orderedAt >= p1.rows[i].orderedAt).toBe(true); // newest first
   });
 
-  it("open orders are counted from ALL dates; the date range only limits delivered and cancelled", async () => {
+  it("open orders are counted from the whole 90-day window; the date range only limits delivered and cancelled", async () => {
     const lead = await actorFor(db, "lead@demo.local");
     const b = await orderBoard(db, lead, {}, ANCHOR);
-    expect(b.range).toEqual({ from: "2026-11-10", to: "2026-12-09" });
+    expect(b.range).toEqual({ from: "2026-11-10", to: "2026-12-09", clamped: false });
+    expect(b.window).toEqual({ days: 90, startDate: "2026-09-11" });
     const fromUtc = new Date("2026-11-09T20:00:00Z"); // 10 Nov 00:00 GST
     const open = await orderBoard(db, lead, { stage: "open", pageSize: 100 }, ANCHOR);
     const openRows = await allRows("lead@demo.local", { stage: "open" });

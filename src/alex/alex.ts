@@ -9,13 +9,14 @@
  * model (see tools.ts).
  */
 import Anthropic from "@anthropic-ai/sdk";
+import { storeScopeText } from "@/lib/store-scope";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
 import { and, asc, desc, eq, gte, inArray, isNull } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
 import { requireCan, ValidationError, type Actor } from "@/services/actor";
-import { queueLines, reviewCaseRows, washerSummary, type Bucket, type StoreFilter, BUCKET_LABEL, overview } from "@/services/queries";
+import { queueLines, reviewCaseRows, washerSummary, parseStoreFilter, type Bucket, type StoreFilter, BUCKET_LABEL, overview } from "@/services/queries";
 import { formatInZone, localDate, OPS_TZ } from "@/domain/time";
 import { STATUS_LABEL } from "@/domain/status";
 import { log } from "@/lib/log";
@@ -91,7 +92,11 @@ export const ALEX_SKILLS = [
 type Trace = { name: string; ms: number };
 
 function buildTools(db: DB, actor: Actor, store: StoreFilter, trace: Trace[], conversationId: string) {
-  const storeArg = z.enum(["all", "me", "ksa"]).optional().describe("Store filter; defaults to the user's current view");
+  const storeArg = z
+    .string()
+    .regex(/^(all|[a-z][a-z0-9]{1,9})$/)
+    .optional()
+    .describe(`Store filter: "all" or one of ${actor.storeIds.map((x) => `"${x}"`).join(", ")}; defaults to the user's current view`);
   const wrap = <I,>(name: string, fn: (i: I) => Promise<unknown>) => async (input: I) => {
     const t0 = Date.now();
     try {
@@ -103,7 +108,9 @@ function buildTools(db: DB, actor: Actor, store: StoreFilter, trace: Trace[], co
       trace.push({ name, ms: Date.now() - t0 });
     }
   };
-  const st = (v?: StoreFilter) => v ?? store;
+  // "all" or one store id; queries intersect it with the actor's stores, so a store the actor
+  // cannot see finds nothing (it is never widened to all of the actor's stores).
+  const st = (v?: StoreFilter) => (v === undefined ? store : parseStoreFilter(v));
   const sk = (n: string) => ALEX_SKILLS.find((x) => x.name === n)!.description;
   const read = [
     betaZodTool({ name: "queue_summary", description: sk("queue_summary"), inputSchema: z.object({ store: storeArg }), run: wrap("queue_summary", (i: { store?: StoreFilter }) => T.toolQueueSummary(db, actor, st(i.store))) }),
@@ -114,7 +121,7 @@ function buildTools(db: DB, actor: Actor, store: StoreFilter, trace: Trace[], co
       run: wrap("list_queue", (i: { bucket: Bucket; store?: StoreFilter; sku?: string; limit?: number }) => T.toolListQueue(db, actor, { ...i, store: st(i.store) })),
     }),
     betaZodTool({ name: "sku_summary", description: sk("sku_summary"), inputSchema: z.object({ store: storeArg }), run: wrap("sku_summary", (i: { store?: StoreFilter }) => T.toolSkuSummary(db, actor, { store: st(i.store) })) }),
-    betaZodTool({ name: "get_order", description: sk("get_order"), inputSchema: z.object({ orderNumber: z.string().min(1).max(40), store: z.enum(["me", "ksa"]).optional() }), run: wrap("get_order", (i: { orderNumber: string; store?: "me" | "ksa" }) => T.toolGetOrder(db, actor, i)) }),
+    betaZodTool({ name: "get_order", description: sk("get_order"), inputSchema: z.object({ orderNumber: z.string().min(1).max(40), store: z.string().regex(/^[a-z][a-z0-9]{1,9}$/).optional() }), run: wrap("get_order", (i: { orderNumber: string; store?: string }) => T.toolGetOrder(db, actor, { orderNumber: i.orderNumber, store: i.store })) }),
     betaZodTool({ name: "review_cases", description: sk("review_cases"), inputSchema: z.object({ store: storeArg, type: z.string().optional(), limit: z.number().int().min(1).max(50).optional() }), run: wrap("review_cases", (i: { store?: StoreFilter; type?: string; limit?: number }) => T.toolReviewCases(db, actor, { ...i, store: st(i.store) })) }),
     betaZodTool({ name: "washer_status", description: sk("washer_status"), inputSchema: z.object({ store: storeArg }), run: wrap("washer_status", (i: { store?: StoreFilter }) => T.toolWashers(db, actor, { store: st(i.store) })) }),
     betaZodTool({ name: "weekly_kpis", description: sk("weekly_kpis"), inputSchema: z.object({ store: storeArg }), run: wrap("weekly_kpis", (i: { store?: StoreFilter }) => T.toolWeekly(db, actor, { store: st(i.store) })) }),
@@ -365,6 +372,7 @@ export async function briefPayload(db: DB, actor: Actor, store: StoreFilter) {
   return {
     generatedAt: formatInZone(now),
     store,
+    scope: storeScopeText(store, actor.storeIds),
     counts: Object.fromEntries(Object.entries(ov.counts).map(([k, v]) => [k, v])),
     runs: ov.runs,
     overdue: await pick("overdue"),
@@ -379,7 +387,7 @@ export async function briefPayload(db: DB, actor: Actor, store: StoreFilter) {
 export function deterministicBriefText(p: Awaited<ReturnType<typeof briefPayload>>) {
   const c = p.counts as Record<string, { lines: number; orders: number; units: number }>;
   const out: string[] = [];
-  out.push(`**Dispatch brief — ${p.generatedAt}** (${p.store === "all" ? "ME + KSA" : p.store.toUpperCase()})`);
+  out.push(`**Dispatch brief — ${p.generatedAt}** (${p.scope})`);
   out.push(`- Overdue: **${c.overdue.units}** unit(s) on ${c.overdue.orders} order(s) · Due today: **${c.due_today.units}** · Booked, no pickup: **${c.booked_no_pickup.units}** · Needs review: ${c.needs_review.lines}`);
   if (p.runs.length) out.push(`- Runs: ${p.runs.map((r) => `${r.account} ${r.slot}: ${r.ready} to pack, ${r.booked} booked`).join(" · ")}`);
   out.push(`- Washers owed: **${p.washers.owedUnits}** (release needed ${p.washers.releaseNeeded.units}, booked/no pickup ${p.washers.bookedNoPickup.units}, held ${p.washers.held.units}, review ${p.washers.needsReview.units})`);
