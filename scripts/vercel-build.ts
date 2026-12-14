@@ -5,6 +5,11 @@
  *    through the transaction pooler (advisory lock is transaction-scoped).
  *  - Loads the synthetic demo once, into an EMPTY database, only when DEMO_MODE=true and
  *    ALLOW_DEMO_IN_PRODUCTION=true. It never wipes or reloads existing data.
+ *  - Live (DEMO_MODE not true): adds the base configuration (stores, lanes, carrier
+ *    accounts, live status mappings, source connections; insert-if-missing only) and, when
+ *    the database has no Admin / Owner yet, creates the first one from
+ *    BOOTSTRAP_ADMIN_EMAIL / BOOTSTRAP_ADMIN_PASSWORD (12+ characters). Refuses a database
+ *    that still holds demo accounts. Never wipes anything.
  */
 import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -13,6 +18,8 @@ import * as schema from "../src/db/schema";
 import { connectionOptions, databaseUrl, setDb, type DB } from "../src/db/client";
 import { runMigrations } from "../src/db/migrate";
 import { loadDemo } from "../src/services/demo";
+import { bootstrapConfig } from "../src/services/bootstrap";
+import bcrypt from "bcryptjs";
 
 async function main() {
   const url = databaseUrl("direct");
@@ -39,10 +46,32 @@ async function main() {
         const r = await loadDemo(db, { password, log: (m) => console.log(`  ${m}`) });
         console.log(`vercel-build: demo loaded (anchor ${r.anchor.toISOString()}).`);
       } else console.log(`vercel-build: database has ${n} orders; demo not reloaded.`);
+    } else if (process.env.DEMO_MODE !== "true") {
+      await bootstrapLive(db);
     }
   } finally {
     await client.end();
   }
+}
+
+async function bootstrapLive(db: DB) {
+  const [{ n: demoUsers }] = (await db.execute(sql`select count(*)::int as n from users where email like '%@demo.local'`)) as unknown as { n: number }[];
+  if (demoUsers > 0) {
+    throw new Error("DEMO_MODE is off but this database still holds the demo accounts and data. Use a fresh database for live use (or set DEMO_MODE=true again).");
+  }
+  await bootstrapConfig(db, { mode: "live" });
+  const [{ n: admins }] = (await db.execute(sql`select count(*)::int as n from users where role = 'admin'`)) as unknown as { n: number }[];
+  if (admins > 0) {
+    console.log("vercel-build: live configuration checked; an Admin / Owner exists.");
+    return;
+  }
+  const email = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
+  const pw = process.env.BOOTSTRAP_ADMIN_PASSWORD?.trim();
+  if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || !pw || pw.length < 12) {
+    throw new Error("Live database has no Admin / Owner yet. Set BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD (12+ characters) in Vercel, then redeploy.");
+  }
+  await db.insert(schema.users).values({ email, name: "Admin / Owner", role: "admin", passwordHash: await bcrypt.hash(pw, 11) }).onConflictDoNothing();
+  console.log("vercel-build: created the first Admin / Owner. Remove BOOTSTRAP_ADMIN_PASSWORD from Vercel after signing in.");
 }
 
 main().catch((e) => {
