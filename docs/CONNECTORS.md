@@ -48,6 +48,8 @@ Use **one** of these per store:
 1. **Custom app Admin API access token**: set `SHOPIFY_ME_ACCESS_TOKEN` / `SHOPIFY_KSA_ACCESS_TOKEN`.
 2. **Dev Dashboard app installed on the store** (client credentials grant): set `SHOPIFY_*_CLIENT_ID` and `SHOPIFY_*_CLIENT_SECRET`. The adapter calls `POST https://{shop}/admin/oauth/access_token` with `grant_type=client_credentials` and refreshes the token before it expires.
 
+If one app is installed on both stores (both in the app's organization), set the shared `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET` instead; per-store values override them. Each store still gets its own token.
+
 Also set `SHOPIFY_*_SHOP_DOMAIN` (e.g. `example-me.myshopify.com`).
 
 Required access scopes:

@@ -40,6 +40,34 @@ describe("deployment guards", () => {
     }
   });
 
+  it("uses one shared Shopify app for both stores unless a store has its own", async () => {
+    const keys = ["SHOPIFY_CLIENT_ID", "SHOPIFY_CLIENT_SECRET", "SHOPIFY_ME_SHOP_DOMAIN", "SHOPIFY_KSA_SHOP_DOMAIN", "SHOPIFY_ME_CLIENT_ID", "SHOPIFY_ME_CLIENT_SECRET", "SHOPIFY_KSA_CLIENT_ID", "SHOPIFY_KSA_CLIENT_SECRET", "SHOPIFY_ME_ACCESS_TOKEN", "SHOPIFY_KSA_ACCESS_TOKEN"] as const;
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    for (const k of keys) delete process.env[k];
+    process.env.SHOPIFY_ME_SHOP_DOMAIN = "example-ae.myshopify.com";
+    process.env.SHOPIFY_KSA_SHOP_DOMAIN = "example-sa.myshopify.com";
+    process.env.SHOPIFY_CLIENT_ID = "shared-id";
+    process.env.SHOPIFY_CLIENT_SECRET = "shared-secret";
+    try {
+      vi.resetModules();
+      const { configuredSecrets } = await import("@/lib/env");
+      const { shopifySourceFor, UnconfiguredShopifySource } = await import("@/adapters/registry");
+      const { ShopifyGraphqlSource } = await import("@/adapters/shopify/adapter");
+      expect(configuredSecrets()).toMatchObject({ "Shopify ME": true, "Shopify KSA": true });
+      for (const storeId of ["me", "ksa"]) {
+        const src = shopifySourceFor({ id: `c-${storeId}`, storeId, mode: "live", kind: "shopify" } as never);
+        expect(src).toBeInstanceOf(ShopifyGraphqlSource);
+        expect(src).not.toBeInstanceOf(UnconfiguredShopifySource);
+      }
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+      vi.resetModules();
+    }
+  });
+
   it("uses TLS and no prepared statements for hosted databases", () => {
     expect(connectionOptions("postgres://u:p@aws-0-ap-south-1.pooler.supabase.com:6543/postgres").ssl).toBe("require");
     expect(connectionOptions("postgres://u:p@localhost:5432/db").ssl).toBeUndefined();

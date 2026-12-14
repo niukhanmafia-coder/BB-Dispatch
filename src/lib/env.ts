@@ -18,6 +18,10 @@ const schema = z.object({
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
 
   SHOPIFY_API_VERSION: z.string().regex(/^\d{4}-\d{2}$/).default("2026-10"),
+  // One Dev Dashboard app installed on both stores: a shared client ID/secret pair.
+  // Per-store SHOPIFY_ME_* / SHOPIFY_KSA_* values take precedence when set.
+  SHOPIFY_CLIENT_ID: z.string().optional(),
+  SHOPIFY_CLIENT_SECRET: z.string().optional(),
   SHOPIFY_ME_SHOP_DOMAIN: z.string().optional(),
   SHOPIFY_ME_ACCESS_TOKEN: z.string().optional(),
   SHOPIFY_ME_CLIENT_ID: z.string().optional(),
@@ -78,8 +82,8 @@ export function env(): Env {
 export function configuredSecrets(): Record<string, boolean> {
   const e = env();
   return {
-    "Shopify ME": !!(e.SHOPIFY_ME_SHOP_DOMAIN && (e.SHOPIFY_ME_ACCESS_TOKEN || (e.SHOPIFY_ME_CLIENT_ID && e.SHOPIFY_ME_CLIENT_SECRET))),
-    "Shopify KSA": !!(e.SHOPIFY_KSA_SHOP_DOMAIN && (e.SHOPIFY_KSA_ACCESS_TOKEN || (e.SHOPIFY_KSA_CLIENT_ID && e.SHOPIFY_KSA_CLIENT_SECRET))),
+    "Shopify ME": !!(e.SHOPIFY_ME_SHOP_DOMAIN && (e.SHOPIFY_ME_ACCESS_TOKEN || ((e.SHOPIFY_ME_CLIENT_ID ?? e.SHOPIFY_CLIENT_ID) && (e.SHOPIFY_ME_CLIENT_SECRET ?? e.SHOPIFY_CLIENT_SECRET)))),
+    "Shopify KSA": !!(e.SHOPIFY_KSA_SHOP_DOMAIN && (e.SHOPIFY_KSA_ACCESS_TOKEN || ((e.SHOPIFY_KSA_CLIENT_ID ?? e.SHOPIFY_CLIENT_ID) && (e.SHOPIFY_KSA_CLIENT_SECRET ?? e.SHOPIFY_CLIENT_SECRET)))),
     "SMSA UAE": !!(e.SMSA_UAE_BASE_URL && e.SMSA_UAE_API_KEY),
     "SMSA KSA": !!(e.SMSA_KSA_BASE_URL && e.SMSA_KSA_API_KEY),
     GeoHaul: false,

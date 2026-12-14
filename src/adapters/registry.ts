@@ -60,8 +60,9 @@ export function shopifySourceFor(conn: Conn, demo?: DemoData | null): ShopifySou
   const key = storeId === "ksa" ? "KSA" : "ME";
   const domain = e[`SHOPIFY_${key}_SHOP_DOMAIN`];
   const token = e[`SHOPIFY_${key}_ACCESS_TOKEN`];
-  const clientId = e[`SHOPIFY_${key}_CLIENT_ID`];
-  const clientSecret = e[`SHOPIFY_${key}_CLIENT_SECRET`];
+  // Per-store credentials win; otherwise use the shared app installed on both stores.
+  const clientId = e[`SHOPIFY_${key}_CLIENT_ID`] ?? e.SHOPIFY_CLIENT_ID;
+  const clientSecret = e[`SHOPIFY_${key}_CLIENT_SECRET`] ?? e.SHOPIFY_CLIENT_SECRET;
   if (!domain || !(token || (clientId && clientSecret))) return new UnconfiguredShopifySource(storeId, `Shopify ${key} credentials are not configured on the server`);
   return new ShopifyGraphqlSource({ storeId, shopDomain: domain, apiVersion: e.SHOPIFY_API_VERSION, accessToken: token, clientId, clientSecret, normalize });
 }
