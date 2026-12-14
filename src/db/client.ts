@@ -71,11 +71,43 @@ export function connectionOptions(url: string): postgres.Options<Record<string, 
     connect_timeout: 15,
     ssl: local || /sslmode=disable/.test(url) ? undefined : "require",
     onnotice: () => {},
-    // DB_DEBUG=true: log each query's start (SQL text only, never parameter values) to find a slow or stuck query.
+    // DB_DEBUG=true: log each query's start (SQL text only, never parameter values) to find a slow or stuck query,
+    // and a few seconds later what the database itself is waiting on.
     ...(process.env.DB_DEBUG === "true"
-      ? { debug: (conn: number, query: string) => console.log(JSON.stringify({ msg: "db_query", conn, t: Date.now(), q: query.replace(/\s+/g, " ").slice(0, 140) })) }
+      ? {
+          debug: (conn: number, query: string) => {
+            console.log(JSON.stringify({ msg: "db_query", conn, t: Date.now(), q: query.replace(/\s+/g, " ").slice(0, 140) }));
+            scheduleDiag(url);
+          },
+        }
       : {}),
   };
 }
 
 export { schema };
+
+let diagAt = 0;
+/** DB_DEBUG only: 6 s after activity, log server-side activity and lock waits (no parameter values, no secrets). */
+function scheduleDiag(url: string) {
+  const now = Date.now();
+  if (now - diagAt < 20_000) return;
+  diagAt = now;
+  setTimeout(() => {
+    const probe = postgres(url, { max: 1, prepare: false, connect_timeout: 10, idle_timeout: 2, ssl: "require", onnotice: () => {} });
+    const t0 = Date.now();
+    console.log(JSON.stringify({ msg: "db_diag_start" }));
+    const run = (async () => {
+      const [settings] = await probe`select current_setting('statement_timeout') as statement_timeout, current_setting('idle_in_transaction_session_timeout') as idle_tx_timeout, current_user as usr, (select count(*)::int from pg_stat_activity) as backends`;
+      const acts = await probe`
+        select pid, usename, application_name as app, state, wait_event_type as wtype, wait_event as wevent,
+               extract(epoch from now() - xact_start)::int as xact_s, extract(epoch from now() - query_start)::int as query_s,
+               pg_blocking_pids(pid) as blocked_by, left(regexp_replace(query, '\\s+', ' ', 'g'), 110) as q
+        from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() order by xact_start nulls last limit 25`;
+      const waits = await probe`select l.pid, l.locktype, l.mode, c.relname from pg_locks l left join pg_class c on c.oid = l.relation where not l.granted limit 20`;
+      console.log(JSON.stringify({ msg: "db_diag", ms: Date.now() - t0, settings, acts, waits }));
+    })();
+    Promise.race([run, new Promise((_, rej) => setTimeout(() => rej(new Error("diag timed out after 15 s")), 15_000))])
+      .catch((e) => console.log(JSON.stringify({ msg: "db_diag_error", ms: Date.now() - t0, err: String((e as Error)?.message ?? e).slice(0, 200) })))
+      .finally(() => probe.end({ timeout: 1 }).catch(() => {}));
+  }, 6_000);
+}
