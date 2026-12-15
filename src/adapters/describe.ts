@@ -6,7 +6,9 @@
  * addresses, keys) are never included: an error text can quote any of them.
  */
 
-const SAFE_KEY = /^[A-Za-z0-9_]{1,40}$/;
+// A field name, never a value used as a key: names holding a long number (an AWB, a phone
+// number) are left out.
+const SAFE_KEY = /^(?![^]*\d{5})[A-Za-z0-9_]{1,40}$/;
 const MESSAGE_KEY = /^(message|msg|error|errors|title|detail|description|errormessage|status|statusmessage)$/i;
 
 function fieldsOf(v: unknown, max = 8): string[] {

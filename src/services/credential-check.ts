@@ -110,7 +110,8 @@ interface Observation {
   reply?: string;
 }
 
-const SAFE_KEY = /^[A-Za-z0-9_]{1,40}$/;
+// Field names only: a name holding a long number (an AWB, a phone number) is left out.
+const SAFE_KEY = /^(?![^]*\d{5})[A-Za-z0-9_]{1,40}$/;
 
 /** A secret-free description of a reply body, to tell a wrong address from a wrong key. */
 export async function describeReply(res: Response): Promise<string> {

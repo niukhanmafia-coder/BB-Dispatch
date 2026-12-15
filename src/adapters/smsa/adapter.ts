@@ -143,27 +143,55 @@ export class SmsaSource implements CarrierSource {
     return list.map((c) => ({ code: c.Code, description: c.ScanDescEN ?? "" }));
   }
 
-  /** A lower batch size SMSA showed in this run (it refused a larger batch with HTTP 400). */
+  /** A lower batch size SMSA showed in this run (it refused a larger batch, then took a smaller one). */
   private learnedBatchSize?: number;
-  /** A bulk tracking call has worked: a 400 for one AWB is then about that AWB, not the request. */
+  /** A bulk tracking call has worked in this run: a 400 for one AWB is then about that AWB. */
   private bulkCallWorked = false;
-  /** SMSA refused even one AWB before any call worked: later calls in this run are not split. */
-  private refusedEveryCall = false;
+  /** SMSA refused an AWB on its own: the 400s were (at least partly) about AWBs, not batch size. */
+  private refusedAnAwb = false;
+  /** SMSA refused every call in this run, even for single AWBs: the reason, and no more calls. */
+  private outage?: string;
 
   get bulkBatchSize(): number {
-    return this.learnedBatchSize ?? Math.max(1, this.cfg.batchSize ?? SMSA_BULK_BATCH);
+    return this.learnedBatchSize ?? this.defaultBatchSize();
+  }
+
+  private defaultBatchSize(): number {
+    return Math.max(1, this.cfg.batchSize ?? SMSA_BULK_BATCH);
   }
 
   async trackAwbs(awbs: string[], opts: { deadline?: number } = {}): Promise<TrackResult> {
     const out: TrackResult = { shipments: [], notFound: [], errors: [] };
+    if (this.outage) {
+      // SMSA already refused every call in this run, even for one AWB: these stay due.
+      for (const a of awbs) out.errors.push({ awb: a, error: this.outage, transient: true });
+      return out;
+    }
     // SMSA answers HTTP 400 to bulk calls over its batch limit (a batch of 30 was accepted, 50
-    // was not). A 400 batch is split in half and asked again, so a lower limit or one AWB SMSA
-    // refuses cannot hold back the rest; an AWB refused on its own is recorded against itself.
+    // was not) and, it seems, to a batch holding an AWB it refuses. A 400 batch is split in half
+    // and asked again, so neither can hold back the rest.
     let size = this.bulkBatchSize;
     const split: string[][] = [];
     let next = 0;
     let first = true;
     let refusedAlone = 0;
+    // AWBs SMSA refused on their own before any call worked: about the AWB, or is the request
+    // itself refused? Settled by the next call that works (or SMSA_OUTAGE_SINGLES refusals).
+    const undecided: { awb: string; why: string }[] = [];
+    const notAsked = () => [...split.flat(), ...awbs.slice(next)];
+    const refuse = (awb: string, why: string) => {
+      refusedAlone++;
+      this.refusedAnAwb = true;
+      // The splits were about this AWB, not the batch size: back to the normal size.
+      this.learnedBatchSize = undefined;
+      size = this.defaultBatchSize();
+      out.errors.push({ awb, error: `SMSA refused this AWB (HTTP 400)${why}` });
+    };
+    const stopHere = (why: string, awbsLeft: string[]) => {
+      for (const u of undecided) out.errors.push({ awb: u.awb, error: why, transient: true });
+      undecided.length = 0;
+      for (const a of awbsLeft) out.errors.push({ awb: a, error: why, transient: true });
+    };
     for (;;) {
       const batch = split.shift() ?? (next < awbs.length ? awbs.slice(next, (next += size)) : null);
       if (!batch) break;
@@ -173,6 +201,7 @@ export class SmsaSource implements CarrierSource {
       } catch (e) {
         // Out of time: return what was read; the caller leaves the rest for the next run.
         if (first) throw e;
+        stopHere("Not settled before this run's time was up; asked again on the next sync", []);
         return out;
       }
       first = false;
@@ -190,6 +219,10 @@ export class SmsaSource implements CarrierSource {
           },
         });
         this.bulkCallWorked = true;
+        // A call worked, so the request is fine: earlier lone refusals were about those AWBs.
+        for (const u of undecided.splice(0)) refuse(u.awb, u.why);
+        // Only a size SMSA showed, not one forced down by an AWB it refuses.
+        if (!this.refusedAnAwb && size < this.defaultBatchSize()) this.learnedBatchSize = size;
         const list = unwrapList(res.data);
         if (!list) {
           const what = `Bulk tracking reply was not a list. SMSA sent: ${describeJson(res.data)}`;
@@ -213,29 +246,38 @@ export class SmsaSource implements CarrierSource {
         for (const a of batch) if (!seen.has(a)) out.notFound.push(a);
       } catch (e) {
         // Out of time mid-call: return what was read; the rest waits for the next run.
-        if (e instanceof SyncBudgetError) return out;
+        if (e instanceof SyncBudgetError) {
+          stopHere("Not settled before this run's time was up; asked again on the next sync", []);
+          return out;
+        }
         if (e instanceof SourceHttpError && e.status === 400) {
-          if (batch.length > 1 && !(this.refusedEveryCall && !this.bulkCallWorked)) {
+          if (batch.length > 1) {
             const half = Math.ceil(batch.length / 2);
             split.unshift(batch.slice(0, half), batch.slice(half));
-            // Later batches use the smaller size too, but never below a floor: a single AWB
-            // SMSA refuses must not turn the rest of the run into one call per parcel.
+            // New batches use the smaller size too, but never below a floor: an AWB SMSA
+            // refuses must not turn the rest of the run into one call per parcel.
             size = Math.max(SMSA_MIN_BATCH, Math.min(size, half));
-            this.learnedBatchSize = size;
             continue;
           }
-          if (!this.bulkCallWorked || refusedAlone >= SMSA_MAX_REFUSED_ALONE) {
-            if (!this.bulkCallWorked) this.refusedEveryCall = true;
-            // SMSA refuses even one AWB and no call has worked (or it refuses AWB after AWB): the
-            // request itself is the problem. That is a failed call, not an answer about these
-            // parcels — they stay due and are asked again on the next sync.
-            const why = `HTTP 400: SMSA refused ${this.bulkCallWorked ? "AWB after AWB" : "every tracking call, even for one AWB"}${reasonOf(e)}`;
-            for (const a of [...batch, ...split.flat(), ...awbs.slice(next)]) out.errors.push({ awb: a, error: why, transient: true });
+          if (this.bulkCallWorked) {
+            if (refusedAlone >= SMSA_MAX_REFUSED_ALONE) {
+              // SMSA refuses AWB after AWB: the request is the problem, not these parcels.
+              stopHere(`HTTP 400: SMSA refused AWB after AWB${reasonOf(e)}`, [...batch, ...notAsked()]);
+              return out;
+            }
+            refuse(batch[0], reasonOf(e));
+            continue;
+          }
+          undecided.push({ awb: batch[0], why: reasonOf(e) });
+          if (undecided.length >= SMSA_OUTAGE_SINGLES) {
+            // Several AWBs refused one by one and no call has worked: the request itself is
+            // refused. A failed call, not an answer about these parcels: they stay due, and no
+            // more calls are made in this run.
+            this.outage = `HTTP 400: SMSA refused every tracking call, even for one AWB${reasonOf(e)}`;
+            this.learnedBatchSize = undefined;
+            stopHere(this.outage, notAsked());
             return out;
           }
-          // SMSA refused this AWB on its own: an answer about this parcel, not a failed call.
-          refusedAlone++;
-          out.errors.push({ awb: batch[0], error: `SMSA refused this AWB (HTTP 400)${reasonOf(e)}` });
           continue;
         }
         // A failed call is NOT evidence of anything: record the error, keep prior state.
@@ -244,6 +286,8 @@ export class SmsaSource implements CarrierSource {
         for (const a of batch) out.errors.push({ awb: a, error: reason, transient: true });
       }
     }
+    // Refused alone, and no call worked to tell whether the AWB or the request was refused.
+    if (undecided.length) stopHere(`HTTP 400: SMSA refused the call${undecided[0].why}; asked again on the next sync`, []);
     return out;
   }
 }
@@ -253,6 +297,8 @@ export const SMSA_BULK_BATCH = 25;
 const SMSA_MIN_BATCH = 5;
 /** AWBs SMSA may refuse one by one in a call before the request itself is taken to be the problem. */
 const SMSA_MAX_REFUSED_ALONE = 5;
+/** AWBs refused one by one, with no call working, before SMSA is taken to refuse every call. */
+const SMSA_OUTAGE_SINGLES = 3;
 
 /**
  * What SMSA's error reply says, as a fixed phrase or its structure — never its text, which can

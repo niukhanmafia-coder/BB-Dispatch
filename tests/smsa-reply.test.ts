@@ -28,6 +28,8 @@ describe("describeJson / unwrapList", () => {
     for (const v of [AWB, "Jane Doe", "+971500000000"]) expect(d).not.toContain(v);
     expect(describeJson([{ Code: "DL" }])).toBe("JSON list of 1 item(s) with fields Code");
     expect(describeJson(null)).toBe("an empty reply");
+    // A value used as a key (an AWB, a phone number) is not a field name: left out.
+    expect(describeJson({ errors: { [AWB]: ["invalid"], awb: ["x"] } })).toBe("JSON object with keys errors; objects errors {awb}");
     expect(describeJson("some text")).toBe("a JSON text of 9 characters");
   });
 
@@ -163,11 +165,40 @@ describe("SMSA bulk tracking batch size and HTTP 400", () => {
     });
     const all = awbList(60);
     const out = await src.trackAwbs(all);
-    expect(calls).toEqual([25, 13, 7, 4, 2, 1]);
+    // Split down, then three AWBs refused one by one with no call working: SMSA refuses the request.
+    expect(calls).toEqual([25, 13, 7, 4, 2, 1, 1, 2, 1]);
     expect(out.shipments).toEqual([]);
     expect(out.errors.map((e) => e.awb).sort()).toEqual([...all].sort());
     expect(out.errors.every((e) => e.transient)).toBe(true);
     expect(out.errors[0].error).toBe("HTTP 400: SMSA refused every tracking call, even for one AWB. SMSA sent: JSON object with keys title, status; title says the request format is not accepted");
+    // The rest of the run makes no more calls, and the batch size is not lowered.
+    const again = await src.trackAwbs(awbList(40, 310000000000));
+    expect(calls).toHaveLength(9);
+    expect(again.errors).toHaveLength(40);
+    expect(again.errors.every((e) => e.transient)).toBe(true);
+    expect(src.bulkBatchSize).toBe(25);
+  });
+
+  it("an AWB SMSA refuses, asked first in the run, is blamed on itself — not on the request", async () => {
+    const all = awbList(25);
+    const { src, calls } = smsa(30, [all[0]]);
+    const out = await src.trackAwbs(all);
+    expect(out.shipments).toHaveLength(24);
+    expect(out.errors).toHaveLength(1);
+    expect(out.errors[0].awb).toBe(all[0]);
+    expect(out.errors[0].transient).toBeFalsy();
+    expect(calls).toEqual([25, 13, 7, 4, 2, 1, 1, 2, 3, 6, 12]);
+    // The splits were about the AWB, not the batch size: the next batches are full size.
+    expect(src.bulkBatchSize).toBe(25);
+  });
+
+  it("a lower batch size SMSA shows is kept for the next calls", async () => {
+    const { src, calls } = smsa(12);
+    await src.trackAwbs(awbList(25));
+    expect(src.bulkBatchSize).toBeLessThanOrEqual(12);
+    calls.length = 0;
+    await src.trackAwbs(awbList(25, 320000000000));
+    expect(calls.every((n) => n <= 12)).toBe(true);
   });
 
   it("after SMSA refuses AWB after AWB, the rest are a failed call, not refused parcels", async () => {

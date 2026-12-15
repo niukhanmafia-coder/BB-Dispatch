@@ -908,12 +908,50 @@ describe("an SMSA outage is not a finished round", () => {
     const r = await runCarrierSync(db, smsa, { kind: "incremental" as const });
     expect(r.status).toBe("partial");
     expect(r.watermarkAdvanced).toBe(false);
-    // 25, 13, 7, 4, 2, 1 for the first batch; the second batch is asked once, not split again.
-    expect(calls).toBe(7);
+    // The first batch is split down until three AWBs are refused one by one; then no more calls.
+    expect(calls).toBe(9);
     const c = await conn("smsa-uae");
     expect(c.lastSuccessAt).toBeNull();
     expect(c.lastError).toMatch(/^Partial: 30 AWB\(s\) could not be asked .* First problem: HTTP 400: SMSA refused every tracking call, even for one AWB/);
     const tracked = await db.select({ n: count() }).from(s.parcels).where(sql`last_tracked_at is not null and carrier_account_id = 'smsa-uae'`);
     expect(tracked[0].n).toBe(0);
+  });
+});
+
+describe("one AWB SMSA refuses does not hold the others back", () => {
+  it("refused AWB sorted first: the other parcels are tracked and the round completes", async () => {
+    const awbs = Array.from({ length: 60 }, (_, i) => `35${String(i).padStart(8, "0")}`);
+    await db.insert(s.parcels).values(awbs.map((awb) => ({ carrierAccountId: "smsa-uae", carrier: "smsa" as const, awb, pieceId: "", source: "manual" as const })));
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/track/statuslookup")) return json([]);
+      const batch = JSON.parse(String(init?.body)) as string[];
+      if (batch.includes(awbs[0])) return json({ Message: "Invalid AWB" }, 400);
+      return json(batch.map((a) => ({ AWB: a, Reference: null, Pieces: 1, Scans: [] })));
+    };
+    // A new source each run, as in production.
+    const smsa = () => new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, sleep: async () => {} });
+    const r = await runCarrierSync(db, smsa(), { kind: "incremental" as const });
+    expect(r.inProgress).toBe(false);
+    expect(r.watermarkAdvanced).toBe(true);
+    const tracked = await db.select({ n: count() }).from(s.parcels).where(sql`last_tracked_at is not null and carrier_account_id = 'smsa-uae'`);
+    expect(tracked[0].n).toBe(60);
+    const c = await conn("smsa-uae");
+    expect(c.lastError).toBe("Last round: 1 AWB answer(s) could not be read (see Recent sync runs). First problem: SMSA refused this AWB (HTTP 400). SMSA sent: JSON object with keys Message; Message says an AWB is not valid");
+  });
+
+  it("an SMSA outage costs a few calls per run, however many parcels are due", async () => {
+    const awbs = Array.from({ length: 300 }, (_, i) => `36${String(i).padStart(8, "0")}`);
+    await db.insert(s.parcels).values(awbs.map((awb) => ({ carrierAccountId: "smsa-uae", carrier: "smsa" as const, awb, pieceId: "", source: "manual" as const })));
+    let calls = 0;
+    const fetchImpl = async (url: string) => {
+      if (url.endsWith("/api/track/statuslookup")) return json([]);
+      calls++;
+      return json({ Message: "Bad request" }, 400);
+    };
+    const smsa = new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, sleep: async () => {} });
+    const r = await runCarrierSync(db, smsa, { kind: "incremental" as const });
+    expect(r.status).toBe("partial");
+    expect(calls).toBe(9);
+    expect((await conn("smsa-uae")).lastError).toMatch(/^Partial: 300 AWB\(s\) could not be asked/);
   });
 });
