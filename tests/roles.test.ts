@@ -32,27 +32,17 @@ import * as A from "@/services/actions";
 import { overview } from "@/services/queries";
 import { orderBoard } from "@/services/board";
 import { cancelOpenClawItem, listOpenClawRequests, previewOpenClaw, retryOpenClawNotify, sendOrdersToOpenClaw } from "@/services/openclaw";
-import { briefPayload, chatWithAlex, deleteConversation, generateBrief, getConversation, listConversations, recentActivity, recentBriefs } from "@/alex/alex";
-import { cancelAction, executeAction, proposeAction } from "@/alex/actions";
-import { forgetNote, listNotes, saveNote } from "@/alex/memory";
 import { AgentError, authenticate, handle, handlePost, withoutOpenClaw } from "@/agent/api";
 import { agentReportResult } from "@/services/openclaw";
 import {
-  alexChatAction,
-  alexDecideAction,
-  briefAction,
-  deleteConversationAction,
-  forgetNoteAction,
   previewOpenClawAction,
   previewTrackingUpdateAction,
   pushTrackingUpdateAction,
   sendToOpenClawAction,
 } from "@/app/actions";
 import { Forbidden } from "@/components/ui";
-import AlexPage from "@/app/(app)/alex/page";
-import AlexConversationPage from "@/app/(app)/alex/c/[id]/page";
-import AlexBriefsPage from "@/app/(app)/alex/briefs/page";
-import OpenClawPage from "@/app/(app)/openclaw/page";
+import SettingsPage from "@/app/(app)/settings/page";
+import { canOpenSettings, navItems } from "@/lib/nav";
 
 // ---------------------------------------------------------------- the matrix
 
@@ -92,7 +82,6 @@ const MATRIX: Record<Permission, string> = {
   "admin.credentials": "X.....",
   "sop.approve": "X.....",
   "docs.download": "XXXX..",
-  "alex.use": "XX.XX.",
   "parcel.match": "XXX...",
   "openclaw.view": "XX.XX.",
   "openclaw.send": "XX....",
@@ -101,6 +90,7 @@ const MATRIX: Record<Permission, string> = {
   "kpi.people": "XX....",
   "tracking.update": "XXX...",
   "stores.manage": "X.....",
+  "awb.contents": "XXX...",
 };
 
 describe("permission matrix", () => {
@@ -143,7 +133,7 @@ beforeEach(() => {
   h.cookie = null;
 });
 
-describe("Logistics has no ALEX hand-off and no Alex assistant (services)", () => {
+describe("Logistics has no ALEX hand-off (services)", () => {
   it("every Send-to-ALEX service is Forbidden", async () => {
     const id = (await order(db, "me", "#1026")).id;
     await expect(previewOpenClaw(db, priya, { orderIds: [id] }, ANCHOR)).rejects.toBeInstanceOf(ForbiddenError);
@@ -153,38 +143,11 @@ describe("Logistics has no ALEX hand-off and no Alex assistant (services)", () =
     await expect(listOpenClawRequests(db, priya)).rejects.toBeInstanceOf(ForbiddenError);
   });
 
-  it("every Alex service is Forbidden, including proposals made before the role change", async () => {
-    const conv = await chatWithAlex(db, maya, { question: "What is overdue right now?" });
-    await expect(chatWithAlex(db, priya, { question: "hi" })).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(listConversations(db, priya)).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(getConversation(db, priya, conv.conversationId)).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(deleteConversation(db, priya, conv.conversationId)).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(briefPayload(db, priya, "all")).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(generateBrief(db, priya, { slot: "adhoc", store: "all" })).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(recentBriefs(db, priya)).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(recentActivity(db, priya)).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(listNotes(db, priya)).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(saveNote(db, priya, { content: "x" })).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(forgetNote(db, priya, crypto.randomUUID())).rejects.toBeInstanceOf(ForbiddenError);
-    // A proposal Priya made while she still had Alex cannot be confirmed or cancelled now.
-    const [c] = await db.insert(s.alexConversations).values({ userId: priya.id!, title: "old" }).returning();
-    const proposal = await proposeAction(db, { ...priya, role: "ops_manager" }, c.id, "retry_source_sync", { connectionId: "shopify-me" });
-    expect(proposal.proposed).toBe(true);
-    const pid = (proposal as { actionId: string }).actionId;
-    await expect(executeAction(db, priya, pid)).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(cancelAction(db, priya, pid)).rejects.toBeInstanceOf(ForbiddenError);
-    expect((await db.select().from(s.alexActions).where(eq(s.alexActions.id, pid)))[0].status).toBe("pending");
-    await expect(executeAction(db, priya, crypto.randomUUID())).rejects.toBeInstanceOf(ForbiddenError);
-    await expect(cancelAction(db, priya, crypto.randomUUID())).rejects.toBeInstanceOf(ForbiddenError);
-  });
-
-  it("overview: no brief for Logistics; others only get a brief within their stores", async () => {
-    expect((await overview(db, priya, "all")).brief).toBeNull();
-    expect((await overview(db, maya, "all")).brief).not.toBeNull();
-    // A brief that covers a store Noura (KSA only) cannot see is never shown to her.
-    const noura = await actorFor(db, "cs.ksa@demo.local");
-    const b = (await overview(db, noura, "all")).brief as { scopeStores: string[] } | null;
-    if (b) expect(b.scopeStores.every((x) => noura.storeIds.includes(x))).toBe(true);
+  it("the in-app assistant is gone: no permission, no code, no brief on the overview", async () => {
+    const { existsSync } = await import("node:fs");
+    expect(existsSync("src/alex")).toBe(false);
+    for (const r of ROLES) expect(can(r, "alex.use" as Permission)).toBe(false);
+    expect(Object.keys(await overview(db, maya, "all"))).not.toContain("brief");
   });
 
   it("board: Logistics rows carry no ALEX data or wording, and the ALEX filters are ignored", async () => {
@@ -228,14 +191,8 @@ const fd = (o: Record<string, string>) => {
 const FORBIDDEN = /permission/i;
 
 describe("server actions check permissions themselves", () => {
-  it("Logistics gets Forbidden from every Alex and ALEX action", async () => {
+  it("Logistics gets Forbidden from every ALEX action", async () => {
     h.user = await userOf("dispatch@demo.local");
-    expect(await alexChatAction({ question: "hello" })).toMatchObject({ ok: false, error: expect.stringMatching(FORBIDDEN) });
-    expect(await alexDecideAction({ actionId: crypto.randomUUID(), decision: "confirm" })).toMatchObject({ ok: false, message: expect.stringMatching(FORBIDDEN) });
-    expect(await alexDecideAction({ actionId: crypto.randomUUID(), decision: "cancel" })).toMatchObject({ ok: false, message: expect.stringMatching(FORBIDDEN) });
-    expect(await briefAction(null as never, fd({ store: "all" }))).toMatchObject({ ok: false, message: expect.stringMatching(FORBIDDEN) });
-    expect(await forgetNoteAction(null as never, fd({ id: crypto.randomUUID() }))).toMatchObject({ ok: false, message: expect.stringMatching(FORBIDDEN) });
-    expect(await deleteConversationAction(null as never, fd({ id: crypto.randomUUID() }))).toMatchObject({ ok: false, message: expect.stringMatching(FORBIDDEN) });
     const id = (await order(db, "me", "#1026")).id;
     const itemsBefore = (await db.select().from(s.openclawRequestItems).where(eq(s.openclawRequestItems.orderId, id))).length;
     expect(await previewOpenClawAction({ orderIds: [id] })).toMatchObject({ ok: false, message: expect.stringMatching(FORBIDDEN) });
@@ -267,33 +224,48 @@ describe("server actions check permissions themselves", () => {
   });
 });
 
-describe("page loaders refuse before any query", () => {
-  it("Logistics gets Forbidden on /alex, /alex/c/[id], /alex/briefs and /openclaw", async () => {
-    h.user = await userOf("dispatch@demo.local");
-    const sp = Promise.resolve({});
-    const pages = [
-      await AlexPage({ searchParams: sp } as never),
-      await AlexConversationPage({ params: Promise.resolve({ id: crypto.randomUUID() }), searchParams: sp }),
-      await AlexBriefsPage({ searchParams: sp }),
-      await OpenClawPage({ searchParams: sp }),
-    ] as { type: unknown }[];
-    for (const el of pages) expect(el.type).toBe(Forbidden);
+describe("navigation and Settings follow the permissions", () => {
+  it("each role sees only the sections it may open", () => {
+    const links = (r: Role) => navItems(r).map((n) => n.href);
+    expect(links("admin")).toEqual(["/", "/funnel", "/preorders", "/awb-check", "/chat", "/pod", "/settings"]);
+    expect(links("ops_manager")).toEqual(["/", "/funnel", "/preorders", "/awb-check", "/chat", "/pod", "/settings"]);
+    // Logistics: the KSA AWB check, no chat with ALEX, no Settings.
+    expect(links("dispatch")).toEqual(["/", "/funnel", "/preorders", "/awb-check", "/pod"]);
+    expect(links("warehouse")).toEqual(["/", "/funnel", "/preorders", "/pod"]);
+    expect(links("customer_service")).toEqual(["/", "/funnel", "/preorders"]);
+    expect(links("openclaw_agent")).toEqual(["/", "/funnel", "/preorders"]);
+    for (const r of ROLES) expect(canOpenSettings(r)).toBe(r === "admin" || r === "ops_manager");
+    // The badge only shows a real count.
+    expect(navItems("dispatch", { awbCheck: 3 }).find((n) => n.href === "/awb-check")?.badge?.n).toBe(3);
+    expect(navItems("dispatch", { awbCheck: 0 }).find((n) => n.href === "/awb-check")?.badge).toBeUndefined();
   });
 
-  it("the Operations Specialist is not refused on /openclaw", async () => {
-    h.user = await userOf("ops@demo.local");
-    const el = (await OpenClawPage({ searchParams: Promise.resolve({}) })) as { type: unknown };
-    expect(el.type).not.toBe(Forbidden);
+  it("Settings refuses Logistics, Warehouse and Customer Service before any query", async () => {
+    for (const email of ["dispatch@demo.local", "warehouse.ksa@demo.local", "cs.ksa@demo.local"]) {
+      h.user = await userOf(email);
+      const el = (await SettingsPage({ searchParams: Promise.resolve({}) })) as { type: unknown };
+      expect(el.type, email).toBe(Forbidden);
+    }
+  });
+
+  it("the Operations Specialist and the Admin / Owner open Settings", async () => {
+    for (const email of ["ops@demo.local", "lead@demo.local"]) {
+      h.user = await userOf(email);
+      const el = (await SettingsPage({ searchParams: Promise.resolve({}) })) as { type: unknown };
+      expect(el.type, email).not.toBe(Forbidden);
+    }
   });
 });
 
 // ---------------------------------------------------------------- agent API and sign-in
 
 describe("agent API", () => {
-  it("Logistics read token: 403 on brief/latest, no openclaw* fields on orders; the ALEX agent token reads briefs and requests", async () => {
+  it("Logistics read token: no openclaw* fields on orders, no task cards; brief/latest is gone; the ALEX agent token reads requests and tasks", async () => {
     const t = await A.createApiToken(db, lena, { label: "priya reader", userId: priya.id! });
     const pr = await authenticate(db, `Bearer ${t.token}`);
-    await expect(handle(db, pr.actor, ["brief", "latest"], new URLSearchParams(), pr)).rejects.toMatchObject({ status: 403 });
+    // Ask Alex briefs were removed: the endpoint no longer exists for anyone.
+    await expect(handle(db, pr.actor, ["brief", "latest"], new URLSearchParams(), pr)).rejects.toMatchObject({ status: 404 });
+    await expect(handle(db, pr.actor, ["tasks"], new URLSearchParams(), pr)).rejects.toMatchObject({ status: 403 });
     // An order ALEX worked on still shows no ALEX data to Logistics.
     const [item] = await db.select().from(s.openclawRequestItems).limit(1);
     const [o] = await db.select().from(s.orders).where(eq(s.orders.id, item.orderId));
@@ -313,7 +285,8 @@ describe("agent API", () => {
     const alexUser = await actorFor(db, "alex.openclaw@demo.local");
     const at = await A.createApiToken(db, lena, { label: "ALEX", userId: alexUser.id!, scopes: ["process"] });
     const al = await authenticate(db, `Bearer ${at.token}`);
-    await expect(handle(db, al.actor, ["brief", "latest"], new URLSearchParams(), al)).resolves.toBeTruthy();
+    await expect(handle(db, al.actor, ["brief", "latest"], new URLSearchParams(), al)).rejects.toMatchObject({ status: 404 });
+    await expect(handle(db, al.actor, ["tasks"], new URLSearchParams(), al)).resolves.toBeTruthy();
     await expect(handle(db, al.actor, ["process-requests"], new URLSearchParams(), al)).resolves.toBeTruthy();
     // The agent API has no tracking write route.
     await expect(handlePost(db, al, ["orders", o.id, "tracking"], { contentType: "application/json", contentLength: null, bodyText: "{}" })).rejects.toBeInstanceOf(AgentError);

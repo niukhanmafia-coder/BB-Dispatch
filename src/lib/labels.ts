@@ -1,4 +1,4 @@
-/** Human labels shared by pages, Alex and exports. */
+/** Human labels shared by pages, the agent API and exports. */
 export const CASE_TYPE_LABEL: Record<string, string> = {
   ambiguous_reference: "Ambiguous reference",
   orphan_parcel: "Orphan parcel",

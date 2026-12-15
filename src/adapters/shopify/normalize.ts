@@ -24,6 +24,11 @@ export const DEFAULT_NORMALIZE: Omit<ShopifyNormalizeConfig, "storeId"> = {
 };
 
 const d = (s: string | null | undefined) => (s ? new Date(s) : null);
+/** A date Shopify sent, or null when absent or unreadable (never an Invalid Date). */
+const validDate = (s: string | null | undefined) => {
+  const v = d(s);
+  return v && !isNaN(v.getTime()) ? v : null;
+};
 
 export function normalizeShopifyOrder(raw: RawOrder, cfg: ShopifyNormalizeConfig): NormalizedOrder {
   const country = raw.shippingAddress?.countryCodeV2?.toUpperCase() ?? null;
@@ -104,6 +109,10 @@ export function normalizeShopifyOrder(raw: RawOrder, cfg: ShopifyNormalizeConfig
       shopifyFulfillmentId: f.id,
       status: f.status,
       createdAt: d(f.createdAt),
+      displayStatus: f.displayStatus?.trim().toUpperCase() || null,
+      inTransitAt: validDate(f.inTransitAt),
+      deliveredAt: validDate(f.deliveredAt),
+      estimatedDeliveryAt: validDate(f.estimatedDeliveryAt),
       trackingCompany: f.trackingInfo[0]?.company ?? null,
       trackingNumbers: f.trackingInfo.map((t) => t.number).filter((n): n is string => !!n),
       lines: f.fulfillmentLineItems.nodes.map((n) => ({ shopifyLineId: n.lineItem.id, quantity: n.quantity })),

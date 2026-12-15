@@ -3,12 +3,17 @@
  *
  *   Authorization: Bearer bbd_…   (created in Settings → Agent API tokens; only the hash is stored)
  *
- * A token acts with its user's role and store scope. Read endpoints are GET and return the
- * same minimised payloads Alex uses: no customer contact data, addresses, payment details
- * or consignee ID values. Tokens with the "process" scope may also collect processing
- * requests ("Send to ALEX") and POST the result of work the agent did with its own tools —
- * the only write, and it records a result; it never books, fulfils or changes anything
- * outside this app. Requests are rate-limited per token and logged without secrets.
+ * A token acts with its user's role and store scope. Read endpoints are GET and return
+ * minimised payloads (src/agent/tools.ts): no customer contact data, addresses, payment
+ * details or consignee ID values. Tokens with the "process" scope (and openclaw.report) may
+ * also (docs/PIVOT.md "Inbound"):
+ *   - collect processing requests ("Send to ALEX") and task cards, and POST the result of work
+ *     the agent did with its own tools;
+ *   - read one task card WITH its recipient details (GET tasks/{id}; every read audited);
+ *   - upload AWB labels / invoices (raw PDF, PNG or JPEG body, ≤ 4 MB);
+ *   - read chat messages waiting for a reply and post replies.
+ * Writes only record results, files and replies in this app; nothing books, fulfils or
+ * changes anything outside it. Requests are rate-limited per token and logged without secrets.
  */
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
@@ -17,9 +22,12 @@ import { hashToken, loadUserScope } from "@/auth/session";
 import { toActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import type { Actor } from "@/services/actor";
-import { latestVisibleBrief, parseStoreFilter, type Bucket, type StoreFilter } from "@/services/queries";
-import * as T from "@/alex/tools";
+import { parseStoreFilter, type Bucket, type StoreFilter } from "@/services/queries";
+import * as T from "./tools";
 import { agentListProcessRequests, agentReportResult, OpenClawApiError } from "@/services/openclaw";
+import { agentGetTask, agentListTasks, recordTaskResult } from "@/services/ops-tasks";
+import { agentUploadItemDocument, agentUploadTaskDocument } from "@/services/documents";
+import { agentPendingChat, agentReplyChat, CHAT_MESSAGE_MAX } from "@/services/openclaw-chat";
 
 const BUCKETS = new Set(["open", "overdue", "due_today", "due_later", "booked_no_pickup", "blocked", "on_hold", "needs_review", "carrier_exception", "preorder", "handed_over_today"]);
 const WINDOW_MS = 60_000;
@@ -79,19 +87,69 @@ export const ENDPOINTS = [
   { path: "washers", description: "Washer recovery buckets. ?store=" },
   { path: "weekly", description: "On-time handover KPIs and causes. ?store=" },
   { path: "awb/{awb}", description: "Carrier scan history for one AWB" },
-  { path: "brief/latest", description: "Most recent Alex brief within the token's stores" },
   { path: "process-requests", description: "Processing requests sent to ALEX (process scope). ?status=open|all &store= &limit≤50" },
   { path: "process-requests/{id}", description: "One processing request with its orders (process scope)" },
   { path: "process-requests/{id}/items/{orderId}/result", method: "POST", description: 'Report the result of your own work on one order (process scope). JSON {"status":"acknowledged"|"processed"|"failed","awb"?,"note"?}' },
+  { path: "process-requests/{id}/items/{orderId}/documents", method: "POST", description: "Upload a file for one order (process scope). Raw body, Content-Type application/pdf|image/png|image/jpeg, ≤ 4 MB. ?kind=awb_label|invoice|other &filename=" },
+  { path: "tasks", description: "Task cards sent to ALEX, without recipient details (process scope). ?status=open|all &store= &limit≤50" },
+  { path: "tasks/{id}", description: "One task card WITH the recipient's details (process scope; every read is recorded)" },
+  { path: "tasks/{id}/result", method: "POST", description: 'Report the result of a task (process scope). JSON {"status":"acknowledged"|"processed"|"failed","awb"?,"carrier"?:"smsa"|"geohaul","note"?}' },
+  { path: "tasks/{id}/documents", method: "POST", description: "Upload the AWB label / invoice for a task (process scope). Raw body, Content-Type application/pdf|image/png|image/jpeg, ≤ 4 MB. ?kind=awb_label|invoice|other &filename=" },
+  { path: "chat/pending", description: "Chat threads waiting for your reply, with their last 10 messages (process scope). ?limit≤50" },
+  { path: "chat/{threadId}/messages", method: "POST", description: `Reply in a chat thread (process scope). JSON {"text":"≤ ${CHAT_MESSAGE_MAX} characters"}` },
 ];
 
-export const WRITES = ["process-requests/{id}/items/{orderId}/result (process scope)"];
+export const WRITES = [
+  "process-requests/{id}/items/{orderId}/result (process scope)",
+  "process-requests/{id}/items/{orderId}/documents (process scope)",
+  "tasks/{id}/result (process scope)",
+  "tasks/{id}/documents (process scope)",
+  "chat/{threadId}/messages (process scope)",
+];
+/** JSON result bodies (process-request and task results). */
 export const RESULT_BODY_MAX = 4096;
-const RESULT_PATH = /^process-requests\/([^/]+)\/items\/([^/]+)\/result$/;
+/** Chat replies: 4,000 characters (up to 4 bytes each in UTF-8) plus the JSON around them. */
+export const CHAT_BODY_MAX = CHAT_MESSAGE_MAX * 4 + 512;
+/** Uploaded files (raw body). */
+export const UPLOAD_BODY_MAX = s.DOCUMENT_MAX_BYTES;
 
-/** True for the only path that accepts POST. */
-export function isResultPath(path: string[]) {
-  return RESULT_PATH.test(path.join("/"));
+type PostRoute =
+  | { kind: "item_result"; requestId: string; orderId: string }
+  | { kind: "item_document"; requestId: string; orderId: string }
+  | { kind: "task_result"; taskId: string }
+  | { kind: "task_document"; taskId: string }
+  | { kind: "chat_reply"; threadId: string };
+
+const POST_ROUTES: { re: RegExp; make: (m: RegExpExecArray) => PostRoute; template: string }[] = [
+  { re: /^process-requests\/([^/]+)\/items\/([^/]+)\/result$/, make: (m) => ({ kind: "item_result", requestId: m[1], orderId: m[2] }), template: "process-requests/:id/items/:orderId/result" },
+  { re: /^process-requests\/([^/]+)\/items\/([^/]+)\/documents$/, make: (m) => ({ kind: "item_document", requestId: m[1], orderId: m[2] }), template: "process-requests/:id/items/:orderId/documents" },
+  { re: /^tasks\/([^/]+)\/result$/, make: (m) => ({ kind: "task_result", taskId: m[1] }), template: "tasks/:id/result" },
+  { re: /^tasks\/([^/]+)\/documents$/, make: (m) => ({ kind: "task_document", taskId: m[1] }), template: "tasks/:id/documents" },
+  { re: /^chat\/([^/]+)\/messages$/, make: (m) => ({ kind: "chat_reply", threadId: m[1] }), template: "chat/:threadId/messages" },
+];
+
+function postRoute(path: string[]): { route: PostRoute; template: string } | null {
+  const p = path.join("/");
+  for (const r of POST_ROUTES) {
+    const m = r.re.exec(p);
+    if (m) return { route: r.make(m), template: r.template };
+  }
+  return null;
+}
+
+/** True for the paths that accept POST. */
+export function isPostPath(path: string[]) {
+  return postRoute(path) !== null;
+}
+/** @deprecated use isPostPath (kept for older callers). */
+export const isResultPath = isPostPath;
+
+/** How the route reads a POST body: the byte cap, whether it is a raw file, and a log-safe path. */
+export function postBodySpec(path: string[]): { max: number; raw: boolean; template: string } | null {
+  const r = postRoute(path);
+  if (!r) return null;
+  const raw = r.route.kind === "item_document" || r.route.kind === "task_document";
+  return { max: raw ? UPLOAD_BODY_MAX : r.route.kind === "chat_reply" ? CHAT_BODY_MAX : RESULT_BODY_MAX, raw, template: r.template };
 }
 
 function requireProcessScope(auth: { scopes: s.ApiTokenScope[] }, actor: Actor) {
@@ -107,36 +165,76 @@ export function withoutOpenClaw<T extends Record<string, unknown>>(payload: T, a
 
 const mapOpenClawError = (e: unknown) => (e instanceof OpenClawApiError ? new AgentError(e.status, e.message) : e);
 
-/**
- * POST process-requests/{id}/items/{orderId}/result. The route passes the raw body (read
- * with a size cap) so validation is the same in tests and in production.
- */
-export async function handlePost(
-  db: DB,
-  auth: AgentAuth,
-  path: string[],
-  req: { contentType: string | null; contentLength: string | null; bodyText: string },
-): Promise<unknown> {
-  const m = RESULT_PATH.exec(path.join("/"));
-  if (!m) throw new AgentError(405, "This API is read-only except process-request results");
-  requireProcessScope(auth, auth.actor);
-  if (!/^application\/json(\s*;.*)?$/i.test((req.contentType ?? "").trim())) throw new AgentError(415, "Content-Type must be application/json");
+export interface PostRequest {
+  contentType: string | null;
+  contentLength: string | null;
+  /** JSON endpoints: the body as text (read with a size cap). */
+  bodyText?: string;
+  /** Upload endpoints: the raw bytes (read with a size cap). */
+  body?: Uint8Array;
+  /** Query string (uploads: kind, filename). */
+  query?: URLSearchParams;
+}
+
+function checkSize(req: PostRequest, max: number, size: number) {
   const declared = Number(req.contentLength ?? 0);
-  if ((Number.isFinite(declared) && declared > RESULT_BODY_MAX) || Buffer.byteLength(req.bodyText, "utf8") > RESULT_BODY_MAX) throw new AgentError(413, `Body must be at most ${RESULT_BODY_MAX} bytes`);
-  let body: unknown;
+  if ((Number.isFinite(declared) && declared > max) || size > max) throw new AgentError(413, max >= 1024 * 1024 ? `The file must be at most ${max / 1024 / 1024} MB` : `Body must be at most ${max} bytes`);
+}
+
+function jsonBody(req: PostRequest, max: number): unknown {
+  if (!/^application\/json(\s*;.*)?$/i.test((req.contentType ?? "").trim())) throw new AgentError(415, "Content-Type must be application/json");
+  const text = req.bodyText ?? (req.body ? new TextDecoder().decode(req.body) : "");
+  checkSize(req, max, Buffer.byteLength(text, "utf8"));
   try {
-    body = JSON.parse(req.bodyText);
+    return JSON.parse(text);
   } catch {
     throw new AgentError(400, "Body must be valid JSON");
   }
+}
+
+function uploadOf(req: PostRequest) {
+  const bytes = req.body ?? new TextEncoder().encode(req.bodyText ?? "");
+  checkSize(req, UPLOAD_BODY_MAX, bytes.byteLength);
+  const q = req.query ?? new URLSearchParams();
+  const filename = q.get("filename");
+  if (filename && filename.length > 200) throw new AgentError(400, "filename must be at most 200 characters");
+  return { kind: q.get("kind"), filename, contentType: req.contentType, bytes };
+}
+
+/**
+ * POST endpoints (all process scope). The route passes the body read with a size cap, so
+ * validation is the same in tests and in production.
+ */
+export async function handlePost(db: DB, auth: AgentAuth, path: string[], req: PostRequest): Promise<unknown> {
+  const r = postRoute(path);
+  if (!r) throw new AgentError(405, "This path does not accept POST");
+  requireProcessScope(auth, auth.actor);
+  const route = r.route;
   try {
-    return await agentReportResult(db, auth.actor, auth.tokenId, { requestId: m[1], orderId: m[2], body });
+    switch (route.kind) {
+      case "item_result":
+        return await agentReportResult(db, auth.actor, auth.tokenId, { requestId: route.requestId, orderId: route.orderId, body: jsonBody(req, RESULT_BODY_MAX) });
+      case "task_result":
+        return await recordTaskResult(db, auth.actor, auth.tokenId, { taskId: route.taskId, body: jsonBody(req, RESULT_BODY_MAX) });
+      case "chat_reply":
+        return await agentReplyChat(db, auth.actor, auth.tokenId, { threadId: route.threadId, body: jsonBody(req, CHAT_BODY_MAX) });
+      case "task_document": {
+        const out = await agentUploadTaskDocument(db, auth.actor, auth.tokenId, route.taskId, uploadOf(req));
+        return { document: uploadShape(out.document), created: out.created };
+      }
+      case "item_document": {
+        const out = await agentUploadItemDocument(db, auth.actor, auth.tokenId, { requestId: route.requestId, orderId: route.orderId }, uploadOf(req));
+        return { document: uploadShape(out.document), created: out.created };
+      }
+    }
   } catch (e) {
     throw mapOpenClawError(e);
   }
 }
 
-export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchParams, auth: { scopes: s.ApiTokenScope[] } = { scopes: ["read"] }): Promise<unknown> {
+const uploadShape = (d: { id: string; kind: string; filename: string; mime: string; sizeBytes: number; createdAt: Date }) => ({ id: d.id, kind: d.kind, filename: d.filename, mime: d.mime, sizeBytes: d.sizeBytes, createdAt: d.createdAt });
+
+export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchParams, auth: { scopes: s.ApiTokenScope[]; tokenId?: string } = { scopes: ["read"] }): Promise<unknown> {
   const [head, arg, ...rest] = path;
   if (head === "process-requests") {
     if (rest.length) throw new AgentError(404, "Not found");
@@ -150,6 +248,23 @@ export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchP
     } catch (e) {
       throw mapOpenClawError(e);
     }
+  }
+  if (head === "tasks") {
+    if (rest.length) throw new AgentError(404, "Not found");
+    requireProcessScope(auth, actor);
+    try {
+      if (arg) return await agentGetTask(db, actor, auth.tokenId ?? null, arg);
+      const st = q.get("status") ?? "open";
+      if (st !== "open" && st !== "all") throw new AgentError(400, "status must be open or all");
+      return await agentListTasks(db, actor, { status: st, store: store(q.get("store")), limit: limit(q.get("limit")) });
+    } catch (e) {
+      throw mapOpenClawError(e);
+    }
+  }
+  if (head === "chat") {
+    if (arg !== "pending" || rest.length) throw new AgentError(404, "Not found");
+    requireProcessScope(auth, actor);
+    return agentPendingChat(db, actor, { limit: limit(q.get("limit")) });
   }
   if (rest.length) throw new AgentError(404, "Not found");
   switch (head) {
@@ -192,14 +307,6 @@ export async function handle(db: DB, actor: Actor, path: string[], q: URLSearchP
     case "awb":
       if (!arg || arg.length < 4 || arg.length > 40) throw new AgentError(400, "AWB required");
       return T.toolAwb(db, actor, { awb: arg });
-    case "brief": {
-      if (arg !== "latest") throw new AgentError(404, "Not found");
-      // Briefs belong to Alex: roles with Alex, and the ALEX agent service account.
-      if (!can(actor.role, "alex.use") && !can(actor.role, "openclaw.report")) throw new AgentError(403, "Token user cannot read Alex briefs");
-      const rows = await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(20);
-      const b = latestVisibleBrief(rows, actor.storeIds);
-      return b ? { generatedAt: b.generatedAt, slot: b.runSlot, mode: b.mode, stores: b.scopeStores, summary: b.summary } : { brief: null };
-    }
     default:
       throw new AgentError(404, "Not found");
   }

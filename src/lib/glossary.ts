@@ -5,7 +5,7 @@
  */
 import { DELIVERY_LATE_AFTER_DAYS } from "@/domain/order-stage";
 
-export type GlossaryKey = "awb" | "awb_lines" | "geohaul" | "stage" | "late" | "picked_up" | "processed" | "me" | "ksa" | "openclaw" | "ask_alex" | "on_time" | "tracking" | "age";
+export type GlossaryKey = "awb" | "awb_lines" | "geohaul" | "stage" | "late" | "picked_up" | "processed" | "me" | "ksa" | "openclaw" | "on_time" | "tracking" | "age";
 
 export const GLOSSARY: Record<GlossaryKey, { term: string; text: string }> = {
   awb: { term: "AWB", text: "Air waybill – the carrier's shipping label number. One AWB = one parcel." },
@@ -30,7 +30,6 @@ export const GLOSSARY: Record<GlossaryKey, { term: string; text: string }> = {
     term: "ALEX (OpenClaw)",
     text: "ALEX (OpenClaw) is your order-processing agent. 'Send to ALEX' asks it to create AWBs and process these orders with its own tools. This app does not create AWBs itself.",
   },
-  ask_alex: { term: "Ask Alex", text: "Ask Alex is the chat assistant in this app. It answers questions and can suggest actions you confirm." },
   on_time: { term: "On-time %", text: "Share of items (order lines) due in this period that were handed to the carrier before their cut-off time. One order can have several items." },
   tracking: {
     term: "tracking",

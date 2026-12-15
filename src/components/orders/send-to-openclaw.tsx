@@ -124,8 +124,8 @@ export function SelectAllBox({ orderIds }: { orderIds: string[] }) {
 /** Link shown after a successful send, so the manager can follow what ALEX does. */
 function FollowLink() {
   return (
-    <Link href="/openclaw" className="font-medium text-link hover:underline">
-      Follow progress on Requests to ALEX →
+    <Link href="/" className="font-medium text-link hover:underline">
+      Follow progress on the board →
     </Link>
   );
 }

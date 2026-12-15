@@ -2,13 +2,12 @@
  * Serverless worker tick (GitHub Actions every 15 min, Vercel Cron, Supabase pg_cron or any
  * scheduler).
  *   GET /api/cron/tick            schedule due jobs, then run queued jobs within ~50 s
- *   GET /api/cron/tick?daily=1    also enqueue today's sync, morning brief, SOP insights and
- *                                 housekeeping (for schedulers that only run once a day)
+ *   GET /api/cron/tick?daily=1    also enqueue today's sync and housekeeping (for schedulers that only run once a day)
  * One tick never runs past TICK_BUDGET_MS: the sync job gets that deadline (minus time for
  * the reconcile), stops between pages when it is used, and saves its progress — the next
  * tick continues where it stopped.
  * A job only starts when the time left fits its type (src/worker/jobs.ts JOB_MIN_START_MS):
- * e.g. the AI brief waits for the next tick rather than start in the last seconds.
+ * e.g. the sync waits for the next tick rather than start in the last seconds.
  * Requires `Authorization: Bearer $CRON_SECRET` (Vercel Cron sends it automatically).
  *
  * The JSON reply is printed in the GitHub Actions log of .github/workflows/sync.yml, which
@@ -49,8 +48,6 @@ export async function GET(req: NextRequest) {
   if (req.nextUrl.searchParams.get("daily") === "1") {
     const date = localDate(now, OPS_TZ);
     if (await enqueue(db, "sync_all", {}, { dedupeKey: `sync_all:daily:${date}` })) created.push("sync_all");
-    if (await enqueue(db, "brief", { slot: "09:30" }, { dedupeKey: `brief:${date}:09:30`, maxAttempts: 2 })) created.push("brief 09:30");
-    if (await enqueue(db, "sop_insights", {}, { dedupeKey: `sop:${date}` })) created.push("sop_insights");
     if (await enqueue(db, "prune", {}, { dedupeKey: `prune:${date}` })) created.push("prune");
   }
   let ran = 0;

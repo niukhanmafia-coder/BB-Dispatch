@@ -2,7 +2,8 @@
 
 Dispatch Control uses a light, quiet workspace: a grey canvas, white surfaces with hairline
 borders, black primary actions and one indigo accent. The layout has two panes: a sidebar
-(navigation and Alex chats) and a main pane (tabs, the page or chat, and a status bar).
+(Board, Funnel, Pre-orders, KSA AWB check, Chat with ALEX, POD export, Settings — each shown
+only to roles with its permission, `src/lib/nav.ts`) and a main pane.
 
 ## Tokens (`src/app/globals.css`)
 
@@ -50,26 +51,24 @@ Use the `tabular` class on numbers in tables.
 6. Mobile: nothing may overflow horizontally at 390px; tables scroll inside their wrapper.
 7. Print views (documents) keep their print rules and black-on-white output.
 
-## Plain-language layer (Orders, Needs action, Team performance)
+## Plain-language layer (Board, Funnel, order page)
 
-The logistics team's main pages (`/`, `/needs-action`, `/team`, plus the summary panel on
-`/orders/[id]`) speak in orders and stages, not obligations. Components live in
-`src/components/orders/`; the spec is `docs/OPS_DASHBOARD.md`.
+The team's pages speak in orders, cards and stages, not obligations. The stage model is
+`src/domain/kanban.ts` (docs/PIVOT.md "Kanban stages"); board components live in
+`src/components/board/`, funnel components in `src/components/funnel/`.
 
-- **Stages** come only from `STAGE_META` (`src/domain/order-stage.ts`). Show them with
-  `StageBadge` (tone + lucide icon + words, never colour alone). Tiles, legend and trend bars
-  use the same tones via `TONE_DOT` / `TONE_SOFT`. The `teal` badge tone is a real teal so
-  "Out for delivery" is distinguishable from "On the way" (blue).
-- **Words to avoid** on these pages: obligation, handover, bucket, SLA, reconcile, allocation.
-  Say order, pickup, late, item, AWB. Explain terms with `<Help k="…" />` (texts in
-  `src/lib/glossary.ts`) next to column headers, KPI cards and the ALEX controls.
-- **Two Alexes.** "Ask Alex" is the in-app chat (`/alex`). "ALEX (OpenClaw)" is the owner's
-  order-processing agent; its buttons always read "Send to ALEX" and carry the `Send` / `Bot`
-  icons. Never merge the two in copy.
-- **Send to ALEX** is permission-aware: checkboxes and buttons render only for
-  `openclaw.send` (admin, Operations Manager); everyone else sees a one-line hint. The dialog
-  lists exactly which orders go, which are skipped and why, what ALEX receives (no customer
-  data) and whether ALEX is connected, demo or not connected yet.
-- **Store tags** on these pages use `StoreTag long` ("ME · UAE", "KSA · Saudi").
-- **Mobile:** the orders table switches to cards below `lg`; dialogs are native `<dialog>`
-  sized `min(640px, 100vw - 1.5rem)` with a scrolling body and a fixed footer.
+- **Stages** come only from the kanban stage metadata. Show them with a tone + icon + words,
+  never colour alone. A stuck card says why in words ("With ALEX for 6 h – no AWB yet").
+- **Words to avoid**: obligation, handover, bucket, SLA, reconcile, allocation. Say order,
+  pickup, late, item, AWB. Where a term needs explaining, use `<Help k="…" />` (texts in
+  `src/lib/glossary.ts`), as the order page does.
+- **ALEX** is the owner's OpenClaw agent; in the UI it is always "ALEX" (in code `openclaw`).
+  Its controls read "Send to ALEX", "New task card", "Chat with ALEX". For roles without
+  `openclaw.view` (Logistics) the board uses no ALEX wording at all.
+- **ALEX's text is data**: chat replies and result notes are rendered as plain text, never
+  HTML or markdown.
+- **Funnel**: the 3D view (three.js) falls back to a flat funnel with the same numbers when
+  WebGL is missing, the person prefers reduced motion, or they choose it.
+- **Store tags** use `StoreTag long` ("ME · UAE", "KSA · Saudi").
+- **Mobile:** dialogs are native `<dialog>` sized `min(640px, 100vw - 1.5rem)` with a
+  scrolling body and a fixed footer; the board columns scroll horizontally.

@@ -31,6 +31,7 @@ export async function bootstrapConfig(db: DB, opts: { mode: "demo" | "live" }) {
 /** Wipes ALL operational and configuration data. Demo reset only — refused in production by the caller. */
 export async function wipeAll(db: DB) {
   const tables = [
+    "documents", "openclaw_chat_messages", "openclaw_chat_threads", "ops_tasks", "preorder_skus",
     "shopify_oauth_states", "shopify_credentials", "shopify_tracking_updates", "alex_activity", "alex_briefs", "sop_experiments", "dispatch_batch_parcels", "dispatch_batches", "audit_log", "review_cases",
     "washer_ledger_entries", "import_batches", "restock_proposals", "holds", "stock_notices", "allocations", "evidence", "carrier_events",
     "parcels", "preorders", "fulfillment_splits", "obligations", "shopify_fulfillments", "order_lines", "orders", "jobs", "sync_runs",

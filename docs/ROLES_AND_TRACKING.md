@@ -1,5 +1,12 @@
 # Roles (Operations Specialist / Logistics) and "Update AWB" → Shopify tracking
 
+> **Updated by docs/PIVOT.md (15 Dec 2026).** The roles, permissions and the "Update AWB" →
+> Shopify tracking write below are still current (`src/auth/rbac.ts`; the pivot added
+> `awb.contents` for KSA AWB check: Logistics, Operations Specialist, Admin). The pages named
+> here other than the order page (Orders, Needs action, Team, Requests to ALEX) and the
+> in-app assistant **Ask Alex** (and its permission `alex.use`) were removed; "access to ALEX" now means
+> Send to ALEX, task cards and Chat with ALEX (`openclaw.send`), which Logistics does not get.
+
 Status: **design spec, not implemented yet.** It was written while another workflow is editing
 `rbac.ts`, `actions.ts`, `schema.ts`, the order page, `shell.tsx`, `demo.ts`, `seed.ts` and
 migration `0004`. Build this on top of those changes once they land. Line numbers come from

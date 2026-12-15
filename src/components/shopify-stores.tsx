@@ -1,5 +1,5 @@
 /**
- * Carriers & sources → "Shopify stores": one row per store with its connection in plain
+ * Settings → "Shopify stores": one row per store with its connection in plain
  * English, "Connect store" / "Reconnect" / "Disconnect" and "Edit store" for the Admin / Owner,
  * "Add a store", and the one-time Shopify setup note. Server component: it receives names,
  * dates and scope lists only — never a token or a secret.

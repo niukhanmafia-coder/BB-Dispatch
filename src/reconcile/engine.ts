@@ -12,11 +12,12 @@
  * that would rewrite history). The screens hide them.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { and, eq, inArray, ne, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, or } from "drizzle-orm";
 import type { DB, Executor } from "@/db/client";
 import * as s from "@/db/schema";
 import { assignRun, computeDueBy, cutoffAt, nextWorkingDay, pickCalendarVersion, type CalendarVersion } from "@/domain/calendar";
 import { evaluateEligibility } from "@/domain/eligibility";
+import { indexMarks, itemKeepsOrderWithAlex, markFor, shouldHoldForSku, shouldReopen, SKU_PREORDER_REASON } from "@/domain/preorder-skus";
 import { derivePhysical, type EventFact } from "@/domain/handover";
 import { buildMatchIndex, matchParcel } from "@/domain/matching";
 import { computeQuantities, type ParcelRef } from "@/domain/quantities";
@@ -150,6 +151,8 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     fulfillmentRows.map((f) => ({ orderId: f.orderId, trackingNumbers: f.trackingNumbers })),
   );
   const masters = parcelRows.filter((p) => p.pieceId === "");
+  // AWBs ALEX reported for task cards (FOC shipments etc.) have no order by design: no orphan case.
+  const taskParcelIds = new Set((await db.select({ id: s.opsTasks.parcelId }).from(s.opsTasks).where(isNotNull(s.opsTasks.parcelId))).map((x) => x.id));
   for (const p of masters) {
     if (p.matchBasis === "manual_review") continue;
     const acct = accountsById.get(p.carrierAccountId);
@@ -176,7 +179,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
       detected.push({ type: "ambiguous_reference", dedupeKey: `match:${p.id}`, title: `AWB ${p.awb}: reference "${p.reference ?? ""}" matches more than one order`, details: { awb: p.awb, reference: p.reference, carrierAccount: p.carrierAccountId, candidates, basis: m.basis }, parcelId: p.id, now });
     else if (m.status === "conflict")
       detected.push({ type: "awb_order_conflict", dedupeKey: `match:${p.id}`, title: `AWB ${p.awb}: carrier reference and Shopify tracking disagree`, details: { awb: p.awb, reference: p.reference, candidates, basis: m.basis }, parcelId: p.id, now });
-    else if (m.status === "unmatched")
+    else if (m.status === "unmatched" && !taskParcelIds.has(p.id))
       detected.push({ type: "orphan_parcel", dedupeKey: `match:${p.id}`, title: `AWB ${p.awb} has no matching order`, details: { awb: p.awb, reference: p.reference, carrierAccount: p.carrierAccountId, basis: m.basis }, parcelId: p.id, now });
   }
   // Same AWB under two carrier accounts.
@@ -186,7 +189,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     if (accts.size > 1) detected.push({ type: "duplicate_awb", dedupeKey: `awb-multi:${awb}`, title: `AWB ${awb} appears under ${accts.size} carrier accounts`, details: { awb, accounts: [...accts] }, now });
 
   // ---------- obligations ----------
-  const [lineRows, obRows, allocRows, holdRows, noticeRows, proposalRows, preorderRows, closureRows, splitRows, openCaseRows] = await Promise.all([
+  const [lineRows, obRows, allocRows, holdRows, noticeRows, proposalRows, preorderRows, closureRows, splitRows, openCaseRows, skuMarkRows] = await Promise.all([
     db.select().from(s.orderLines),
     db.select().from(s.obligations),
     db.select().from(s.allocations),
@@ -200,11 +203,24 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
       .where(and(inArray(s.evidence.kind, ["refund_confirmation", "cancellation_confirmation"]), eq(s.evidence.reviewStatus, "accepted"))),
     db.select().from(s.fulfillmentSplits).where(ne(s.fulfillmentSplits.status, "voided")),
     db.select().from(s.reviewCases).where(or(eq(s.reviewCases.status, "open"), eq(s.reviewCases.status, "in_progress"))),
+    db.select().from(s.preorderSkus).where(eq(s.preorderSkus.active, true)),
   ]);
   const linesById = new Map(lineRows.map((l) => [l.id, l]));
   const parcelsById = new Map(parcelRows.map((p) => [p.id, p]));
   const allocByOb = groupBy(allocRows, (a) => a.obligationId);
   const preorderByOb = new Map(preorderRows.map((p) => [p.obligationId, p]));
+  // Pre-order SKUs (docs/PIVOT.md): active markings, and orders that already have an AWB.
+  const skuMarks = indexMarks(skuMarkRows);
+  const ordersWithAwb = new Set(parcelRows.filter((p) => p.orderId && p.matchStatus === "matched" && !p.referenceOnly).map((p) => p.orderId!));
+  // Orders ALEX is booking an AWB for (open hand-off item, or a recent "processed" report): not pulled back either.
+  const ordersWithAlex = new Set<string>();
+  if (skuMarks.size) {
+    const items = await db
+      .select({ orderId: s.openclawRequestItems.orderId, status: s.openclawRequestItems.status, resultSource: s.openclawRequestItems.resultSource, resultAt: s.openclawRequestItems.resultAt })
+      .from(s.openclawRequestItems)
+      .where(inArray(s.openclawRequestItems.status, [...s.OPENCLAW_OPEN_ITEM_STATUSES, "processed"]));
+    for (const i of items) if (itemKeepsOrderWithAlex(i, now)) ordersWithAlex.add(i.orderId);
+  }
   const blockingTypes = (Object.keys(CASE_DEFAULTS) as s.ReviewCaseType[]).filter((t) => CASE_DEFAULTS[t].blocking);
   let statusChanges = 0;
 
@@ -225,7 +241,33 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     const oos = noticeRows.some((n) => n.kind === "out_of_stock" && n.sku === ob.componentSku && n.warehouseId === order.warehouseId && n.effectiveAt <= now);
     const approved = proposalRows.filter((p) => p.obligationId === ob.id && p.qty > 0);
     const stockAllocatedAt = approved.length ? new Date(Math.max(...approved.map((p) => (p.decidedAt ?? p.createdAt).getTime()))) : null;
-    const pre = preorderByOb.get(ob.id);
+    let pre = preorderByOb.get(ob.id);
+    // A SKU marked pre-order holds the item (creates / re-opens its preorders row). The SLA
+    // clock then starts again when the SKU is released.
+    let restartSla = false;
+    const mark = skuMarks.size ? markFor(skuMarks, ob.componentSku, ob.storeId) : null;
+    if (mark && shouldHoldForSku({ demand: q.demand, stillOwed: q.stillOwed, packed: q.packed, orderHasAwb: ordersWithAwb.has(ob.orderId), withAlex: ordersWithAlex.has(ob.orderId), test: order.test, cancelled: !!order.cancelledAt })) {
+      if (!pre) {
+        const [row] = await db
+          .insert(s.preorders)
+          .values({ obligationId: ob.id, storeId: ob.storeId, units: q.stillOwed, originalPromisedDate: mark.eta, currentPromisedDate: mark.eta, reason: SKU_PREORDER_REASON })
+          .onConflictDoNothing()
+          .returning();
+        if (row) {
+          pre = row;
+          preorderRows.push(row);
+          preorderByOb.set(ob.id, row);
+          restartSla = true;
+          await audit(db, { actorLabel: "system:reconcile", action: "preorder_sku_hold", entityType: "obligation", entityId: ob.id, storeId: ob.storeId, newValue: { sku: ob.componentSku, units: q.stillOwed, eta: mark.eta } });
+        }
+      } else if (shouldReopen(pre, mark)) {
+        const patch = { reservationStatus: "unreserved" as const, releasedAt: null, releasedBy: null, units: q.stillOwed, currentPromisedDate: mark.eta, updatedAt: now };
+        await db.update(s.preorders).set(patch).where(eq(s.preorders.id, pre.id));
+        Object.assign(pre, patch);
+        restartSla = true;
+        await audit(db, { actorLabel: "system:reconcile", action: "preorder_sku_hold", entityType: "obligation", entityId: ob.id, storeId: ob.storeId, newValue: { sku: ob.componentSku, units: q.stillOwed, eta: mark.eta, reopened: true } });
+      }
+    }
 
     const elig = evaluateEligibility({
       order: { ...order, consigneeIdStatus: order.consigneeIdStatus },
@@ -243,11 +285,11 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     const st = deriveStatus({ q, eligibility: elig, blockingReviewOpen: blockingOpen, explicitHold: activeHolds.length > 0, shopify: { quantity: line.quantity, currentQuantity: line.currentQuantity, unfulfilledQuantity: line.unfulfilledQuantity } });
 
     // Deadline: sticky first eligibility, never moved later by relabeling.
-    let firstEligibleAt = ob.firstEligibleAt;
-    let dueBy = ob.dueBy;
-    let calendarVersionId = ob.calendarVersionId;
-    let runDate = ob.runDate;
-    let runSlot = ob.runSlot;
+    let firstEligibleAt = restartSla ? null : ob.firstEligibleAt;
+    let dueBy = restartSla ? null : ob.dueBy;
+    let calendarVersionId = restartSla ? null : ob.calendarVersionId;
+    let runDate = restartSla ? null : ob.runDate;
+    let runSlot = restartSla ? null : ob.runSlot;
     if (!firstEligibleAt && elig.eligible && elig.eligibleAt) firstEligibleAt = elig.eligibleAt;
     if (firstEligibleAt && (!dueBy || !calendarVersionId) && lane) {
       const versions = calendarsFor(lane.carrierAccountId, lane.warehouseId, lane.id);

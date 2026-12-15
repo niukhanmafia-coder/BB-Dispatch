@@ -13,26 +13,39 @@ import * as s from "@/db/schema";
 import type { NormalizedOrder, NormalizedShipment } from "@/adapters/types";
 import { mapCarrierStatus } from "@/domain/handover";
 import { isWasherSku } from "@/domain/washers";
+import { SHOPIFY_STATUS_CARRIERS, shopifyEventDedupeKey, shopifyFulfillmentEvents } from "@/domain/shopify-fulfillment-status";
 
 export interface RoutingContext {
   lanes: { id: string; carrierAccountId: string; warehouseId: string; destinationCountry: string; active: boolean }[];
   accounts: { id: string; carrier: s.Carrier; storeIds: string[] }[];
   components: { parentSku: string; componentSku: string; qtyPerUnit: number; policy: s.BundlePolicy; active: boolean }[];
   skus: Map<string, { title: string; category: string }>;
+  /**
+   * Store defaults (stores.default_carrier / default_carrier_account_id): the carrier a Shopify
+   * fulfilment's AWB belongs to when its tracking company names no known carrier (KSA: GeoHaul).
+   * Optional so hand-built contexts keep working (no fallback then).
+   */
+  storeDefaults?: Map<string, { carrier: s.Carrier | null; carrierAccountId: string | null }>;
+  /** Status mappings, for the events made from a Shopify fulfilment status (optional). */
+  mappings?: { carrier: s.Carrier; rawCode: string; mappedStatus: s.CanonicalStatus; verified: boolean }[];
 }
 
 export async function loadRoutingContext(db: Executor): Promise<RoutingContext> {
-  const [lanes, accounts, components, skus] = await Promise.all([
+  const [lanes, accounts, components, skus, stores, mappings] = await Promise.all([
     db.select().from(s.lanes),
     db.select().from(s.carrierAccounts),
     db.select().from(s.bundleComponents).where(eq(s.bundleComponents.active, true)),
     db.select().from(s.skus),
+    db.select({ id: s.stores.id, carrier: s.stores.defaultCarrier, carrierAccountId: s.stores.defaultCarrierAccountId }).from(s.stores),
+    db.select({ carrier: s.statusMappings.carrier, rawCode: s.statusMappings.rawCode, mappedStatus: s.statusMappings.mappedStatus, verified: s.statusMappings.verified }).from(s.statusMappings),
   ]);
   return {
     lanes,
     accounts: accounts.map((a) => ({ id: a.id, carrier: a.carrier, storeIds: a.storeIds })),
     components,
     skus: new Map(skus.map((k) => [k.sku, { title: k.title, category: k.category }])),
+    storeDefaults: new Map(stores.map((x) => [x.id, { carrier: x.carrier ?? null, carrierAccountId: x.carrierAccountId ?? null }])),
+    mappings,
   };
 }
 
@@ -64,11 +77,39 @@ export function componentsFor(ctx: RoutingContext, sku: string | null, title: st
   }));
 }
 
-function carrierFromCompany(company: string | null): s.Carrier | null {
+export function carrierFromCompany(company: string | null): s.Carrier | null {
   if (!company) return null;
   if (/smsa/i.test(company)) return "smsa";
   if (/geo\s*haul/i.test(company)) return "geohaul";
   return null;
+}
+
+/**
+ * Carrier of a Shopify fulfilment's AWB(s): the one its tracking company names; when it names
+ * no known carrier (empty, "Other", a custom name) and the fulfilment has tracking numbers, the
+ * store's default carrier (KSA: GeoHaul, whose Shopify app makes the KSA fulfilments).
+ */
+export function fulfillmentCarrier(ctx: RoutingContext, storeId: string, f: { trackingCompany: string | null; trackingNumbers: string[] }): s.Carrier | null {
+  const named = carrierFromCompany(f.trackingCompany);
+  if (named) return named;
+  if (!f.trackingNumbers.some((n) => n.trim())) return null;
+  return ctx.storeDefaults?.get(storeId)?.carrier ?? null;
+}
+
+/**
+ * Carrier account an AWB of `carrier` for this store is tracked on: the order's lane account
+ * when it is that carrier's, else the store's default account when it is, else the store's only
+ * account of that carrier. Null when none fits (no parcel is created).
+ */
+export function fulfillmentAccount(ctx: RoutingContext, storeId: string, laneAccountId: string | null, carrier: s.Carrier | null) {
+  if (!carrier) return null;
+  const forStore = ctx.accounts.filter((a) => a.carrier === carrier && a.storeIds.includes(storeId));
+  const lane = laneAccountId ? forStore.find((a) => a.id === laneAccountId) : undefined;
+  if (lane) return lane;
+  const def = ctx.storeDefaults?.get(storeId)?.carrierAccountId;
+  const viaDefault = def ? forStore.find((a) => a.id === def) : undefined;
+  if (viaDefault) return viaDefault;
+  return forStore.length === 1 ? forStore[0] : null;
 }
 
 export async function upsertOrder(
@@ -97,7 +138,10 @@ export async function upsertOrder(
   if (existing[0] && existing[0].sourceUpdatedAt > o.updatedAt) return { orderId: existing[0].id, skipped: true };
   if (existing[0] && existing[0].sourceHash === hash) return { orderId: existing[0].id, skipped: true };
 
-  const trackedCarrier = o.fulfillments.map((f) => carrierFromCompany(f.trackingCompany)).find(Boolean) ?? null;
+  const trackedCarrier =
+    o.fulfillments.map((f) => carrierFromCompany(f.trackingCompany)).find(Boolean) ??
+    o.fulfillments.map((f) => fulfillmentCarrier(ctx, o.storeId, f)).find(Boolean) ??
+    null;
   const lane = resolveLane(ctx, o.storeId, o.shippingCountry, trackedCarrier);
   const values = {
     storeId: o.storeId,
@@ -221,17 +265,52 @@ export async function upsertOrder(
       trackingCompany: f.trackingCompany,
       trackingNumbers: f.trackingNumbers,
       lineItems: f.lines,
+      displayStatus: f.displayStatus ?? null,
+      inTransitAt: f.inTransitAt ?? null,
+      deliveredAt: f.deliveredAt ?? null,
+      estimatedDeliveryAt: f.estimatedDeliveryAt ?? null,
     };
     await db.insert(s.shopifyFulfillments).values(fv).onConflictDoUpdate({ target: [s.shopifyFulfillments.storeId, s.shopifyFulfillments.shopifyFulfillmentId], set: fv });
     // Make sure carrier sync will track AWBs we learn about from Shopify (booked ≠ shipped).
-    const carrier = carrierFromCompany(f.trackingCompany);
-    const account = lane && carrier && ctx.accounts.find((a) => a.id === lane.carrierAccountId && a.carrier === carrier);
+    // A tracking company that names no known carrier falls back to the store's default carrier.
+    const carrier = fulfillmentCarrier(ctx, o.storeId, f);
+    const account = fulfillmentAccount(ctx, o.storeId, lane?.carrierAccountId ?? null, carrier);
     if (account) {
-      for (const awb of f.trackingNumbers) {
+      // Carriers without an API here (GeoHaul): progress comes from the fulfilment's Shopify status.
+      const statusEvents = SHOPIFY_STATUS_CARRIERS.includes(account.carrier) ? shopifyFulfillmentEvents({ ...f, observedAt: o.updatedAt }) : [];
+      for (const raw of f.trackingNumbers) {
+        const awb = raw.trim().toUpperCase();
+        if (!awb) continue;
         await db
           .insert(s.parcels)
-          .values({ carrierAccountId: account.id, carrier: account.carrier, awb: awb.trim().toUpperCase(), pieceId: "", source: "shopify_tracking", storeId: o.storeId, bookedAt: f.createdAt, destinationCountry: o.shippingCountry })
+          .values({ carrierAccountId: account.id, carrier: account.carrier, awb, pieceId: "", source: "shopify_tracking", storeId: o.storeId, bookedAt: f.createdAt, destinationCountry: o.shippingCountry })
           .onConflictDoNothing();
+        if (!statusEvents.length) continue;
+        const [parcel] = await db
+          .select({ id: s.parcels.id })
+          .from(s.parcels)
+          .where(and(eq(s.parcels.carrierAccountId, account.id), eq(s.parcels.awb, awb), eq(s.parcels.pieceId, "")));
+        if (!parcel) continue;
+        for (const e of statusEvents) {
+          // An admin's mapping for the code wins (Settings → Status mappings); else the built-in one.
+          const m = ctx.mappings?.find((x) => x.carrier === account.carrier && x.rawCode.trim().toUpperCase() === e.rawCode);
+          await db
+            .insert(s.carrierEvents)
+            .values({
+              parcelId: parcel.id,
+              carrierAccountId: account.id,
+              awb,
+              pieceId: "",
+              dedupeKey: shopifyEventDedupeKey(f.shopifyFulfillmentId, awb, e),
+              rawCode: e.rawCode,
+              rawDescription: e.rawDescription,
+              mappedStatus: m ? m.mappedStatus : e.mappedStatus,
+              mappingVerified: m ? m.verified : true,
+              occurredAt: e.occurredAt,
+              syncRunId: meta.syncRunId,
+            })
+            .onConflictDoNothing();
+        }
       }
     }
   }

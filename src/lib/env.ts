@@ -57,13 +57,6 @@ const schema = z.object({
   SMSA_KSA_API_KEY: z.string().optional(),
   SMSA_ENDPOINT_VERIFIED: bool,
 
-  ANTHROPIC_API_KEY: z.string().optional(),
-  ALEX_ENABLED: z
-    .string()
-    .optional()
-    .transform((v) => v !== "false"),
-  ALEX_MODEL: z.string().default("claude-sonnet-5-5"),
-
   // "Send to ALEX" — the owner's OpenClaw gateway hook (optional). Validated in detail by
   // openclawConfig(); a bad value shows as "ALEX settings are not valid" instead of
   // stopping the app. OPENCLAW_HOOK_TOKEN is sensitive and read only when notifying.
@@ -170,7 +163,6 @@ export function configuredSecrets(): Record<string, boolean> {
     "Shopify token encryption": !!(e.TOKEN_ENCRYPTION_KEY || e.SHOPIFY_CLIENT_SECRET),
     "SMSA KSA": !!(e.SMSA_KSA_BASE_URL && e.SMSA_KSA_API_KEY),
     GeoHaul: false,
-    Anthropic: !!process.env.ANTHROPIC_API_KEY,
     "ALEX (OpenClaw) hook": !!(process.env.OPENCLAW_HOOK_URL?.trim() && process.env.OPENCLAW_HOOK_TOKEN?.trim()),
   };
 }

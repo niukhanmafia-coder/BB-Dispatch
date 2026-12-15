@@ -1,60 +1,130 @@
-# Alex — operations assistant
+# ALEX (powered by OpenClaw)
 
-Alex is a chat assistant inside Dispatch Control (sidebar → Chats, or `/alex`), shown as
-**Ask Alex**. It is not **ALEX (OpenClaw)**, the owner's own OpenClaw agent that books AWBs
-with its own tools when the operations team presses "Send to ALEX" (docs/DEPLOY.md §5).
+**ALEX** is the owner's own OpenClaw agent. Dispatch Control hands it work (orders and task
+cards), the team chats with it on **Chat with ALEX**, and ALEX calls the app back with AWBs,
+results and files through the agent API. In code, the database, env and permissions this side
+is always called `openclaw`; in the UI it is "ALEX".
 
-## What it does
+The app itself never books or cancels AWBs, fulfils Shopify orders, changes stock, refunds or
+messages customers. ALEX does the work with **its own** carrier and Shopify tools, under its
+owner's rules. The app only records requests, results, files and chat messages.
 
-- **Reads** live dispatch data through tools: queue counts and items, orders and AWBs,
-  review cases, washers, weekly KPIs, team, pending decisions and source health.
-- **Proposes changes inside Dispatch**: assign owners, assign/resolve review cases,
-  place/confirm/release internal holds, update preorder ETAs, release preorders, decide
-  restock proposals, review evidence, decide SOP trials, retry a read-only source sync.
-  Each proposal appears as a card; nothing happens until the user who asked clicks
-  **Confirm**. It then runs through the same service as the screens, with that user's
-  role and store scope, and the audit log records it as "<name> via Alex". Proposals
-  expire after 30 minutes.
-- **Never**: books or cancels AWBs, fulfills Shopify orders, changes inventory, refunds,
-  messages customers or carriers, manages users or tokens, or records physical evidence.
+> The old in-app assistant **Ask Alex** (Anthropic API, `/alex`, briefs, SOP insights, memory)
+> has been removed. `ANTHROPIC_API_KEY`, `ALEX_MODEL`, `ALEX_ENABLED`, every other `ALEX_*`
+> variable and `TDAI_MEMORY_URL` / `TDAI_API_KEY` are no longer read: delete them from
+> Vercel. The old tables (`alex_*`, `sop_experiments`) stay in the database untouched.
 
-## Model and budget (Claude Sonnet only)
+Setup (gateway, hook token, agent token): [docs/DEPLOY.md §5](DEPLOY.md#5-connecting-alex-openclaw).
+ALEX's side of the API: [integrations/openclaw/bb-dispatch/SKILL.md](../integrations/openclaw/bb-dispatch/SKILL.md).
 
-- `ALEX_MODEL` must be a Claude Sonnet id; anything else is ignored and
-  `claude-sonnet-5-5` is used ($2 / $10 per million input / output tokens).
-- Every call's tokens and cost are stored in `alex_usage`. When a cap is reached, Alex
-  answers rule-based until the window resets:
-  `ALEX_MONTHLY_BUDGET_USD` (default 80), `ALEX_DAILY_BUDGET_USD` (8),
-  `ALEX_USER_DAILY_BUDGET_USD` (3). The default leaves $20 of a $100 account free for
-  briefs from other tools or the memory stack's own model calls.
-- Cost controls: prompt caching on the system prompt and tools, effort `medium`
-  (`ALEX_EFFORT`), `ALEX_MAX_TOKENS=4000`, at most `ALEX_MAX_TOOL_ROUNDS=6` tool rounds.
-- Spend and limits are on **Alex → Briefs, memory & usage**. Also set a monthly spend
-  limit in the Anthropic Console: it is the only cap that covers the key everywhere.
+## Who can do what
 
-## Memory
+| | Admin / Owner | Operations Specialist | Warehouse | Customer Service | Logistics |
+|---|:-:|:-:|:-:|:-:|:-:|
+| See task cards, ALEX's status on orders, download ALEX's files (`openclaw.view`) | ✓ | ✓ | ✓ | ✓ | |
+| Send orders to ALEX, create / send / cancel task cards, Chat with ALEX (`openclaw.send`) | ✓ | ✓ | | | |
 
-1. **Built in (always on).** Every chat is stored in Postgres. Before answering, Alex
-   searches the user's earlier chats and saved notes (full-text search) and reads the
-   latest notes. Users can say "remember that…" to save a note; Leads can save team
-   notes. Notes can be removed on the Briefs & memory page. Email addresses and
-   international phone numbers are masked before storage.
-2. **TencentDB Agent Memory (optional).** Set `TDAI_MEMORY_URL` (Memory Core, port 8420
-   behind HTTPS) and `TDAI_API_KEY`. Each finished turn is written to
-   `/v3/conversation/add` (session = conversation, user = internal user id), and Alex
-   recalls from `/v3/atomic/search` and `/v3/core/read`. Memory Core distils chats into
-   facts (L1), scenarios (L2) and a persona (L3) using its own model
-   (`MEMORY_LLM_*` in its `.env`).
+Logistics has no access to ALEX (owner's decision). Only the **ALEX agent (service account)**
+role holds `openclaw.report`; it cannot sign in and is used only through its agent token.
 
-### Hosting TencentDB Agent Memory
+## Three flows
 
-It is a Docker stack (Memory Core, Panel, Knowledge, Proxy) and cannot run on Vercel.
-Run it on a small VM (2 vCPU / 4 GB is enough to start) from
-`github.com/TencentCloud/tencentdb-agent-memory` → `deploy/global-images/start-all.sh`,
-put Memory Core behind HTTPS (e.g. Caddy), create a service and API key with its
-init-admin step, and set the two variables above in Vercel. Vercel functions have no
-fixed IP, so protect Memory Core with its API key and HTTPS, not an IP allowlist.
-To keep the whole system on Sonnet, set `MEMORY_LLM_PROTOCOL=anthropic`,
-`MEMORY_LLM_MODEL=claude-sonnet-5-5` in its `.env`; those calls are billed to that key
-but are not counted by Alex's budget, so lower `ALEX_MONTHLY_BUDGET_USD` accordingly.
-Alex calls Anthropic directly, so the Memory Proxy (port 8096) is not needed.
+### 1. Orders: "Send to ALEX"
+
+On the board (`/`), orders in **Ready to process** have **Send to ALEX** (also on the order
+page). The app saves a processing request and, when the hook is configured, POSTs one short
+message to ALEX's gateway (`name: "BB Dispatch: process orders"`, idempotency key
+`bbd-process-<requestId>`). The message carries store, order number, Shopify order ID, SKU ×
+qty still owed, the order link and the request ID; never customer data. The card moves to
+**Sent to ALEX** and, once the AWB shows up in Shopify or carrier data, to **AWB created**.
+
+ALEX reports per order: `POST process-requests/{id}/items/{orderId}/result` and can attach
+files with `POST process-requests/{id}/items/{orderId}/documents`.
+
+### 2. Task cards (e.g. "create AWB for FOCs")
+
+For work that is not a Shopify order, an Admin or Operations Specialist presses **New task
+card** on the board: store, type (`Create AWB for a free item (FOC)` or `Other task`), title
+(≤ 120), SKU lines (≤ 20, qty ≤ 999), an instruction for ALEX (≤ 2,000), an optional carrier
+hint (SMSA / GeoHaul) and the recipient (name, phone, address, city, country).
+
+- The recipient is stored only encrypted (AES-256-GCM, key `TOKEN_ENCRYPTION_KEY`, or derived
+  from `SHOPIFY_CLIENT_SECRET` when that is unset). Without either, a card with a recipient
+  cannot be saved.
+- **Send to ALEX** posts `name: "BB Dispatch: task"`, idempotency key `bbd-task-{id}` (a
+  re-send after a failure gets a new key). The message has the task code (`T-12`), store,
+  type, title, SKU lines, the team's instruction and the URLs to read the task and report
+  back. **No recipient details**: ALEX reads them with its token from `GET tasks/{id}`, and
+  every such read is audited.
+- ALEX reports `POST tasks/{id}/result` with
+  `{"status":"acknowledged"|"processed"|"failed","awb"?,"carrier"?:"smsa"|"geohaul","note"?}`
+  (`awb` / `carrier` only with `processed`; note ≤ 280 characters):
+  - `acknowledged` – stays in **Sent to ALEX**;
+  - `processed` with an AWB – **AWB created**. An SMSA AWB is added to tracking as an
+    order-less parcel, so the card then follows its scans (Picked up → In transit →
+    Delivered). GeoHaul AWBs are saved on the card but not tracked (no GeoHaul API); the team
+    marks those cards done;
+  - `processed` without an AWB – closed as done;
+  - `failed` – **Exception**, until the team sends it again.
+- ALEX uploads the label / invoice with `POST tasks/{id}/documents`.
+- The team can **Mark done** or **Cancel** a card; closed cards leave the board.
+
+### 3. Chat with ALEX (`/chat`)
+
+Each person has their own threads. Sending saves the message and, when the hook is
+configured, POSTs `name: "BB Dispatch: chat"`, idempotency key `bbd-chat-{messageId}`, with
+the thread code (`C-7F3A`), the sender's first name, the last 10 messages of the thread and
+the reply URL. At most 10 messages per person per minute; 4,000 characters per message.
+
+ALEX replies with `POST chat/{threadId}/messages` `{"text":"…"}`; the open page polls every
+few seconds. Replies are shown as plain text (never HTML or markdown). Without a hook,
+messages are saved and ALEX collects them from `GET chat/pending` (unanswered threads of the
+last 7 days).
+
+## Agent API endpoints for ALEX (process scope)
+
+All under `/api/agent/v1/`, `Authorization: Bearer bbd_…`, token with the **process** scope
+whose user has the role ALEX agent. Rate-limited per token (`AGENT_RATE_LIMIT_PER_MINUTE`),
+strict JSON bodies, audited. `GET /api/agent/v1/` lists every endpoint.
+
+| Method | Path | |
+|---|---|---|
+| GET | `process-requests?status=open\|all&store=&limit=` | Processing requests |
+| GET | `process-requests/{id}` | One request with its orders |
+| POST | `process-requests/{id}/items/{orderId}/result` | Result for one order (JSON, ≤ 4 KB) |
+| POST | `process-requests/{id}/items/{orderId}/documents?kind=&filename=` | File for one order |
+| GET | `tasks?status=open\|all&store=&limit=` | Task cards sent to ALEX, without recipients |
+| GET | `tasks/{id}` | One task card **with** its recipient (audited) |
+| POST | `tasks/{id}/result` | Result for a task card (JSON, ≤ 4 KB) |
+| POST | `tasks/{id}/documents?kind=&filename=` | File for a task card |
+| GET | `chat/pending?limit=` | Threads waiting for a reply, with their last 10 messages |
+| POST | `chat/{threadId}/messages` | Reply in a thread |
+
+**Files**: raw body (not JSON or multipart), `Content-Type` `application/pdf`, `image/png`
+or `image/jpeg`, matching the file's first bytes; `kind` = `awb_label`, `invoice` or `other`
+(default); ≤ 4 MB; ≤ 10 per task or order item; the same file again returns the same
+document (`"created": false`). The team downloads them from the task card or the order page
+(`GET /api/files/{id}`: signed in, `openclaw.view` and the file's store; always an
+attachment, never shown inline).
+
+The read endpoints (`summary`, `queue`, `skus`, `orders/{n}`, `cases`, `washers`, `weekly`,
+`awb/{awb}`) work with any token.
+
+## Privacy and retention
+
+- Hook messages never contain customer details. Task recipients are never logged, never in
+  audit values and never in exports.
+- 30 days after a task card closes (done / cancelled) or its tracked parcel is delivered,
+  the recipient is wiped (`pii_purged_at` is set) and its files are deleted. Files of an
+  order hand-off item are deleted 30 days after the item closes. Anything created before
+  the 60-day window is purged too. This runs in the nightly prune job (queued between 03:00
+and 04:00 Gulf time).
+- After that, uploads for that task or item are refused with `409`.
+
+## When the hook is not set or fails
+
+Without `OPENCLAW_HOOK_URL` / `OPENCLAW_HOOK_TOKEN`, everything is still saved and the UI
+says "ALEX is not connected yet"; ALEX can collect the work with its token. In demo mode
+nothing is sent unless `OPENCLAW_ALLOW_IN_DEMO=true`. A failed POST (busy, rate limit,
+gateway error) is retried by the worker (≤ 5 tries within 24 h), or with **Retry sending**.
+The error messages and fixes are listed in [docs/DEPLOY.md §5](DEPLOY.md#5-connecting-alex-openclaw).

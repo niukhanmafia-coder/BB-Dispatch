@@ -209,40 +209,6 @@ describe("one Shopify store, one store here (ME/KSA addresses from server env co
   });
 });
 
-describe("the scheduled ALEX brief after a store is added", () => {
-  it("people who are not given the new store still get their brief (overview, Alex, agent API)", async () => {
-    const { db, lead } = await withUk();
-    const { runJob } = await import("@/worker/jobs");
-    const r = (await runJob(db, { type: "brief", payload: { slot: "09:30" } })) as { briefId: string; briefs: { id: string; stores: string[] }[] };
-    // Every store first (Admin / Owner), then ME + KSA for the team that does not have UK yet.
-    expect(r.briefs.map((b) => b.stores)).toEqual([["me", "ksa", "uk"], ["me", "ksa"]]);
-    const { overview, latestVisibleBrief } = await import("@/services/queries");
-    const ops = await actorFor(db, "ops@demo.local");
-    expect(ops.storeIds.sort()).toEqual(["ksa", "me"]);
-    const seen = await overview(db, ops, "all", ANCHOR);
-    expect(seen.brief?.id).toBe(r.briefs[1].id);
-    const { recentBriefs } = await import("@/alex/alex");
-    const mine = await recentBriefs(db, ops);
-    expect(mine[0].id).toBe(r.briefs[1].id);
-    expect(mine.some((b) => b.id === r.briefId)).toBe(false); // the every-store brief stays hidden from them
-    // The ALEX agent token (ME + KSA) reads it too.
-    const { handle } = await import("@/agent/api");
-    const agent = await actorFor(db, "alex.openclaw@demo.local");
-    const latest = (await handle(db, agent, ["brief", "latest"], new URLSearchParams(), { scopes: ["read"] })) as { stores?: string[] };
-    expect(latest.stores).toEqual(["me", "ksa"]);
-    // The Admin / Owner sees the brief for every store (the widest of the slot).
-    expect((await overview(db, lead, "all", ANCHOR)).brief?.id).toBe(r.briefId);
-    const rows = await db.select().from(s.alexBriefs);
-    expect(latestVisibleBrief([...rows].reverse(), ["me", "ksa", "uk"])?.scopeStores).toEqual(["me", "ksa", "uk"]);
-  });
-
-  it("with only ME and KSA, one brief per slot (as before)", async () => {
-    const db = await demoDb();
-    const { briefStoreScopes } = await import("@/services/stores");
-    expect(await briefStoreScopes(db)).toEqual([["me", "ksa"]]);
-  });
-});
-
 describe("an explicit store filter is never widened", () => {
   it("a KSA-only caller asking for an ME order number finds nothing (agent API and ALEX get_order)", async () => {
     const db = await demoDb();
@@ -255,7 +221,7 @@ describe("an explicit store filter is never widened", () => {
     expect(await asked("ksa")).toMatchObject({ found: true, store: "KSA" });
     expect(await asked(null)).toMatchObject({ found: true, store: "KSA" });
     expect((await asked("me")).found).toBe(false);
-    const T = await import("@/alex/tools");
+    const T = await import("@/agent/tools");
     expect((await T.toolGetOrder(db, ksaOnly, { orderNumber: n, store: "me" }, ANCHOR)).found).toBe(false);
     const { parseStoreFilter, storeScope } = await import("@/services/queries");
     expect(storeScope(ksaOnly, parseStoreFilter("me"))).toEqual(["__none__"]);

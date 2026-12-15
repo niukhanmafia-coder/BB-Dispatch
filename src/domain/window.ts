@@ -1,6 +1,6 @@
 /**
  * The operations window (owner's rule): Dispatch shows, counts, imports and tracks only
- * orders PLACED in the last OPS_WINDOW_DAYS days (default 90). Older orders stay in the
+ * orders PLACED in the last OPS_WINDOW_DAYS days (default 60, at most 90). Older orders stay in the
  * database untouched (nothing is deleted) but are hidden from every operations screen,
  * export, ALEX tool and agent endpoint, are not imported by the Shopify sync, are not
  * tracked with the carriers and cannot be changed.
@@ -9,9 +9,9 @@
  * 00:00 UAE time (Asia/Dubai, no daylight saving) on the day OPS_WINDOW_DAYS − 1 days before
  * today. So:
  *  - an order older than OPS_WINDOW_DAYS days is never shown (the oldest order inside is
- *    OPS_WINDOW_DAYS − 1 days plus the part of today that has passed, i.e. under 90 days);
- *  - an order placed 89 days ago or less is always shown; one placed between 89 and 90 days
- *    ago is hidden from 00:00 UAE on the day its 90th day begins;
+ *    OPS_WINDOW_DAYS − 1 days plus the part of today that has passed, i.e. under N days);
+ *  - with N = 60: an order placed 59 days ago or less is always shown; one placed between 59
+ *    and 60 days ago is hidden from 00:00 UAE on the day its 60th day begins;
  *  - the start stays the same for the whole operations day, so the sidebar badges, the home
  *    cards and the pages of one request always agree;
  *  - it is a fixed UTC instant that can go straight into a Shopify search string.
@@ -20,15 +20,16 @@
  */
 import { addDays, localDate, OPS_TZ, zonedToUtc } from "./time";
 
-/** The owner's rule: 90 days. */
-export const OPS_WINDOW_DAYS = 90;
+/** The owner's rule (docs/PIVOT.md): the board, funnel and POD cover the last 60 days. */
+export const OPS_WINDOW_DAYS = 60;
 const MIN_DAYS = 30;
-/** Never more than the owner's 90 days: a larger setting must not show older orders. */
-const MAX_DAYS = OPS_WINDOW_DAYS;
+/** Never more than 90 days, whatever the setting says: a larger setting must not show older orders. */
+export const OPS_WINDOW_MAX_DAYS = 90;
+const MAX_DAYS = OPS_WINDOW_MAX_DAYS;
 
 /**
- * Days in the window: OPS_WINDOW_DAYS from the environment when set (clamped 30–90: it can
- * narrow the owner's 90 days, never widen them; a bad value never stops the app), else 90.
+ * Days in the window: OPS_WINDOW_DAYS from the environment when set (clamped 30–90; a bad value
+ * never stops the app), else 60.
  * Read on every call so a redeploy or a test applies it.
  */
 export function opsWindowDays(): number {
@@ -53,12 +54,12 @@ export function inOpsWindow(placedAt: Date, now: Date): boolean {
   return placedAt.getTime() >= opsWindowStart(now).getTime();
 }
 
-/** "last 90 days" */
+/** "last 60 days" */
 export function opsWindowText(): string {
   return `last ${opsWindowDays()} days`;
 }
 
-/** Plain line for the home page and Sources: "Showing orders from the last 90 days." */
+/** Plain line for the home page and Sources: "Showing orders from the last 60 days." */
 export function opsWindowNote(): string {
   return `Showing orders from the ${opsWindowText()}.`;
 }

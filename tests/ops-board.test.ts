@@ -127,11 +127,11 @@ describe("orders board", () => {
     for (let i = 1; i < p1.rows.length; i++) expect(p1.rows[i - 1].orderedAt >= p1.rows[i].orderedAt).toBe(true); // newest first
   });
 
-  it("open orders are counted from the whole 90-day window; the date range only limits delivered and cancelled", async () => {
+  it("open orders are counted from the whole 60-day window; the date range only limits delivered and cancelled", async () => {
     const lead = await actorFor(db, "lead@demo.local");
     const b = await orderBoard(db, lead, {}, ANCHOR);
     expect(b.range).toEqual({ from: "2026-11-10", to: "2026-12-09", clamped: false });
-    expect(b.window).toEqual({ days: 90, startDate: "2026-09-11" });
+    expect(b.window).toEqual({ days: 60, startDate: "2026-10-11" });
     const fromUtc = new Date("2026-11-09T20:00:00Z"); // 10 Nov 00:00 GST
     const open = await orderBoard(db, lead, { stage: "open", pageSize: 100 }, ANCHOR);
     const openRows = await allRows("lead@demo.local", { stage: "open" });

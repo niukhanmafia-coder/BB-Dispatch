@@ -28,7 +28,7 @@ import { log } from "@/lib/log";
 import { audit } from "./audit";
 import { requireCan, requireStore, ValidationError, type Actor } from "./actor";
 import { boardSelection, deriveOrders, isStaleOpenItem, OPENCLAW_ITEM_EXPIRE_HOURS, type BoardFilters, type DerivedOrder } from "./board";
-import { appBaseUrl, openclawConfig, type OpenClawMode } from "./openclaw-config";
+import { appBaseUrl, openclawConfig, type OpenClawConfig, type OpenClawMode } from "./openclaw-config";
 
 export { openclawConfig, appBaseUrl, OPENCLAW_ITEM_EXPIRE_HOURS };
 export type { OpenClawMode };
@@ -51,6 +51,19 @@ export function cleanText(v: unknown): string {
   return String(v ?? "")
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .replace(/\s{2,}/g, " ")
+    .trim();
+}
+/**
+ * Like cleanText but keeps line breaks (at most one blank line in a row) for longer texts
+ * (task instructions, chat). Other control characters and bidi overrides are removed.
+ */
+export function cleanMultiline(v: unknown): string {
+  return String(v ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, " ")
+    .replace(/[ ]{2,}/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 const hhmm = (d: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: OPS_TZ, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(d);
@@ -364,6 +377,58 @@ async function readCapped(res: Response, max = 4096): Promise<string> {
   }
 }
 
+/** Retry policy shared by every hook sender (requests, task cards, chat messages). */
+export const OPENCLAW_RETRY = { maxAttempts: RETRY_MAX_ATTEMPTS, minGapMs: RETRY_MIN_GAP_MS, lockMs: SENDING_LOCK_MS } as const;
+
+/** What is stored when the hook is not configured (demo, not connected, invalid settings). */
+export function unsentOutcome(cfg: OpenClawConfig): NotifyOutcome {
+  const status: s.OpenClawNotifyStatus = cfg.mode === "demo" ? "demo" : cfg.mode === "not_configured" ? "not_configured" : "failed";
+  const error = cfg.mode === "invalid" ? `ALEX settings are not valid: ${cfg.reason ?? "check OPENCLAW_* settings"}`.slice(0, 200) : null;
+  return { status, httpStatus: null, error, retryable: false, runId: null };
+}
+
+/**
+ * The one guarded POST to the configured OpenClaw hook, used for order requests, task cards
+ * and chat messages: bearer token read here only, `redirect: "manual"`, 20 s timeout, no
+ * retry inside the call, only a 200 body read (≤ 4 KB) and never echoed or logged.
+ * The caller claims the row first (compare-and-set) and stores the outcome.
+ */
+export async function postOpenClawHook(cfg: OpenClawConfig, p: { message: string; name: string; idempotencyKey: string }, fetchImpl?: typeof fetch): Promise<NotifyOutcome> {
+  if (cfg.mode !== "configured" || !cfg.url) return unsentOutcome(cfg);
+  const body = JSON.stringify({
+    message: p.message,
+    name: p.name,
+    ...(cfg.agentId ? { agentId: cfg.agentId } : {}),
+    deliver: cfg.deliver,
+    wakeMode: "now",
+    timeoutSeconds: cfg.timeoutSeconds,
+    idempotencyKey: p.idempotencyKey,
+  });
+  const doFetch = fetchImpl ?? fetch;
+  try {
+    const token = process.env.OPENCLAW_HOOK_TOKEN?.trim() ?? "";
+    const res = await doFetch(cfg.url.toString(), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "idempotency-key": p.idempotencyKey,
+        "user-agent": "bb-dispatch/1 (+openclaw-hook)",
+      },
+      body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(OPENCLAW_NOTIFY_TIMEOUT_MS),
+      cache: "no-store",
+    });
+    // Only a 200 body is read (≤ 4 KB) to find ok/runId; error bodies are discarded unread.
+    const text = res.status === 200 ? await readCapped(res) : "";
+    if (res.status !== 200) await res.body?.cancel().catch(() => {});
+    return mapOpenClawResponse(res.status === 0 ? 302 : res.status, text, res.headers.get("retry-after"));
+  } catch {
+    return { status: "failed", httpStatus: null, error: UNREACHABLE, retryable: true, runId: null };
+  }
+}
+
 /** Plain-text message for ALEX, exact template (§C.3). ≤ 8,000 chars, no customer data. */
 export function buildOpenClawMessage(req: { id: string; requestedByName: string; createdAt: Date }, items: { storeId: string; orderNumber: string; shopifyOrderId: string; pendingSummary: string; orderId: string }[], baseUrl: string): string {
   const base = baseUrl.replace(/\/+$/, "");
@@ -438,38 +503,7 @@ export async function notifyOpenClaw(db: DB, requestId: string, opts: { now?: Da
     out = { status: "failed", httpStatus: null, error: `Nothing left to send – every order in this request is closed or older than ${opsWindowDays()} days`, retryable: false, runId: null };
   } else {
     const message = buildOpenClawMessage(req, items.map(({ i, shopifyOrderId }) => ({ storeId: i.storeId, orderNumber: i.orderNumber, shopifyOrderId, pendingSummary: i.pendingSummary, orderId: i.orderId })), appBaseUrl());
-    const body = JSON.stringify({
-      message,
-      name: "BB Dispatch: process orders",
-      ...(cfg.agentId ? { agentId: cfg.agentId } : {}),
-      deliver: cfg.deliver,
-      wakeMode: "now",
-      timeoutSeconds: cfg.timeoutSeconds,
-      idempotencyKey: req.idempotencyKey,
-    });
-    const doFetch = opts.fetchImpl ?? fetch;
-    try {
-      const token = process.env.OPENCLAW_HOOK_TOKEN?.trim() ?? "";
-      const res = await doFetch(cfg.url.toString(), {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-          "idempotency-key": req.idempotencyKey,
-          "user-agent": "bb-dispatch/1 (+openclaw-hook)",
-        },
-        body,
-        redirect: "manual",
-        signal: AbortSignal.timeout(OPENCLAW_NOTIFY_TIMEOUT_MS),
-        cache: "no-store",
-      });
-      // Only a 200 body is read (≤ 4 KB) to find ok/runId; error bodies are discarded unread.
-      const text = res.status === 200 ? await readCapped(res) : "";
-      if (res.status !== 200) await res.body?.cancel().catch(() => {});
-      out = mapOpenClawResponse(res.status === 0 ? 302 : res.status, text, res.headers.get("retry-after"));
-    } catch {
-      out = { status: "failed", httpStatus: null, error: UNREACHABLE, retryable: true, runId: null };
-    }
+    out = await postOpenClawHook(cfg, { message, name: "BB Dispatch: process orders", idempotencyKey: req.idempotencyKey }, opts.fetchImpl);
   }
   await db
     .update(s.openclawRequests)

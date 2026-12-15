@@ -22,8 +22,7 @@ import { bootstrapConfig } from "./bootstrap";
 import { importLedger, importManifest } from "./imports";
 import { addAwbsToTracking, createStockNotice, decideRestockProposal, generateRestockProposals, placeHold, recordPacking, releasePreorder, updatePreorderEta } from "./actions";
 import { audit } from "./audit";
-import { SYSTEM_ACTOR, type Actor } from "./actor";
-import { generateBrief, sopInsights } from "@/alex/alex";
+import type { Actor } from "./actor";
 import { pushTrackingUpdate } from "./tracking";
 import { AWB_RE } from "@/domain/tracking-plan";
 
@@ -259,9 +258,5 @@ export async function loadDemo(db: DB, opts: { anchor?: Date; password: string; 
     }
   }
   log(`Reconciled: ${summary.obligations} items, ${summary.parcels} parcels, ${summary.casesDetected} open conditions`);
-  const brief = await generateBrief(db, SYSTEM_ACTOR, { slot: "adhoc", store: "all" });
-  log(`Brief generated (${brief.mode})`);
-  const sop = await sopInsights(db, { minCases: 2 });
-  log(`SOP insights: ${sop.length} proposal(s) for Lead review`);
   return { anchor: data.anchor, users, data };
 }

@@ -1,5 +1,5 @@
 /**
- * Workflows, sync resilience, imports, RBAC, Alex without AI and the agent API.
+ * Workflows, sync resilience, imports, RBAC, the agent read tools and the agent API.
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import { and, count, eq, sql } from "drizzle-orm";
@@ -15,8 +15,7 @@ import { importManifest, importShopifyOrdersCsv, manifestRowsFromCsv } from "@/s
 import * as A from "@/services/actions";
 import { ForbiddenError } from "@/auth/rbac";
 import { ValidationError } from "@/services/actor";
-import { askAlex, generateBrief } from "@/alex/alex";
-import * as T from "@/alex/tools";
+import * as T from "@/agent/tools";
 import { authenticate, handle, AgentError } from "@/agent/api";
 import { reconcile } from "@/reconcile/engine";
 
@@ -119,7 +118,7 @@ describe("imports", () => {
     await importManifest(db, lead, { filename: "m.csv", rows: parsed.rows, parseErrors: parsed.errors });
     expect(await countOf(s.allocations)).toBe(allocs);
   });
-  it("Shopify Orders CSV import states its limits, never overwrites API-synced orders and skips orders older than 90 days", async () => {
+  it("Shopify Orders CSV import states its limits, never overwrites API-synced orders and skips orders older than the 60-day window", async () => {
     const lead = await actorFor(db, "lead@demo.local");
     const meOrder = await order(db, "me", "#1008");
     const id = meOrder.shopifyOrderId.split("/").pop();
@@ -133,8 +132,8 @@ describe("imports", () => {
     expect(r.limitsNote).toBeTruthy();
     expect(r.rowsAccepted).toBe(1);
     expect(r.errors.some((e) => /already synced/.test(e.message))).toBe(true);
-    // Placed before the 90-day window (window starts 10 Sep 2026 for the 9 Dec anchor): skipped, not imported.
-    expect(r.errors).toContainEqual(expect.objectContaining({ message: "#0901: placed more than 90 days ago — skipped" }));
+    // Placed before the 60-day window (window starts 11 Oct 2026 for the 9 Dec anchor): skipped, not imported.
+    expect(r.errors).toContainEqual(expect.objectContaining({ message: "#0901: placed more than 60 days ago — skipped" }));
     expect((await db.select().from(s.orders).where(and(eq(s.orders.storeId, "me"), eq(s.orders.orderNumber, "#0901")))).length).toBe(0);
     expect((await order(db, "me", "#0902")).importedVia).toBe("csv_import");
     const again = await order(db, "me", "#1008");
@@ -213,15 +212,7 @@ describe("workflows", () => {
   });
 });
 
-describe("Alex works read-only, without AI, with resolvable links and minimal data", () => {
-  it("answers deterministically when no API key is configured", async () => {
-    const lead = await actorFor(db, "lead@demo.local");
-    const r = await askAlex(db, lead, "what is overdue?", { store: "all" });
-    expect(r.answer.length).toBeGreaterThan(20);
-    const b = await generateBrief(db, lead, { slot: "adhoc", store: "all" });
-    expect(b.mode).toBe("deterministic");
-    expect(b.summary).toMatch(/\/queue|\/orders\//);
-  });
+describe("the agent read tools are read-only, with resolvable links and minimal data", () => {
   it("every link in tool output resolves to a real record in the user's stores", async () => {
     const wh = await actorFor(db, "warehouse.me@demo.local");
     const out = await T.toolListQueue(db, wh, { bucket: "open", store: "all", limit: 50 });
@@ -263,15 +254,18 @@ describe("agent API", () => {
 describe("worker", () => {
   it("schedules each slot once (dedupe), runs jobs and retries failures with backoff", async () => {
     const { schedule, workOnce, enqueue } = await import("@/worker/jobs");
-    const at = new Date("2026-12-09T05:40:00Z"); // 09:40 GST Wednesday → morning brief window
-    expect(await schedule(db, at, 30)).toEqual(["sync_all", "brief 09:30"]);
+    const at = new Date("2026-12-09T05:40:00Z"); // 09:40 GST Wednesday (the old morning brief slot)
+    expect(await schedule(db, at, 30)).toEqual(["sync_all"]);
     expect(await schedule(db, new Date(at.getTime() + 60000), 30)).toEqual([]);
     await enqueue(db, "bogus" as never, {}, { maxAttempts: 1 });
+    // A job of the removed assistant still queued in a database is closed without doing anything.
+    await enqueue(db, "brief" as never, { slot: "09:30" }, { dedupeKey: "brief:legacy" });
+    const briefsBefore = (await db.select().from(s.alexBriefs)).length;
     while (await workOnce(db, "test-worker")) {}
     const jobs = await db.select().from(s.jobs);
     expect(jobs.filter((j) => j.type !== "bogus").every((j) => j.status === "done")).toBe(true);
     expect(jobs.find((j) => j.type === "bogus")?.status).toBe("failed");
-    const briefs = await db.select().from(s.alexBriefs).where(eq(s.alexBriefs.runSlot, "09:30"));
-    expect(briefs.length).toBe(1);
+    expect(jobs.find((j) => j.type === "brief")?.status).toBe("done");
+    expect((await db.select().from(s.alexBriefs)).length).toBe(briefsBefore);
   });
 });

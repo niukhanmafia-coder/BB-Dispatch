@@ -13,17 +13,11 @@ import { requireActor, toActor } from "@/auth/actor";
 import { can, ForbiddenError } from "@/auth/rbac";
 import { requireCan, ValidationError } from "@/services/actor";
 import * as A from "@/services/actions";
-import { importLedger, importManifest, importShopifyOrdersCsv, manifestRowsFromCsv } from "@/services/imports";
 import { continueLabel, describeOutcome, retrySource } from "@/services/sync";
 import { checkLiveCredentials, type LiveCheckReport } from "@/services/credential-check";
 import { addStore, updateStore } from "@/services/stores";
 import { disconnectShopifyStore } from "@/services/shopify-connect";
-import { after } from "next/server";
-import { chatWithAlex, deleteConversation, generateBrief, type ChatReply } from "@/alex/alex";
-import { cancelAction, executeAction } from "@/alex/actions";
-import { forgetNote } from "@/alex/memory";
 import { log } from "@/lib/log";
-import { exportOrdersCsv, ordersCsvParams } from "@/exports/orders-export";
 import type { ActionResult } from "@/components/action-form";
 import { cancelOpenClawItem, previewOpenClaw, retryOpenClawNotify, sendOrdersToOpenClaw, type OpenClawPreview } from "@/services/openclaw";
 import type { BoardFilters } from "@/services/board";
@@ -31,7 +25,6 @@ import { parseStoreFilter } from "@/services/queries";
 import { previewTrackingUpdate, pushTrackingUpdate, retryTrackingUpdate, type TrackingPreview } from "@/services/tracking";
 
 const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
-const num = (fd: FormData, k: string) => Number(fd.get(k));
 
 async function run(fn: () => Promise<string | void>, paths: string[] = ["/"]): Promise<ActionResult> {
   try {
@@ -74,223 +67,8 @@ export async function setStoreAction(fd: FormData) {
   revalidatePath("/", "layout");
 }
 
-// ---------------------------------------------------------------- ownership & cases
+// ---------------------------------------------------------------- sync
 
-export async function assignAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    const ids = fd.getAll("obligationId").map(String).filter(Boolean);
-    const owner = str(fd, "ownerUserId");
-    const due = str(fd, "nextActionDueAt");
-    await A.assignObligations(getDb(), actor, { obligationIds: ids, ownerUserId: owner || null, nextAction: fd.has("nextAction") ? str(fd, "nextAction") : undefined, nextActionDueAt: due ? new Date(due) : undefined });
-    return `Updated ${ids.length} item(s)`;
-  });
-}
-
-export async function assignCaseAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.assignCase(getDb(), actor, { caseId: str(fd, "caseId"), ownerUserId: str(fd, "ownerUserId") || null, nextAction: str(fd, "nextAction") || undefined });
-  });
-}
-
-export async function resolveCaseAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.resolveCase(getDb(), actor, { caseId: str(fd, "caseId"), resolution: str(fd, "resolution"), dismiss: str(fd, "dismiss") === "1" });
-    return "Case closed";
-  });
-}
-
-// ---------------------------------------------------------------- evidence
-
-export async function recordPackingAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.recordPacking(getDb(), actor, { obligationId: str(fd, "obligationId"), carrierAccountId: str(fd, "carrierAccountId"), awb: str(fd, "awb"), pieceId: str(fd, "pieceId"), qty: num(fd, "qty"), note: str(fd, "note") });
-    return "Packing recorded";
-  });
-}
-
-export async function voidAllocationAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.voidAllocation(getDb(), actor, { allocationId: str(fd, "allocationId"), reason: str(fd, "reason") });
-  });
-}
-
-export async function handoverProofAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.submitHandoverProof(getDb(), actor, { parcelId: str(fd, "parcelId"), handoverAt: new Date(str(fd, "handoverAt")), summary: str(fd, "summary"), externalUrl: str(fd, "externalUrl") || undefined });
-    return "Submitted for review by the Operations Specialist or Admin / Owner";
-  });
-}
-
-export async function closureAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.submitClosure(getDb(), actor, { obligationId: str(fd, "obligationId"), units: num(fd, "units"), kind: str(fd, "kind") === "cancellation_confirmation" ? "cancellation_confirmation" : "refund_confirmation", summary: str(fd, "summary"), externalUrl: str(fd, "externalUrl") || undefined });
-    return "Submitted for review by the Operations Specialist or Admin / Owner";
-  });
-}
-
-export async function reviewEvidenceAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.reviewEvidence(getDb(), actor, { evidenceId: str(fd, "evidenceId"), decision: str(fd, "decision") === "accepted" ? "accepted" : "rejected", note: str(fd, "note") });
-  });
-}
-
-// ---------------------------------------------------------------- holds, stock, preorders
-
-export async function placeHoldAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.placeHold(getDb(), actor, { obligationId: str(fd, "obligationId") || undefined, orderId: str(fd, "orderId") || undefined, reasonCode: str(fd, "reasonCode"), reason: str(fd, "reason") });
-    return "Hold placed";
-  });
-}
-export async function confirmHoldAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.confirmHold(getDb(), actor, { holdId: str(fd, "holdId") });
-    return "Hold confirmed";
-  });
-}
-export async function releaseHoldAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.releaseHold(getDb(), actor, { holdId: str(fd, "holdId"), note: str(fd, "note") });
-    return "Hold released";
-  });
-}
-
-export async function stockNoticeAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    const kind = str(fd, "kind") === "restock" ? "restock" : "out_of_stock";
-    await A.createStockNotice(getDb(), actor, { sku: str(fd, "sku"), warehouseId: str(fd, "warehouseId"), kind, qty: kind === "restock" ? num(fd, "qty") : 0, notes: str(fd, "notes") });
-    return "Stock notice recorded";
-  });
-}
-export async function closeNoticeAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.closeStockNotice(getDb(), actor, { noticeId: str(fd, "noticeId") });
-  });
-}
-export async function proposeRestockAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    const p = await A.generateRestockProposals(getDb(), actor, { noticeId: str(fd, "noticeId") });
-    return `${p.filter((x) => x.outcome === "propose_release").length} proposed, ${p.filter((x) => x.outcome === "skip").length} skipped`;
-  });
-}
-export async function decideRestockAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.decideRestockProposal(getDb(), actor, { proposalId: str(fd, "proposalId"), decision: str(fd, "decision") === "approved" ? "approved" : "rejected" });
-  });
-}
-
-export async function preorderEtaAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    const review = str(fd, "nextReviewAt");
-    await A.updatePreorderEta(getDb(), actor, { obligationId: str(fd, "obligationId"), currentPromisedDate: str(fd, "currentPromisedDate") || null, reason: str(fd, "reason"), nextReviewAt: review ? new Date(review) : undefined });
-    return "ETA updated";
-  });
-}
-export async function releasePreorderAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.releasePreorder(getDb(), actor, { obligationId: str(fd, "obligationId") });
-    return "Released to the dispatch queue";
-  });
-}
-
-// ---------------------------------------------------------------- splits & parcels
-
-export async function recordSplitAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    const shipNow = fd
-      .getAll("componentSku")
-      .map(String)
-      .map((sku) => ({ componentSku: sku, qty: Number(fd.get(`qty:${sku}`) ?? 0) }));
-    const r = await A.recordSplit(getDb(), actor, { lineId: str(fd, "lineId"), shipNow, reason: str(fd, "reason"), shipNowAwb: str(fd, "shipNowAwb") || null });
-    return r.plan.needsApproval ? "Split recorded — awaiting Admin / Owner approval" : `Split recorded. ${r.plan.shopifyInstruction}`;
-  });
-}
-export async function approveSplitAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.approveSplit(getDb(), actor, { splitId: str(fd, "splitId") });
-    return "Split approved";
-  });
-}
-export async function voidSplitAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.voidSplit(getDb(), actor, { splitId: str(fd, "splitId"), reason: str(fd, "reason") });
-    return "Split voided";
-  });
-}
-export async function manualMatchAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.manualMatchParcel(getDb(), actor, { parcelId: str(fd, "parcelId"), orderId: str(fd, "orderId") || null, referenceOnly: str(fd, "referenceOnly") === "1", reason: str(fd, "reason") });
-    return "Parcel matched";
-  });
-}
-export async function trackAwbsAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    const n = await A.addAwbsToTracking(getDb(), actor, { carrierAccountId: str(fd, "carrierAccountId"), awbs: str(fd, "awbs").split(/[\s,;]+/) });
-    return `${n} AWB(s) added — they are fetched on the next carrier sync`;
-  });
-}
-
-// ---------------------------------------------------------------- imports & sync
-
-async function fileText(fd: FormData, key: string) {
-  const f = fd.get(key);
-  if (!(f instanceof File) || f.size === 0) throw new ValidationError("Choose a CSV file");
-  if (f.size > 10 * 1024 * 1024) throw new ValidationError("File too large (max 10 MB)");
-  if (!/\.csv$/i.test(f.name)) throw new ValidationError("Upload a .csv file");
-  return { name: f.name.slice(0, 200), text: await f.text() };
-}
-
-export async function importManifestAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    const f = await fileText(fd, "file");
-    const parsed = manifestRowsFromCsv(f.text);
-    const r = await importManifest(getDb(), actor, { filename: f.name, rows: parsed.rows, parseErrors: parsed.errors });
-    const { reconcile } = await import("@/reconcile/engine");
-    await reconcile(getDb());
-    return `Manifest ${r.status}: ${r.rowsAccepted} accepted, ${r.rowsRejected} rejected${r.errors[0] ? ` (first error row ${r.errors[0].row}: ${r.errors[0].message})` : ""}`;
-  });
-}
-export async function importLedgerAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    const f = await fileText(fd, "file");
-    const r = await importLedger(getDb(), actor, { filename: f.name, csv: f.text });
-    return `Ledger ${r.status}: ${r.rowsAccepted} matched, ${r.rowsRejected} not matched (reference only)`;
-  });
-}
-export async function importOrdersCsvAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    const f = await fileText(fd, "file");
-    const r = await importShopifyOrdersCsv(getDb(), actor, { storeId: str(fd, "storeId"), filename: f.name, csv: f.text });
-    const { reconcile } = await import("@/reconcile/engine");
-    await reconcile(getDb());
-    return `Orders CSV ${r.status}: ${r.rowsAccepted} order(s) imported, ${r.rowsRejected} skipped/rejected. ${r.limitsNote ?? ""}`;
-  });
-}
 export async function retrySourceAction(_: ActionResult, fd: FormData) {
   return run(async () => {
     const { actor } = await requireActor();
@@ -309,7 +87,7 @@ export type LiveCheckActionResult = { ok: boolean; message?: string; report?: Li
 /**
  * Admin only: read-only calls with the server's saved Shopify/SMSA credentials, even in
  * demo mode. Nothing is changed in Shopify or SMSA; the run is audited without secrets.
- * Not exposed to Alex.
+ * Not exposed to the agent API.
  */
 export async function liveCredentialCheckAction(_: LiveCheckActionResult, _fd: FormData): Promise<LiveCheckActionResult> {
   try {
@@ -335,19 +113,6 @@ export async function statusMappingAction(_: ActionResult, fd: FormData) {
     return "Mapping saved and events re-mapped";
   });
 }
-export async function calendarAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    let config;
-    try {
-      config = JSON.parse(str(fd, "config"));
-    } catch {
-      throw new ValidationError("Calendar config must be valid JSON");
-    }
-    const r = await A.addCalendarVersion(getDb(), actor, { carrierAccountId: str(fd, "carrierAccountId"), warehouseId: str(fd, "warehouseId"), laneId: str(fd, "laneId") || null, effectiveFrom: str(fd, "effectiveFrom"), config, verified: str(fd, "verified") === "1", notes: str(fd, "notes") });
-    return `Calendar version ${r.version} saved`;
-  });
-}
 export async function bundleAction(_: ActionResult, fd: FormData) {
   return run(async () => {
     const { actor } = await requireActor();
@@ -364,6 +129,8 @@ export async function bundleAction(_: ActionResult, fd: FormData) {
   });
 }
 // ---------------------------------------------------------------- stores & "Connect store" (Admin / Owner only)
+
+const SETTINGS_PATHS = ["/settings", "/"];
 
 export async function addStoreAction(_: ActionResult, fd: FormData) {
   return run(async () => {
@@ -383,7 +150,7 @@ export async function addStoreAction(_: ActionResult, fd: FormData) {
       referencePrefix: str(fd, "referencePrefix"),
     });
     return [`Store ${r.storeId.toUpperCase()} added. Press Connect store next to it to approve the app on Shopify.`, ...r.warnings].join(" ");
-  }, ["/sources", "/admin", "/"]);
+  }, SETTINGS_PATHS);
 }
 
 export async function updateStoreAction(_: ActionResult, fd: FormData) {
@@ -392,7 +159,7 @@ export async function updateStoreAction(_: ActionResult, fd: FormData) {
     requireCan(actor, "stores.manage");
     await updateStore(getDb(), actor, { id: str(fd, "id"), name: str(fd, "name"), shopDomain: str(fd, "shopDomain"), orderPrefix: fd.has("orderPrefix") ? str(fd, "orderPrefix") : undefined, countryLabel: str(fd, "countryLabel"), timezone: str(fd, "timezone") });
     return "Store saved";
-  }, ["/sources", "/admin", "/"]);
+  }, SETTINGS_PATHS);
 }
 
 export async function disconnectShopifyStoreAction(_: ActionResult, fd: FormData) {
@@ -405,7 +172,7 @@ export async function disconnectShopifyStoreAction(_: ActionResult, fd: FormData
       r.sourceDisabled ? "The app no longer reads this store's orders." : "The app still reads this store's orders with the access token set on the server (SHOPIFY_ME_ACCESS_TOKEN / SHOPIFY_KSA_ACCESS_TOKEN).",
       "To remove the app completely, uninstall it in that store's Shopify admin (Settings → Apps).",
     ].join(" ");
-  }, ["/sources"]);
+  }, SETTINGS_PATHS);
 }
 
 export async function createUserAction(_: ActionResult, fd: FormData) {
@@ -436,111 +203,9 @@ export async function revokeTokenAction(_: ActionResult, fd: FormData) {
     return "Token revoked";
   });
 }
-export async function sopDecisionAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    await A.decideSopExperiment(getDb(), actor, { experimentId: str(fd, "experimentId"), decision: str(fd, "decision") === "approved" ? "approved" : "rejected" });
-  });
-}
-
-// ---------------------------------------------------------------- exports
-
-export type OrdersCsvResult = { ok: true; filename: string; csv: string } | { ok: false; message: string };
-
-/**
- * Orders CSV through a server action. Used on /batches with the embedded demo database:
- * there, route handlers (/api/docs/orders) run in a separate Vercel function with their own
- * in-memory data, so they cannot see this session. Same checks and audit as the route.
- */
-export async function ordersCsvAction(input: { store?: string; bucket?: string }): Promise<OrdersCsvResult> {
-  try {
-    const user = await getCurrentUser();
-    if (!user) return { ok: false, message: "Your session has ended. Sign in again." };
-    const p = ordersCsvParams(input.store, input.bucket);
-    if (!p) return { ok: false, message: "Unknown export." };
-    const r = await exportOrdersCsv(getDb(), user, toActor(user), p);
-    return { ok: true, filename: r.filename, csv: r.csv };
-  } catch (e) {
-    if (e instanceof ForbiddenError) return { ok: false, message: "You do not have permission for this action." };
-    log.error("orders csv failed", { error: e instanceof Error ? e.message : String(e) });
-    return { ok: false, message: "Something went wrong. The error was logged." };
-  }
-}
-
-// ---------------------------------------------------------------- Alex
-
-export async function briefAction(_: ActionResult, fd: FormData) {
-  return run(async () => {
-    const { actor } = await requireActor();
-    requireCan(actor, "alex.use");
-    const b = await generateBrief(getDb(), actor, { slot: "adhoc", store: (str(fd, "store") || "all") as never });
-    return b.mode === "ai" ? "Brief generated" : `Brief generated without AI (${b.error ?? "AI disabled"}) — queues are unaffected`;
-  });
-}
-
-export type AlexChatResult = { ok: true; reply: ChatReply } | { ok: false; error: string };
-
-export async function alexChatAction(input: { question: string; conversationId?: string | null; store?: string }): Promise<AlexChatResult> {
-  try {
-    const { actor } = await requireActor();
-    requireCan(actor, "alex.use");
-    const q = String(input.question ?? "").trim();
-    if (!q) return { ok: false, error: "Ask a question" };
-    // A store the user cannot see is kept (queries then find nothing), never widened to all.
-    const store = parseStoreFilter(input.store);
-    const reply = await chatWithAlex(getDb(), actor, { question: q.slice(0, 2000), conversationId: input.conversationId || null, store }, { defer: (fn) => after(fn) });
-    revalidatePath("/alex", "layout");
-    return { ok: true, reply };
-  } catch (e) {
-    if (e instanceof ForbiddenError) return { ok: false, error: "You do not have permission to use Alex." };
-    if (e instanceof ValidationError) return { ok: false, error: e.message };
-    log.error("alex failed", { error: e instanceof Error ? e.message : String(e) });
-    return { ok: false, error: "Alex is unavailable right now. All queues work without AI." };
-  }
-}
-
-export async function alexDecideAction(input: { actionId: string; decision: "confirm" | "cancel" }): Promise<{ ok: boolean; status?: string; message: string }> {
-  try {
-    const { actor } = await requireActor();
-    requireCan(actor, "alex.use");
-    const db = getDb();
-    if (input.decision === "cancel") {
-      const ok = await cancelAction(db, actor, String(input.actionId));
-      return ok ? { ok: true, status: "canceled", message: "Canceled — nothing was changed." } : { ok: false, message: "This proposal was already handled." };
-    }
-    const r = await executeAction(db, actor, String(input.actionId));
-    revalidatePath("/", "layout");
-    return { ok: r.status === "done", status: r.status, message: r.result };
-  } catch (e) {
-    if (e instanceof ValidationError) return { ok: false, message: e.message };
-    if (e instanceof ForbiddenError) return { ok: false, message: "You do not have permission for this action." };
-    log.error("alex action failed", { error: e instanceof Error ? e.message : String(e) });
-    return { ok: false, message: "Something went wrong. The error was logged." };
-  }
-}
-
-export async function deleteConversationAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
-  const { actor } = await requireActor();
-  if (!can(actor.role, "alex.use")) return { ok: false, message: "You do not have permission for this action." };
-  const ok = await deleteConversation(getDb(), actor, str(fd, "id"));
-  if (!ok) return { ok: false, message: "Conversation not found" };
-  revalidatePath("/alex", "layout");
-  redirect("/alex");
-}
-
-export async function forgetNoteAction(_: ActionResult, fd: FormData): Promise<ActionResult> {
-  return run(async () => {
-    const { actor } = await requireActor();
-    requireCan(actor, "alex.use");
-    const ok = await forgetNote(getDb(), actor, str(fd, "id"));
-    if (!ok) throw new ValidationError("Note not found");
-    return "Forgotten";
-  }, ["/alex"]);
-}
-
 // ---------------------------------------------------------------- Send to ALEX (OpenClaw)
 
-const OPENCLAW_PATHS = ["/", "/needs-action", "/openclaw", "/orders"];
+const OPENCLAW_PATHS = ["/", "/funnel", "/orders"];
 
 function boardFiltersFrom(v: unknown): BoardFilters {
   const f = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
@@ -603,7 +268,7 @@ export async function cancelOpenClawItemAction(_: ActionResult, fd: FormData): P
 
 // ---------------------------------------------------------------- Update AWB → Shopify tracking
 
-const TRACKING_PATHS = ["/", "/needs-action", "/orders/[id]"];
+const TRACKING_PATHS = ["/", "/funnel", "/orders/[id]"];
 
 export type TrackingActionResult = { ok: boolean; message: string; status?: string; code?: string | null; updateId?: string | null } | null;
 

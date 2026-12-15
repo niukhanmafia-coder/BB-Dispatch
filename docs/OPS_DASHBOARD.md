@@ -1,5 +1,13 @@
 # Ops dashboard for the logistics team, and "Send to ALEX" (OpenClaw): implementation spec
 
+> **Superseded in part by docs/PIVOT.md (15 Dec 2026).** The pages this spec describes —
+> Orders dashboard / Today, Needs action, Team performance, Requests to ALEX (`/openclaw`),
+> the queue, washers, review, batches, weekly, search and the in-app assistant **Ask Alex**
+> (`/alex`, permission `alex.use`) — were removed. The app is now Board (`/`), Funnel, Pre-orders,
+> KSA AWB check, Chat with ALEX, POD export, Settings and the order page (`/orders/[id]`).
+> Still current: the hand-off rules for "Send to ALEX" (§0, §C), the agent API process
+> endpoints, permissions and the GeoHaul tracking link. ALEX (OpenClaw) today: docs/ALEX.md.
+
 Status: SPEC, ready to implement. The backend agent goes first, then the UI agent. Reviewers check the work against §F and §I.
 
 The owner's request: the logistics team cannot follow the current screens. They need one plain-English dashboard with these parts:

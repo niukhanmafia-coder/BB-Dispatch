@@ -5,7 +5,9 @@
  * last 90 days are fetched, upserted or re-read; no any-age pass), an expired cursor, the
  * tick's total budget, the Sources page "Sync now" rule, and carrier sync batches.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { count, eq, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import { freshDb, schema as s } from "./helpers";
@@ -22,6 +24,14 @@ import { budgetedHttpOptions, httpJson, SourceHttpError, SyncBudgetError } from 
 import type { ShopifySource } from "@/adapters/types";
 import { describeOutcome, syncAll, syncNowButton, syncProgressText } from "@/services/sync";
 import { enqueue, jobTypesFor, runJob, workOnce } from "@/worker/jobs";
+
+// These tests check the import window at its widest setting (90 days); the default is 60.
+beforeAll(() => {
+  process.env.OPS_WINDOW_DAYS = "90";
+});
+afterAll(() => {
+  delete process.env.OPS_WINDOW_DAYS;
+});
 
 const DAY = 86400000;
 const NOW = Date.now();
@@ -285,6 +295,42 @@ describe("first import window (live adapter, mocked Shopify)", () => {
     expect((await db.select({ n: s.orders.orderNumber }).from(s.orders)).map((x) => x.n)).not.toContain("#T27");
   });
 
+  it("migration 0011 re-reads every order of the window once (new carrier rules), then incremental syncs resume", async () => {
+    const nodes = storeNodes();
+    const { source, sent } = mockShop(nodes);
+    expect((await runShopifySync(db, source, { connectionId: "shopify-me", kind: "retry" })).status).toBe("succeeded");
+    const before = await conn("shopify-me");
+    // An order whose Shopify data did not change since: an incremental sync never reads it again.
+    await db.update(s.orders).set({ financialStatus: "STALE" }).where(eq(s.orders.orderNumber, "#T3"));
+    await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect((await db.select().from(s.orders).where(eq(s.orders.orderNumber, "#T3")))[0].financialStatus).toBe("STALE");
+
+    // Apply the data migration as the deploy does.
+    const file = readFileSync(join(process.cwd(), "drizzle", "0011_reread_shopify_window.sql"), "utf8");
+    for (const stmt of file.split("--> statement-breakpoint")) if (stmt.trim()) await db.execute(sql.raw(stmt));
+    const started = await conn("shopify-me");
+    expect(started.syncPassStep).toBe("full");
+    // A carrier connection or a store still importing is left alone.
+    expect((await db.select().from(s.sourceConnections).where(eq(s.sourceConnections.kind, "smsa"))).every((c) => c.syncPassStep !== "full")).toBe(true);
+
+    // The next ordinary sync tick continues the full pass: every order of the window is read again.
+    sent.length = 0;
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    const queries = [...new Set(sent.filter((x) => x.op === "Orders").map((x) => x.variables.query))];
+    expect(queries).toEqual([expect.stringMatching(/^created_at:>='[^']+'$/)]);
+    expect((await db.select().from(s.orders).where(eq(s.orders.orderNumber, "#T3")))[0].financialStatus).toBe("PAID");
+    expect(await orderCount()).toBe(IN_WINDOW);
+    const after = await conn("shopify-me");
+    expect(after.syncPassStep).toBeNull();
+    expect(after.completedWatermark!.getTime()).toBeGreaterThanOrEqual(before.completedWatermark!.getTime());
+
+    // Applying it again on a store with a pass in progress changes nothing.
+    await db.update(s.sourceConnections).set({ syncPassStep: "incremental" }).where(eq(s.sourceConnections.id, "shopify-me"));
+    for (const stmt of file.split("--> statement-breakpoint")) if (stmt.trim()) await db.execute(sql.raw(stmt));
+    expect((await conn("shopify-me")).syncPassStep).toBe("incremental");
+  });
+
   it("an order placed before the window is never upserted, even if a source returns it", async () => {
     // A source that ignores the created_at floor (returns every order).
     const fx = new FixtureShopifySource("me", storeNodes(), normalize);
@@ -473,7 +519,7 @@ describe("Sync now on the Sources page", () => {
   });
   it("the page uses the helper and the permission check, not the old status-gated Retry", async () => {
     const { readFileSync } = await import("node:fs");
-    const page = readFileSync("src/app/(app)/sources/page.tsx", "utf8");
+    const page = readFileSync("src/app/(app)/settings/page.tsx", "utf8");
     expect(page).toContain('perm("sync.retry") && syncNowButton(c, secrets)');
     expect(page).not.toContain('c.status !== "not_connected" && (');
     expect(page).not.toContain('submit="Retry"');
@@ -701,16 +747,23 @@ describe("page size and time", () => {
 });
 
 describe("tick jobs only start when they can finish", () => {
-  it("with little time left the AI brief is not claimed (it waits for the next tick); the sync job still can be", async () => {
+  it("with little time left the sync is not claimed (it waits for the next tick); a short job still can be", async () => {
     expect(jobTypesFor(20_000)).toContain("sync_all");
-    expect(jobTypesFor(20_000)).not.toContain("brief");
-    expect(jobTypesFor(50_000)).toContain("brief");
+    expect(jobTypesFor(12_000)).not.toContain("sync_all");
+    expect(jobTypesFor(12_000)).toContain("prune");
     expect(jobTypesFor(4_000)).toEqual([]);
-    await enqueue(db, "brief", { slot: "09:30" }, { dedupeKey: "brief:test" });
-    expect(await workOnce(db, "test", { deadline: Date.now() + 20_000 })).toBe(false);
-    const [job] = await db.select().from(s.jobs).where(eq(s.jobs.dedupeKey, "brief:test"));
+    await enqueue(db, "sync_all", {}, { dedupeKey: "sync:test" });
+    await workOnce(db, "test", { deadline: Date.now() + 12_000 });
+    const [job] = await db.select().from(s.jobs).where(eq(s.jobs.dedupeKey, "sync:test"));
     expect(job.status).toBe("queued");
     expect(job.attempts).toBe(0);
+  });
+
+  it("a job of the removed assistant left in the queue is closed at once, even late in a tick", async () => {
+    await enqueue(db, "brief" as never, { slot: "09:30" }, { dedupeKey: "brief:test" });
+    while (await workOnce(db, "test", { deadline: Date.now() + 4_000 })) {}
+    const [job] = await db.select().from(s.jobs).where(eq(s.jobs.dedupeKey, "brief:test"));
+    expect(job.status).toBe("done");
   });
 });
 

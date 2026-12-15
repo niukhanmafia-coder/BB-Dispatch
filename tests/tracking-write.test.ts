@@ -20,7 +20,6 @@ import { listTrackingUpdates, previewTrackingUpdate, pushTrackingUpdate, retryTr
 import { sendOrdersToOpenClaw } from "@/services/openclaw";
 import { handlePost, authenticate } from "@/agent/api";
 import * as A from "@/services/actions";
-import { ACTIONS } from "@/alex/actions";
 
 const CLIENT_SECRET = "shpss_CLIENT-SECRET-never-logged-4411";
 const GEOHAUL = "https://app.geohaulexpress.com/public/track?awb=";
@@ -714,9 +713,6 @@ describe("ALEX never triggers a Shopify write (§I.1)", () => {
     expect(t.shop.mutations()).toHaveLength(0);
   });
 
-  it("the in-app Alex assistant has no tracking or Shopify action", () => {
-    expect(ACTIONS.map((a) => a.kind).filter((k) => /track|shopify|fulfil|awb/i.test(k))).toEqual([]);
-  });
 });
 
 function srcFiles(dir: string): string[] {

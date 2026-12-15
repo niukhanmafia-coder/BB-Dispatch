@@ -19,7 +19,7 @@ export function BoardBanners({ banners, capped = false, staleWhat = "Orders" }: 
       {banners.staleStores.length > 0 && (
         <p role="note" className="rounded-xl border border-[#f1d58c] bg-[#fdf3dc] px-4 py-2.5 text-sm text-[#6b4100]">
           {staleWhat} from {banners.staleStores.map((s) => s.toUpperCase()).join(" and ")} may be out of date – the last update from Shopify is old or incomplete.{" "}
-          <Link href="/sources" className="font-medium underline">
+          <Link href="/settings#connections" className="font-medium underline">
             Check data sources
           </Link>
         </p>
@@ -59,7 +59,7 @@ export function FreshnessLine({ items, now }: { items: FreshnessItem[]; now: Dat
         <>
           {" "}
           ·{" "}
-          <Link href="/sources" className="font-medium text-link hover:underline">
+          <Link href="/settings#connections" className="font-medium text-link hover:underline">
             Data sources
           </Link>
         </>

@@ -50,8 +50,6 @@ async function init(): Promise<{ pg: PGlite; info: EmbeddedInfo }> {
     const raw = drizzle(pg, { schema }) as unknown as DB;
     const migrations = await runMigrations(raw, path.join(process.cwd(), "drizzle"));
     const { loadDemo } = await import("../services/demo");
-    // Alex's AI is off in embedded mode (src/alex/config.ts), so this brief is deterministic:
-    // a cold start never calls the Anthropic API.
     await loadDemo(raw, { password: process.env.DEMO_PASSWORD || "brezza-demo-2026" });
     const info = { migrations, ms: Date.now() - t0 };
     console.log(`[bbd] embedded demo database ready (in-memory PGlite, ${migrations} migrations, demo loaded in ${info.ms} ms)`);

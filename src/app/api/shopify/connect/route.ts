@@ -19,7 +19,7 @@ export const dynamic = "force-dynamic";
 const NO_STORE = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 
 function back(req: NextRequest, code: string) {
-  const res = NextResponse.redirect(new URL(`/sources?shopify=${encodeURIComponent(code)}#shopify-stores`, req.url), 303);
+  const res = NextResponse.redirect(new URL(`/settings?shopify=${encodeURIComponent(code)}#shopify-stores`, req.url), 303);
   for (const [k, v] of Object.entries(NO_STORE)) res.headers.set(k, v);
   return res;
 }
@@ -33,7 +33,7 @@ export async function GET(req: NextRequest) {
   // before any state is created, so the approval comes back to the browser session that has it.
   const canonical = canonicalOriginIfDifferent(req.nextUrl.origin, shopifyRedirectUri());
   if (canonical) {
-    const res = NextResponse.redirect(new URL("/sources?shopify=wrong_address#shopify-stores", canonical), 303);
+    const res = NextResponse.redirect(new URL("/settings?shopify=wrong_address#shopify-stores", canonical), 303);
     for (const [k, v] of Object.entries(NO_STORE)) res.headers.set(k, v);
     return res;
   }

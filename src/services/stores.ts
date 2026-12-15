@@ -103,35 +103,6 @@ export function envShopDomainVar(storeId: string): string | null {
   return env()[name] ? name : null;
 }
 
-/** Most store scopes one scheduled brief run writes (one brief each). */
-const MAX_BRIEF_SCOPES = 4;
-
-/**
- * The store scopes a scheduled ALEX brief is written for: every store first (Admin / Owner),
- * then each widest set of stores active people (and so their agent tokens) are given that is
- * not every store. A brief is shown only to someone who may see all of its stores, so adding
- * a store must not hide the brief from people who do not have it yet: they get one for their
- * own stores. Sets inside a wider person's set get no brief of their own (as before stores
- * could be added), so the usual ME + KSA team still gets exactly one brief per slot.
- */
-export async function briefStoreScopes(db: Executor): Promise<string[][]> {
-  const all = await allStoreIds(db);
-  if (!all.length) return [];
-  const order = new Map(all.map((id, i) => [id, i]));
-  const people = await db.select({ id: s.users.id, role: s.users.role }).from(s.users).where(eq(s.users.active, true));
-  const links = await db.select({ userId: s.userStores.userId, storeId: s.userStores.storeId }).from(s.userStores);
-  const sets = new Map<string, string[]>();
-  for (const p of people) {
-    if (p.role === "admin") continue;
-    const ids = [...new Set(links.filter((l) => l.userId === p.id && order.has(l.storeId)).map((l) => l.storeId))].sort((a, b) => order.get(a)! - order.get(b)!);
-    if (ids.length) sets.set(ids.join(","), ids);
-  }
-  const list = [...sets.values()];
-  const widest = list.filter((a) => a.length < all.length && !list.some((b) => b !== a && b.length > a.length && a.every((x) => b.includes(x))));
-  widest.sort((a, b) => b.length - a.length || a.join(",").localeCompare(b.join(",")));
-  return [all, ...widest.slice(0, MAX_BRIEF_SCOPES - 1)];
-}
-
 export function isValidTimezone(tz: string): boolean {
   if (!tz || tz.length > 64) return false;
   try {

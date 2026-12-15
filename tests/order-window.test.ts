@@ -1,5 +1,6 @@
 /**
- * 90-day operations window: an order placed 91 days ago is invisible to operations (board,
+ * The operations window, tested at its widest setting (OPS_WINDOW_DAYS=90; the default is 60,
+ * see the first describe): an order placed 91 days ago is invisible to operations (board,
  * counts, queue, search, exports, ALEX tools, agent API) and refused by actions; one placed
  * 89 days ago is still tracked. Old orders are never deleted.
  */
@@ -10,7 +11,7 @@ import { ANCHOR, actorFor, demoDb, order, schema as s } from "./helpers";
 import { needsActionCount, orderBoard, type BoardRow } from "@/services/board";
 import { countOrdersBeforeWindow, findOrders, orderDetail, preorderRows, queueCount, queueLines, reviewCaseRows, sourcesDetail } from "@/services/queries";
 import { ordersCsv } from "@/exports/documents";
-import * as T from "@/alex/tools";
+import * as T from "@/agent/tools";
 import { handle } from "@/agent/api";
 import { placeHold } from "@/services/actions";
 import { previewTrackingUpdate } from "@/services/tracking";
@@ -26,7 +27,10 @@ let recentId: string; // KSA #1016 (open, new) moved to 89 days ago
 let oldAwbOrderId: string; // ME #1023 (out for delivery, has an AWB) moved to 91 days ago
 let oldAwb: string;
 
+// These tests check the window machinery at its widest setting (90 days); the default is 60.
+const WIDE = "90";
 beforeAll(async () => {
+  process.env.OPS_WINDOW_DAYS = WIDE;
   db = await demoDb();
   // Agent API and a few defaults read the clock: pin it to the demo anchor.
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -42,6 +46,7 @@ beforeAll(async () => {
 });
 afterAll(() => {
   vi.useRealTimers();
+  delete process.env.OPS_WINDOW_DAYS;
 });
 
 const ALL = { from: "2026-01-01", to: "2026-12-31" };
@@ -56,7 +61,7 @@ async function boardRows(email: string): Promise<BoardRow[]> {
 
 describe("operations window helper", () => {
   afterEach(() => {
-    delete process.env.OPS_WINDOW_DAYS;
+    process.env.OPS_WINDOW_DAYS = WIDE;
   });
 
   it("is today and the 89 days before it: starts at 00:00 UAE time, 89 days before today", () => {
@@ -91,8 +96,14 @@ describe("operations window helper", () => {
     expect(inOpsWindow(new Date(+opsWindowStart(late) - MIN), late)).toBe(false);
   });
 
-  it("reads OPS_WINDOW_DAYS, clamped to 30..90 (never wider than the owner's 90 days)", () => {
+  it("reads OPS_WINDOW_DAYS, clamped to 30..90 (never wider than 90 days); 60 days when unset", () => {
     expect(opsWindowDays()).toBe(90);
+    delete process.env.OPS_WINDOW_DAYS;
+    // The owner's rule for the board, funnel and POD (docs/PIVOT.md): the last 60 days.
+    expect(opsWindowDays()).toBe(60);
+    expect(opsWindowStartDate(ANCHOR)).toBe("2026-10-11");
+    expect(inOpsWindow(new Date(+ANCHOR - 61 * DAY), ANCHOR)).toBe(false);
+    expect(inOpsWindow(new Date(+ANCHOR - 59 * DAY), ANCHOR)).toBe(true);
     process.env.OPS_WINDOW_DAYS = "60";
     expect(opsWindowDays()).toBe(60);
     // The owner's rule: never show orders older than 90 days, whatever the setting says.
@@ -103,7 +114,7 @@ describe("operations window helper", () => {
     process.env.OPS_WINDOW_DAYS = "9999";
     expect(opsWindowDays()).toBe(90);
     process.env.OPS_WINDOW_DAYS = "abc";
-    expect(opsWindowDays()).toBe(90);
+    expect(opsWindowDays()).toBe(60);
   });
 });
 
@@ -270,9 +281,8 @@ describe("history and changes of orders older than 90 days", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("review cases of an old order cannot be assigned or resolved, and ALEX's confirm card does not name an old order", async () => {
+  it("review cases of an old order cannot be assigned or resolved", async () => {
     const { assignCase, resolveCase } = await import("@/services/actions");
-    const { actionDef } = await import("@/alex/actions");
     const lead = await actorFor(db, "lead@demo.local");
     const [oldCase, recentCase] = await db
       .insert(s.reviewCases)
@@ -288,11 +298,5 @@ describe("history and changes of orders older than 90 days", () => {
     expect((await db.select().from(s.auditLog).where(eq(s.auditLog.entityId, oldCase.id))).length).toBe(0);
     // The recent one still works.
     await assignCase(db, lead, { caseId: recentCase.id, ownerUserId: lead.id });
-
-    const resolve = actionDef("resolve_case")!;
-    await expect(resolve.describe(db, lead, { caseId: oldCase.id, resolution: "done", dismiss: false })).rejects.toThrow(tooOldMessage());
-    const hold = actionDef("place_hold")!;
-    await expect(hold.describe(db, lead, { orderId: oldId, reasonCode: "customer_request", reason: "wait" })).rejects.toThrow(tooOldMessage());
-    expect(await hold.describe(db, lead, { orderId: recentId, reasonCode: "customer_request", reason: "wait" })).toContain("KSA #1016");
   });
 });

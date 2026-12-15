@@ -68,6 +68,11 @@ export interface NormalizedOrder {
     trackingCompany: string | null;
     trackingNumbers: string[];
     lines: { shopifyLineId: string; quantity: number }[];
+    /** Shopify Fulfillment.displayStatus, upper case (IN_TRANSIT, OUT_FOR_DELIVERY, DELIVERED, FAILURE, …). */
+    displayStatus?: string | null;
+    inTransitAt?: Date | null;
+    deliveredAt?: Date | null;
+    estimatedDeliveryAt?: Date | null;
   }[];
   /** True when nested connections were truncated (e.g. >50 lines) — record is incomplete. */
   truncated: boolean;

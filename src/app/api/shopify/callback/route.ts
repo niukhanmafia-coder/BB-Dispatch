@@ -6,7 +6,7 @@
  * The session cookie (SameSite=Lax) arrives on this top-level GET; the user must still be a
  * signed-in Admin / Owner. All checks live in completeShopifyConnect. The request URL and its
  * parameters (code, hmac, state) are never logged or echoed: the answer is a redirect to
- * Carriers & sources with a fixed result code.
+ * Settings with a fixed result code.
  */
 import { NextResponse, type NextRequest } from "next/server";
 import { getCurrentUser } from "@/auth/session";
@@ -19,7 +19,7 @@ export const dynamic = "force-dynamic";
 
 function done(req: NextRequest, code: string, storeId?: string) {
   const q = new URLSearchParams({ shopify: code, ...(storeId ? { store: storeId } : {}) });
-  const res = NextResponse.redirect(new URL(`/sources?${q.toString()}#shopify-stores`, req.url), 303);
+  const res = NextResponse.redirect(new URL(`/settings?${q.toString()}#shopify-stores`, req.url), 303);
   res.headers.set("cache-control", "no-store");
   res.headers.set("referrer-policy", "no-referrer");
   // The state is single-use: clear it whatever happened.

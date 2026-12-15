@@ -3,6 +3,18 @@
 Date: 9 December 2026
 Branch: `claude/awesome-franklin-8hjw9u`
 
+> **Update, 15 December 2026 — pivot (docs/PIVOT.md).** The old pages (Today / Orders
+> table, Needs action, Queue, Washers, Review, Batches / Runs & documents, Weekly, Team,
+> Search, Requests to ALEX) and the in-app Anthropic assistant **Ask Alex** were removed.
+> The app is now: **Board** (`/`, Kanban of order and task cards), **Funnel** (`/funnel`,
+> 3D), **Pre-orders**, **KSA AWB check**, **Chat with ALEX** (`/chat`), **POD export**,
+> **Settings**, plus the order page and login. ALEX is the owner's OpenClaw agent: task
+> cards, chat and the document callback are in docs/ALEX.md. Migrations 0010 (new tables)
+> and 0011 (one re-read of the Shopify window) are applied by the build.
+> `ANTHROPIC_API_KEY`, `ALEX_ENABLED`, `ALEX_MODEL` and the other `ALEX_*` / `TDAI_*`
+> variables are no longer used: delete them from Vercel. Where the text below names a
+> removed page, the status of the underlying logic is unchanged.
+
 Baby Brezza Dispatch Control is a working application:
 
 - database and migrations;
@@ -40,7 +52,9 @@ It has **not** been deployed and **no live credentials** have been used. The sta
 | Split fulfilment for 1-unit/2-SKU bundles | **Simulated** | FPA + washer pre-approved; washer + tablets has no exception; other bundles need approval by the Operations Specialist or Admin / Owner. |
 | SLA calendars | **Simulated** | SMSA SOP times encoded and versioned. **Saturday cutoff is assumed 13:00. Confirm it.** |
 | Documents | **Simulated** | Orders CSV, packing list and Kuwait invoice (KWD, HS codes, origin China). HS codes and SKUs in the catalogue are placeholders. |
-| Alex (AI) | **Simulated** | Deterministic answers and briefs work with no key. With `ANTHROPIC_API_KEY` set it uses the Claude API through the read-only tools. Not run against the live API in this build. |
+| Ask Alex (in-app AI) | **Removed** | Removed in the pivot. Its env vars are no longer read; its tables are kept, unused. |
+| Task cards, Chat with ALEX, ALEX's files | **Simulated** | Encrypted recipient, hook messages without personal data, result / document / chat callbacks, 30-day purge. Tested with a fake gateway; no live OpenClaw call. |
+| Board, funnel, pre-order SKUs, KSA AWB check, POD export | **Simulated** | Tested on the demo data (`kanban*`, `funnel`, `preorder-skus`, `ksa-awb`, `awb-check-page`, `preorders-pod-pages` tests). |
 | Agent API + OpenClaw skill | **Simulated** | Hashed bearer tokens, store scope, rate limit, GET only except the process-scope result POST. Tested in-process. |
 | Send to ALEX (OpenClaw hook) | **Simulated** | Requests saved and audited; outbound `/hooks/agent` POST tested against a fake gateway only. No live OpenClaw gateway was called. |
 | Auth, RBAC, audit | **Simulated** | Enforced server-side; tested. |
@@ -79,7 +93,7 @@ All tests live in `tests/`; `npm test` runs the 77 of them.
 | Send to ALEX: permissions, eligibility, never twice, 24 h expiry, hook shape, no PII, token never stored | `openclaw` |
 | ALEX result reporting via agent API (scopes, 400/403/404/409/413/415, idempotent) | `agent-process` |
 
-Screenshots of every screen, at desktop and phone width, are in `docs/screenshots/`. A smoke run over every page for three roles returned 200 with no browser errors and no horizontal overflow at phone width.
+Screenshots (pre-pivot pages) are in `docs/screenshots/`. A smoke run (before the pivot) over every page for three roles returned 200 with no browser errors and no horizontal overflow at phone width.
 
 ## What is needed to go live
 
@@ -90,7 +104,7 @@ Full steps: docs/DEPLOY.md §3–§4. In short:
 1. **First sign-in** as the bootstrap admin (`BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD`).
 2. **Remove `BOOTSTRAP_ADMIN_PASSWORD`** from Vercel and redeploy.
 3. **15-minute sync:** add `CRON_SECRET` (the same value as in Vercel) as a GitHub Actions repository secret (Settings → Secrets and variables → Actions). `.github/workflows/sync.yml` then calls `/api/cron/tick` every 15 minutes; Vercel Hobby's own cron only runs once a day. GitHub turns this schedule off in a public repository after 60 days without commits — if the stores show **Stale**, open Actions → "Sync (every 15 minutes)" → **Enable workflow** (or make the repository private).
-4. **Carriers & data sources → Sync now** for Shopify ME, Shopify KSA, SMSA UAE and SMSA KSA. The first Shopify import reads orders placed in the last 90 days only (`OPS_WINDOW_DAYS`); Dispatch imports, tracks and shows only those orders, and older ones are kept but hidden and not tracked. It saves its place every page, so a large store takes several presses or ticks: the button says **Continue sync** and the row shows "Importing … N orders so far" until each source shows **Live** with a recent "Last success". Orders that could not be read completely are listed on the row and re-read on their own.
+4. **Settings → Connections → Sync now** for Shopify ME, Shopify KSA, SMSA UAE and SMSA KSA. The first Shopify import reads orders placed in the last 60 days only (`OPS_WINDOW_DAYS`, default 60); Dispatch imports, tracks and shows only those orders, and older ones are kept but hidden and not tracked. It saves its place every page, so a large store takes several presses or ticks: the button says **Continue sync** and the row shows "Importing … N orders so far" until each source shows **Live** with a recent "Last success". Orders that could not be read completely are listed on the row and re-read on their own.
 5. **Create the Logistics and Operations Specialist users** in Settings → Users (stores ME + KSA).
 
 ### 1. Shopify, per store
@@ -120,7 +134,7 @@ Until these steps are done, an AWB entered on an order is **saved in the app onl
 6. **First live test.** Make one order per store to your own email, wait for it to sync, then enter an AWB on it as the Logistics user. Check the customer email, the tracking link, and that a correction replaces the number.
 7. **Accounts.** In Settings → Users: create the Operations Specialist and the Logistics user (stores ME + KSA). Change the ALEX user to "ALEX agent (service account)" and issue its **process** token there (a process token on any other role shows a warning and can no longer report results).
 
-What the team sees: Logistics gets an **Add AWB** button on New orders without an AWB (Orders and Needs action) that opens the order's **AWB & Shopify tracking** card. "Review & send to Shopify" opens a dialog that says in plain words what Shopify will do (items marked shipped, a hold released, a scheduled order opened, how many emails the customer may get) before anything is sent. Every attempt is in the card's History with its status; failed or unconfirmed sends have **Retry**, which checks Shopify again first.
+What the team sees: the order page (opened from a board card) has the order's **AWB & Shopify tracking** card. "Review & send to Shopify" opens a dialog that says in plain words what Shopify will do (items marked shipped, a hold released, a scheduled order opened, how many emails the customer may get) before anything is sent. Every attempt is in the card's History with its status; failed or unconfirmed sends have **Retry**, which checks Shopify again first.
 
 ### 2. SMSA
 
@@ -168,5 +182,6 @@ What the team sees: Logistics gets an **Add AWB** button on New orders without a
 - Saturday SMSA cutoff (13:00) and the GeoHaul calendar are assumptions until confirmed.
 - SKU codes, bundle map, HS codes and prices in the demo are placeholders.
 - The Orders CSV import cannot reconstruct fulfillment line detail; the batch notes say so.
-- Alex has not been exercised against the live Claude API in this build; deterministic answers are tested.
-- The rate limit for the agent API is held in memory per web instance. Behind several instances, it applies per instance.
+- No live OpenClaw gateway has been called; ALEX's hand-off, task cards and chat are tested against a fake gateway.
+- The agent API rate limit is counted in Postgres (`api_rate_limits`), so it holds across instances.
+- The screenshots in `docs/screenshots/` show the pre-pivot pages.

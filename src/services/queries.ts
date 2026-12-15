@@ -1,5 +1,5 @@
 /**
- * Read models for the screens, the agent API and Alex. Every query is scoped to the
+ * Read models for the screens and the agent API. Every query is scoped to the
  * actor's stores. Overview counts and queue filters share ONE bucket definition
  * (`bucketCondition`) so a count always equals the rows behind its link.
  *
@@ -18,7 +18,6 @@ import { rollupOrder } from "@/domain/splits";
 import { onTimeKpi } from "@/domain/kpi";
 import { STATUS_LABEL, OPEN_STATUSES } from "@/domain/status";
 import type { Actor } from "./actor";
-import { can } from "@/auth/rbac";
 import { inOpsWindow, opsWindowStart } from "@/domain/window";
 
 /** "all", or one store id (e.g. "me", "ksa"); queries intersect it with the actor's stores. */
@@ -64,19 +63,6 @@ export const BUCKET_LABEL: Record<Bucket, string> = {
 export function storeScope(actor: Actor, store: StoreFilter | undefined): string[] {
   const want = !store || store === "all" ? actor.storeIds : actor.storeIds.filter((x) => x === store);
   return want.length ? want : ["__none__"];
-}
-
-/**
- * The brief to show someone: the newest one whose stores are all theirs; when one scheduled
- * slot wrote several (one per store scope, src/worker/jobs.ts), the one covering the most of
- * their stores. `rows` newest first.
- */
-export function latestVisibleBrief<T extends { scopeStores: string[]; runDate: string; runSlot: string }>(rows: T[], storeIds: readonly string[]): T | null {
-  const visible = rows.filter((b) => b.scopeStores.every((x) => storeIds.includes(x)));
-  const first = visible[0];
-  if (!first) return null;
-  if (first.runSlot === "adhoc") return first;
-  return visible.filter((b) => b.runDate === first.runDate && b.runSlot === first.runSlot).reduce((best, b) => (b.scopeStores.length > best.scopeStores.length ? b : best), first);
 }
 
 /** SQL: the order (joined as `orders`) was placed inside the operations window. */
@@ -301,12 +287,8 @@ export async function overview(db: DB, actor: Actor, store: StoreFilter, now = n
     .groupBy(s.reviewCases.severity);
   const washers = await washerSummary(db, actor, store, now);
   const sources = await sourcesStatus(db);
-  // The Alex brief: only for roles with Alex, and only a brief within the actor's stores.
-  const brief = can(actor.role, "alex.use")
-    ? latestVisibleBrief(await db.select().from(s.alexBriefs).orderBy(desc(s.alexBriefs.generatedAt)).limit(20), actor.storeIds)
-    : null;
   const runs = await todaysRuns(db, actor, store, now);
-  return { counts, cases: Object.fromEntries(cases.map((c) => [c.severity, c.n])) as Record<string, number>, washers, sources, brief: brief ?? null, runs, now };
+  return { counts, cases: Object.fromEntries(cases.map((c) => [c.severity, c.n])) as Record<string, number>, washers, sources, runs, now };
 }
 
 /** Today's batch runs per carrier account with assigned/handed-over counts. */

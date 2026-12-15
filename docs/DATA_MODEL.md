@@ -97,6 +97,29 @@ An item becomes eligible when all of these hold:
 
 Preorders are excluded until they are released. Release starts the clock; the original promised ETA is kept for reporting.
 
+**Pre-order SKUs** (`preorder_skus`, migration 0010): a SKU marked pre-order for one store or
+all stores (with ETA and note; one active row per SKU and store) makes reconcile hold every
+still-owed item of that SKU (nothing packed, no AWB) as a pre-order, with a `preorders` row
+whose reason is "SKU marked pre-order". Releasing the SKU releases those rows. Shopify
+pre-order lines are held the same way. Such orders sit in **Pre-order hold** on the board.
+
+## Operations window
+
+Only orders placed in the last `OPS_WINDOW_DAYS` days (default 60, clamped 30–90; from 00:00
+UAE time) are imported, tracked and shown: board, funnel, pre-orders, KSA AWB check, POD,
+ALEX and the agent API. Older orders stay in the database but are hidden.
+
+## Board stages (`src/domain/kanban.ts`)
+
+Order cards are derived from data, never dragged: New → Pre-order hold → Ready to process →
+Sent to ALEX → AWB created → Picked up → In transit → Delivered, plus Exception (cancelled
+orders are not shown). Each stage has a "stuck" rule (e.g. Sent to ALEX > 4 h without an
+AWB); the funnel counts the same cards. The full table is in docs/PIVOT.md.
+
+Task cards (`ops_tasks`) use the same columns: new → sent_to_alex → awb_created (ALEX
+reported an AWB) → picked up / in transit / delivered from that AWB's tracking; exception
+when ALEX reports failed; done / cancelled are hidden.
+
 ## Washers
 
 - BRZ0103 (White) and BRZ0190 (Black) obligations are tracked in the buckets: Release needed, Booked / no pickup, Held, Needs review, Handed over (plus Preorder and Closed).
@@ -113,7 +136,12 @@ Preorders are excluded until they are released. Release starts the clock; the or
 | `import_batches` | Every CSV import, with accepted/rejected rows and a limits note |
 | `status_mappings` | Carrier code → status, with a `verified` flag set by an admin |
 | `dispatch_batches`, `dispatch_batch_parcels` | Carrier runs and their parcels (packing lists) |
-| `alex_briefs`, `alex_activity`, `sop_experiments` | Briefs, the assistant's audit trail, and SOP proposals awaiting Lead approval |
+| `openclaw_requests`, `openclaw_request_items` | "Send to ALEX" processing requests per order, with ALEX's reported result |
+| `ops_tasks` | Task cards for ALEX (title, instruction, SKU lines, encrypted recipient, stage, AWB, notify state, `pii_purged_at`) |
+| `documents` | Files ALEX uploaded for a task or a hand-off item (PDF / PNG / JPEG, ≤ 4 MB, ≤ 10 per owner, sha256-unique per owner) |
+| `openclaw_chat_threads`, `openclaw_chat_messages` | Chat with ALEX: each user's threads and messages (role `user` or `alex`) |
+| `preorder_skus` | SKUs marked pre-order, per store or all stores |
+| `alex_*`, `sop_experiments` | Legacy tables of the removed in-app assistant. Kept, no longer written |
 | `users`, `user_stores`, `sessions`, `api_tokens` | Auth: bcrypt passwords, hashed session and API tokens, store scope per user |
 
 ## Personal data
@@ -124,4 +152,15 @@ Stored:
 - whether shipping details are valid;
 - Oman consignee ID **status** only.
 
-Not stored: customer names, emails, phone numbers, street addresses, payment details and ID values. Exports and Alex payloads follow the same rule.
+Not stored for Shopify orders: customer names, emails, phone numbers, street addresses, payment details and ID values. Exports, the POD file and messages to ALEX follow the same rule.
+
+The one exception is a **task card's recipient** (name, phone, address, city, country), typed
+by the team for ALEX to book a shipment. It is stored only AES-256-GCM encrypted
+(`ops_tasks.recipient_enc`, bound to the task id), decrypted only for ALEX's
+`GET tasks/{id}` (audited) and the signed-in task panel (`openclaw.view`), and never logged,
+audited or exported.
+
+**Retention.** The nightly prune job wipes a task's recipient (`pii_purged_at`) and deletes
+its files 30 days after the task closes (done / cancelled) or its tracked parcel is delivered,
+and deletes a hand-off item's files 30 days after the item closes. Anything created before the
+operations window is purged too (`src/domain/retention.ts`).

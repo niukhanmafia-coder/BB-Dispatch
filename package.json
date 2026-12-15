@@ -25,11 +25,11 @@
     "start:prod": "node scripts/start.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.18.0",
     "@electric-sql/pglite": "^0.6.3",
     "@fontsource/barlow-condensed": "^5.3.1",
     "bcryptjs": "^3.0.3",
     "drizzle-orm": "^0.45.4",
+    "exceljs": "^4.4.0",
     "geist": "^1.9.2",
     "lucide-react": "^1.89.0",
     "next": "^15.5.29",
@@ -37,6 +37,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "server-only": "^0.0.1",
+    "three": "^0.187.0",
     "tsx": "^4.23.15",
     "zod": "^4.6.7"
   },
@@ -46,6 +47,7 @@
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.187.0",
     "drizzle-kit": "^0.31.11",
     "postcss": "^8.5.34",
     "tailwindcss": "^4.3.5",

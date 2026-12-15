@@ -17,6 +17,6 @@ export default defineConfig({
     pool: "forks",
     // The demo's clock (see the file): results do not change as real time passes.
     setupFiles: ["./tests/support/clock.ts"],
-    env: { TZ: "UTC", DATABASE_URL: "pglite://memory", ALEX_ENABLED: "false", ANTHROPIC_API_KEY: "", LOG_LEVEL: "error" },
+    env: { TZ: "UTC", DATABASE_URL: "pglite://memory", LOG_LEVEL: "error" },
   },
 });

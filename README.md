@@ -1,27 +1,32 @@
 # Baby Brezza Dispatch Control
 
-A private dispatch app for the Baby Brezza **ME** and **KSA** logistics teams. It answers one question:
+A private operations app for the Baby Brezza **ME** and **KSA** teams. It shows every order of
+the last 60 days on a **Kanban board** of operations and fulfilment stages, turns the stuck
+ones into a **3D funnel** game (keep it at zero stuck), holds **pre-orders**, checks **KSA
+AWB contents**, exports the **POD** Excel file, and hands work to **ALEX**, the owner's own
+OpenClaw agent, which calls the app back with AWBs and documents. The design of this version
+is in [docs/PIVOT.md](docs/PIVOT.md).
 
-> What still needs to leave the warehouse, by when, who owns it, and what evidence proves it shipped?
-
-The app reads Shopify (ME and KSA), SMSA, GeoHaul and the warehouse records **read-only**. It reconciles them per store + order + line + physical SKU, and runs a queue in which every open item has an owner, a due time and a next action. It never books or cancels AWBs, changes inventory, refunds or messages anyone.
+The app reads Shopify (ME and KSA), SMSA and the warehouse records **read-only** and
+reconciles them per store + order + line + physical SKU. It never books or cancels AWBs,
+changes inventory, refunds or messages anyone: ALEX does the booking with its own tools.
 
 There is **one Shopify write**: when Logistics (or the Operations Specialist / Admin / Owner) enters an AWB that already exists on an order's **AWB & Shopify tracking** card, the app marks the order shipped on Shopify with that tracking (or replaces the tracking), and Shopify emails the customer. It is off by default (`SHOPIFY_TRACKING_WRITE_ENABLED`), never runs in demo mode, and always shows a confirm dialog first. ALEX's own AWBs are pushed to Shopify by ALEX, not by the app. Details: [docs/ROLES_AND_TRACKING.md](docs/ROLES_AND_TRACKING.md).
 
 | | |
 |---|---|
-| Stack | Next.js 15 (App Router), React 19, TypeScript strict, Tailwind v4, PostgreSQL 16 + Drizzle, zod |
-| Background work | A Postgres job queue (`FOR UPDATE SKIP LOCKED`) run by a separate worker process |
-| AI (optional) | Alex, a chat assistant on Claude Sonnet (budget-capped) that reads the data, remembers earlier chats and proposes internal changes you confirm; every screen works with AI off |
-| Tests | 77 vitest tests on in-process Postgres (PGlite), covering the acceptance cases |
+| Stack | Next.js 15 (App Router), React 19, TypeScript strict, Tailwind v4, three.js (funnel), exceljs (POD), PostgreSQL 16 + Drizzle, zod |
+| Background work | A Postgres job queue (`FOR UPDATE SKIP LOCKED`) run by a worker process, or by `/api/cron/tick` on Vercel |
+| ALEX | The owner's OpenClaw agent (optional hook + agent API). There is no AI model inside the app |
+| Tests | vitest on in-process Postgres (PGlite); `npm test` |
 
-Screenshots are in [`docs/screenshots/`](docs/screenshots). The handover note (what is simulated, source-verified or blocked) is in [`docs/HANDOVER.md`](docs/HANDOVER.md).
+The handover note (what is simulated, source-verified or blocked) is in [`docs/HANDOVER.md`](docs/HANDOVER.md). The screenshots in [`docs/screenshots/`](docs/screenshots) show the pre-pivot pages.
 
 ---
 
 ## Quick start (demo mode)
 
-Demo mode loads synthetic orders, parcels and scans. A yellow banner on every page labels it. No live credentials are used.
+Demo mode loads synthetic orders, parcels and scans. A yellow banner on every page labels it. No live credentials are used, and nothing is sent to a real ALEX.
 
 ```bash
 npm ci
@@ -36,7 +41,7 @@ npm run db:seed -- --demo
 npm run dev                   # http://localhost:3000
 ```
 
-Run the worker in a second terminal (sync, briefs, SOP insights, pruning):
+Run the worker in a second terminal (sync, reconcile, retries, pruning):
 
 ```bash
 npm run worker
@@ -54,76 +59,74 @@ All accounts use the password `brezza-demo-2026`. Set `DEMO_PASSWORD` before see
 
 | Email | Role | Stores | What they do |
 |---|---|---|---|
-| `ops@demo.local` | Operations Specialist (Maya) | ME + KSA | Sends orders to ALEX (who creates the AWBs); can also update AWBs |
-| `dispatch@demo.local` | Logistics (Priya) | ME + KSA | Updates an order's AWB, which puts the tracking on Shopify; no ALEX and no Ask Alex |
-| `lead@demo.local` | Admin / Owner (Lena) | ME + KSA | Setup: users, tokens, ALEX settings; can do everything above |
-| `warehouse.me@demo.local` | Warehouse | ME | |
-| `warehouse.ksa@demo.local` | Warehouse | KSA | |
-| `cs@demo.local` | Customer Service | ME + KSA | |
-| `cs.ksa@demo.local` | Customer Service | KSA | |
+| `ops@demo.local` | Operations Specialist (Maya) | ME + KSA | Sends orders and task cards to ALEX, chats with ALEX, manages pre-order SKUs; can also update AWBs |
+| `dispatch@demo.local` | Logistics (Priya) | ME + KSA | Confirms KSA AWB contents, updates an order's AWB (tracking on Shopify); no access to ALEX |
+| `lead@demo.local` | Admin / Owner (Lena) | ME + KSA | Settings: stores, users, agent tokens, mappings; can do everything above |
+| `warehouse.me@demo.local` | Warehouse | ME | Board, funnel, POD export |
+| `warehouse.ksa@demo.local` | Warehouse | KSA | Board, funnel, POD export |
+| `cs@demo.local` | Customer Service | ME + KSA | Board, funnel, pre-orders (read) |
+| `cs.ksa@demo.local` | Customer Service | KSA | Same, KSA only |
 | `alex.openclaw@demo.local` | ALEX agent (service account) | ME + KSA | **Cannot sign in.** The account ALEX's process token belongs to |
 
-Roles and the "Update AWB" → Shopify tracking feature are specified in [docs/ROLES_AND_TRACKING.md](docs/ROLES_AND_TRACKING.md). In demo mode an AWB is saved in the app only; Shopify is never updated.
-
-The demo clock is anchored to the seed time. It produces overdue, due-today, booked/no-pickup, held, preorder, washer and carrier-exception cases, and also leaves a stale Shopify KSA feed so the "coverage incomplete" warning shows.
+In demo mode an AWB is saved in the app only; Shopify is never updated.
 
 ---
 
-## Screens
+## Pages
 
-| Screen | Path | What it is for |
-|---|---|---|
-| Overview | `/` | Bucket tiles, today's runs, SKU-basis owed units, source freshness, latest brief |
-| Dispatch queue | `/queue` | Three views: **by line** (store + order + line + SKU), **by SKU** and **by order**; bucket filters, bulk assign |
-| Order detail | `/orders/[id]` | Shopify record beside the physical evidence, components owed, split fulfilment, holds, cases, evidence, audit |
-| Washer recovery | `/washers` | BRZ0103 / BRZ0190 buckets, stock notices, oldest-first restock proposals, the old sheet compared with verified state |
-| Preorders | `/preorders` | A separate queue; ETA changes keep the original promise; release starts the SLA clock |
-| Review cases | `/review` | Conflicts and evidence review; whoever submitted evidence cannot review it |
-| Runs & documents | `/batches` | Today's carrier runs, packing lists, Orders CSV, Kuwait invoices (KWD, HS codes, origin China) |
-| Carrier health & sources | `/sources` | Connection status, sync runs, carrier exceptions, imports, status-code mappings |
-| Weekly review | `/weekly` | On-time handover KPIs by lane and store, causes, SOP proposals for Admin / Owner approval |
-| Alex | `/alex`, `/alex/c/[id]`, `/alex/briefs` | Chats (also in the sidebar), briefs, memory, AI spend |
-| Settings | `/admin` | Users, API tokens, carrier calendars, bundle map, SKU catalogue, audit log |
+The sidebar shows each page only to the roles that hold its permission (`src/lib/nav.ts`); every page and action checks the same permission on the server.
 
-The header search takes an order number or an AWB. The **All / ME / KSA** switch scopes every screen. Users limited to one store see only that store.
+| Page | Path | What it is for | Who sees it |
+|---|---|---|---|
+| Board | `/` | Kanban: New → Pre-order hold → Ready to process → Sent to ALEX → AWB created → Picked up → In transit → Delivered, plus Exception. Order cards come from Shopify (last 60 days) and move by themselves when Shopify, the carrier, ALEX or the team records something; stuck cards say why. **Send to ALEX** on Ready cards; **New task card** for work like "create AWB for FOCs" | Everyone. Task cards: all but Logistics. Send / New task card: Admin, Operations Specialist |
+| Funnel | `/funnel` | The same cards as a 3D funnel (flat fallback without WebGL or with reduced motion): how many are stuck per stage, a score and levels | Everyone |
+| Pre-orders | `/preorders` | SKUs marked pre-order (per store or all) with ETA; their orders wait in *Pre-order hold*; Add / Edit ETA / Release | Everyone reads; Admin and Operations Specialist change (`preorder.release`) |
+| KSA AWB check | `/awb-check` | GeoHaul creates the KSA fulfilments and AWBs in Shopify; confirm which SKUs (and how many) went in each new AWB. Prefilled from the fulfilment | Logistics, Operations Specialist, Admin (`awb.contents`) |
+| Chat with ALEX | `/chat` | Your own threads with ALEX (OpenClaw); replies arrive through the agent API within seconds | Admin, Operations Specialist (`openclaw.send`) |
+| POD export | `/pod` | `POD_<from>_<to>.xlsx` for a date range in the last 60 days, a store, and fulfilled or delivered date: **AWB, Quantity, SKU, Order ID** | Warehouse, Logistics, Operations Specialist, Admin (`docs.download`) |
+| Settings | `/settings` | Connections and **Sync now**, Shopify stores (Connect store), live credential check, status mappings, users, agent tokens, SKU catalog | Admin; the Operations Specialist sees it for Sync now |
+| Order | `/orders/[id]` | One order: board stage, lines, parcels and tracking, **Update AWB**, **Send to ALEX**, files from ALEX. ALEX's messages link here | From the board |
+| Login | `/login` | | |
+
+`/sources` and `/admin` redirect to `/settings`; `/orders` redirects to the board. The old pages (Queue, Needs action, Washers, Review, Runs & documents, Weekly, Team, Search, Requests to ALEX) and the in-app **Ask Alex** assistant were removed. The **All / ME / KSA** switch scopes every page; users limited to one store see only that store.
 
 ### Roles
 
 | Capability | Warehouse | Logistics | Customer Service | Operations Specialist | Admin / Owner |
 |---|:-:|:-:|:-:|:-:|:-:|
-| View the queue and assign owners; place holds; resolve cases; team KPIs | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Use the in-app Alex assistant | ✓ |  | ✓ | ✓ | ✓ |
-| See what ALEX is working on | ✓ |  | ✓ | ✓ | ✓ |
-| Send to ALEX (ALEX creates the AWB) |  |  |  | ✓ | ✓ |
+| Board, funnel, pre-orders (read) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| See task cards, ALEX's status, download ALEX's files | ✓ |  | ✓ | ✓ | ✓ |
+| Send to ALEX, create / send task cards, Chat with ALEX |  |  |  | ✓ | ✓ |
+| Mark / edit / release pre-order SKUs |  |  |  | ✓ | ✓ |
+| KSA AWB check |  | ✓ |  | ✓ | ✓ |
 | Update AWB → Shopify tracking (Shopify emails the customer) |  | ✓ |  | ✓ | ✓ |
-| Record packing evidence; stock notices; import the washer sheet | ✓ |  |  | ✓ | ✓ |
-| Import a carrier manifest | ✓ | ✓ |  | ✓ | ✓ |
-| Submit handover proof; match parcels; assign cases |  | ✓ |  | ✓ | ✓ |
-| Record split fulfilment; download documents | ✓ | ✓ |  | ✓ | ✓ |
-| Submit refund/cancel closure evidence; update preorder ETAs |  |  | ✓ | ✓ | ✓ |
-| Review evidence; approve splits and restock; confirm/release holds; release preorders |  |  |  | ✓ | ✓ |
-| Retry syncs; import Orders CSV; per-person KPIs |  |  |  | ✓ | ✓ |
-| Users, tokens, credentials, calendars, mappings, bundle map; approve SOP changes |  |  |  |  | ✓ |
+| POD export | ✓ | ✓ |  | ✓ | ✓ |
+| Sync now |  |  |  | ✓ | ✓ |
+| Stores, users, agent tokens, credentials, mappings, SKU catalog |  |  |  |  | ✓ |
 
-The table mirrors `ROLE_PERMISSIONS` in `src/auth/rbac.ts`. Only the ALEX agent service account (it cannot sign in) reports ALEX results.
+The table mirrors `ROLE_PERMISSIONS` in `src/auth/rbac.ts`. Only the ALEX agent service account (it cannot sign in) reports ALEX's results, uploads files and replies in chat.
 
-Permissions are enforced on the server in every action and query (`src/auth/rbac.ts`); the UI only hides controls.
+---
+
+## ALEX (OpenClaw)
+
+Details: [docs/ALEX.md](docs/ALEX.md). Setup: [docs/DEPLOY.md §5](docs/DEPLOY.md#5-connecting-alex-openclaw). ALEX's skill: [`integrations/openclaw/bb-dispatch/SKILL.md`](integrations/openclaw/bb-dispatch/SKILL.md).
+
+- **Orders**: "Send to ALEX" saves a processing request and, when `OPENCLAW_HOOK_URL` / `OPENCLAW_HOOK_TOKEN` are set, posts a short message (store, order number, SKU × qty, links; no customer data) to ALEX's gateway.
+- **Task cards**: the team enters title, SKU lines, an instruction and the recipient (stored encrypted). The message to ALEX has no recipient; ALEX reads it with its token from `GET /api/agent/v1/tasks/{id}` (audited), books the shipment with its own tools and calls back `POST tasks/{id}/result` (`acknowledged` / `processed` with the AWB and carrier / `failed`). An SMSA AWB is added to tracking, so the card follows its scans to Delivered.
+- **Documents**: ALEX uploads AWB labels and invoices (`POST tasks/{id}/documents`, `POST process-requests/{id}/items/{orderId}/documents`; raw PDF / PNG / JPEG, ≤ 4 MB, ≤ 10 per card). The team downloads them from the card or the order page.
+- **Chat**: `/chat` messages go to ALEX the same way; ALEX replies with `POST chat/{threadId}/messages` (or collects unanswered ones from `GET chat/pending`).
+- **Retention**: a task's recipient details and the files ALEX uploaded are deleted 30 days after the task (or hand-off item) closes, by the nightly prune job.
+
+## Agent API
+
+`/api/agent/v1/...` with `Authorization: Bearer bbd_…`. The Admin / Owner creates tokens under **Settings → Agent tokens (ALEX)**; they are stored hashed, scoped to the stores of their user, rate-limited (`AGENT_RATE_LIMIT_PER_MINUTE`) and revocable. Read endpoints (`summary`, `queue`, `skus`, `orders/{n}`, `cases`, `washers`, `weekly`, `awb/{awb}`) return minimised data. Tokens with the **process** scope, for the ALEX agent account, can also use the `process-requests`, `tasks` and `chat` endpoints above. Every other write returns 405. `GET /api/agent/v1/` lists all endpoints.
 
 ---
 
 ## Reconciliation in one paragraph
 
-Each Shopify line is expanded into **obligations**, one per physical SKU (bundle map × quantity). Its current quantity already has refunds and removals subtracted, once. Carrier parcels are matched to orders only by **exact identifiers**: store-prefixed reference, Shopify tracking number, or a manifest. A bare number that exists in both stores goes to review and is never guessed. Allocations hold units per parcel, and a master AWB plus its pieces never count twice. Handover is the **earliest verified possession scan**; a label, a Shopify fulfilment or a GeoHaul consignment is not proof. The deadline is the cutoff of the **next working day** after the item became eligible, from the carrier's versioned calendar in Asia/Dubai time. The same bucket definition drives the counts and the queue, so the numbers always agree. More detail is in [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md).
-
-### Split fulfilment (1 sold unit, 2 SKUs)
-
-On the order page, **Split fulfilment** records that some components of a bundle ship now and the rest stay owed. Each split stores the AWB, the reason, the components shipping now and later, and the standalone value to declare. Bundle policies decide what is allowed:
-
-- **FPA + washer**: FPA may ship alone (washer owed); the washer may not ship first.
-- **Washer + tablets**: no exception. If Shopify marks it fulfilled while a component is still owed, a review case opens.
-- **No policy**: the split needs approval by the Operations Specialist or Admin / Owner.
-
----
+Each Shopify line is expanded into **obligations**, one per physical SKU (bundle map × quantity). Its current quantity already has refunds and removals subtracted, once. Carrier parcels are matched to orders only by **exact identifiers**: store-prefixed reference, Shopify tracking number, or a manifest. A bare number that exists in both stores goes to review and is never guessed. Allocations hold units per parcel, and a master AWB plus its pieces never count twice. Handover is the **earliest verified possession scan**; a label, a Shopify fulfilment or a GeoHaul consignment is not proof. The deadline is the cutoff of the **next working day** after the item became eligible, from the carrier's versioned calendar in Asia/Dubai time. The board and the funnel read the same derived stages (`src/domain/kanban.ts`), so their numbers always agree. Pre-order SKUs are applied here too: a still-owed item of an active pre-order SKU is held as a pre-order. More detail is in [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md).
 
 ## Configuration
 
@@ -134,12 +137,14 @@ Copy `.env.example` to `.env`. Secrets are read only on the server: they are nev
 | Core | `DATABASE_URL`, `DB_POOL_MAX`, `APP_BASE_URL`, `LOG_LEVEL`, `INSECURE_COOKIES` | Leave `INSECURE_COOKIES=false` in production |
 | Demo | `DEMO_MODE`, `DEMO_PASSWORD`, `ALLOW_DEMO_IN_PRODUCTION`, `LIVE_CREDENTIAL_CHECK` | Demo is refused under `NODE_ENV=production` unless explicitly allowed |
 | First admin | `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | Used once by `db:seed -- --live` |
-| Shopify | `SHOPIFY_API_VERSION`, `SHOPIFY_{ME,KSA}_SHOP_DOMAIN` plus **either** `_ACCESS_TOKEN` **or** `_CLIENT_ID` + `_CLIENT_SECRET`; `SHOPIFY_COD_APPROVED_TAG` | Scopes: `read_orders`, `read_all_orders`, `read_products` |
+| Shopify | `SHOPIFY_API_VERSION`, `SHOPIFY_{ME,KSA}_SHOP_DOMAIN` plus **either** `_ACCESS_TOKEN` **or** `_CLIENT_ID` + `_CLIENT_SECRET` (or the shared `SHOPIFY_CLIENT_ID` / `_SECRET` with **Connect store**, docs/SHOPIFY_CONNECT.md); `SHOPIFY_COD_APPROVED_TAG` | Scopes: `read_orders`, `read_all_orders`, `read_products` |
 | Shopify tracking (Update AWB) | `SHOPIFY_TRACKING_WRITE_ENABLED` (default `false`), `SMSA_PUBLIC_TRACK_URL`, `GEOHAUL_PUBLIC_TRACK_URL` | Extra scopes: `read_/write_merchant_managed_fulfillment_orders`, `read_/write_third_party_fulfillment_orders`. Production scope only; never writes in demo. See docs/HANDOVER.md |
 | SMSA | `SMSA_{UAE,KSA}_BASE_URL`, `SMSA_{UAE,KSA}_API_KEY`, `SMSA_ENDPOINT_VERIFIED` | Coverage stays incomplete until the endpoint and scan codes are verified |
-| GeoHaul | — | Not connected until GeoHaul supplies API documentation |
-| Alex | `ANTHROPIC_API_KEY`, `ALEX_MODEL` (Sonnet only), `ALEX_*_BUDGET_USD`, `TDAI_*` | Empty key → rule-based answers and briefs; see docs/ALEX.md |
-| Worker | `SYNC_INTERVAL_MINUTES` (default 15), `SYNC_TIME_BUDGET_MS` (default 40000), `OPS_WINDOW_DAYS` (default 90, clamped 30–90 (never wider than the owner's 90 days): only orders placed in this many days are imported, tracked and shown), `WORKER_CONCURRENCY`, `AGENT_RATE_LIMIT_PER_MINUTE` | Syncs are time-budgeted and resumable (docs/DEPLOY.md §3) |
+| GeoHaul | `GEOHAUL_PUBLIC_TRACK_URL` (optional) | No API: KSA AWBs and their progress come from the KSA Shopify store, where GeoHaul creates the fulfilments |
+| ALEX (OpenClaw) | `OPENCLAW_HOOK_URL`, `OPENCLAW_HOOK_TOKEN`, `OPENCLAW_AGENT_ID`, `OPENCLAW_DELIVER`, `OPENCLAW_TIMEOUT_SECONDS`, `OPENCLAW_ALLOW_IN_DEMO` | Optional; without the hook, work is saved and ALEX collects it with its token. docs/ALEX.md, docs/DEPLOY.md §5 |
+| Encryption | `TOKEN_ENCRYPTION_KEY` (+ `_PREVIOUS`, `_VERSION`) | Shopify tokens from Connect store and task-card recipients; falls back to a key derived from `SHOPIFY_CLIENT_SECRET` |
+| Removed | `ANTHROPIC_API_KEY`, `ALEX_ENABLED`, `ALEX_MODEL`, other `ALEX_*`, `TDAI_*` | **No longer read** (Ask Alex was removed). Delete them from Vercel |
+| Worker | `SYNC_INTERVAL_MINUTES` (default 15), `SYNC_TIME_BUDGET_MS` (default 40000), `OPS_WINDOW_DAYS` (default 60, clamped 30–90: only orders placed in this many days are imported, tracked and shown; the board, funnel and POD cover the last 60 days), `WORKER_CONCURRENCY`, `AGENT_RATE_LIMIT_PER_MINUTE` | Syncs are time-budgeted and resumable (docs/DEPLOY.md §3) |
 
 The connector set-up for each source is in [`docs/CONNECTORS.md`](docs/CONNECTORS.md).
 
@@ -153,13 +158,15 @@ npm run build && npm run start:prod
 npm run worker                 # separate process
 ```
 
-Sign in as the bootstrap admin, create the team's users under **Settings**, then clear `BOOTSTRAP_ADMIN_PASSWORD` from the environment.
+Sign in as the bootstrap admin, create the team's users under **Settings → Users**, then clear `BOOTSTRAP_ADMIN_PASSWORD` from the environment.
 
 ---
 
 ## Vercel + Supabase
 
 See [docs/DEPLOY.md](docs/DEPLOY.md): Next.js on Vercel (bom1) with Supabase Postgres through the transaction pooler; the build applies migrations, `/api/cron/tick` runs scheduled jobs.
+
+Migrations of this version: `0010_ops_board_pivot` adds the task-card, document, pre-order SKU and chat tables (additive only, RLS on); `0011_reread_shopify_window` re-reads every Shopify order of the window once, so earlier orders get the KSA / GeoHaul rules. Nothing is dropped. After deploying, delete `ANTHROPIC_API_KEY`, `ALEX_ENABLED`, `ALEX_MODEL` and the other `ALEX_*` / `TDAI_*` variables from Vercel.
 
 ## Docker
 
@@ -170,7 +177,7 @@ docker compose up --build      # db + web (:3000) + worker
 ```
 
 - **web** runs `node scripts/start.mjs`: it applies pending migrations, then starts Next.js. The container healthcheck hits `/api/ready`.
-- **worker** runs `tsx src/worker/index.ts` and stops cleanly on SIGTERM.
+- **worker** runs `tsx src/worker/index.ts` (sync, reconcile, retries of messages to ALEX, nightly prune) and stops cleanly on SIGTERM.
 - The image runs as a non-root user and holds no secrets. Pass them at runtime through the environment or your platform's secret store.
 
 Health endpoints:
@@ -192,24 +199,9 @@ Health endpoints:
 | `npm run db:seed -- --demo [--reset]` / `-- --live` | Seed demo data / base configuration and first admin |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | vitest (PGlite; no external services) |
-| `npm run screenshots` | Re-capture `docs/screenshots/` against a running demo on :3000 |
+| `npm run screenshots` | Re-capture `docs/screenshots/` against a running demo on :3000 (the committed images predate the pivot) |
 
 CI (`.github/workflows/ci.yml`) runs typecheck, tests, a migration drift check and a production build.
-
----
-
-## Alex and the agent API
-
-- **Alex** (`/alex`, details in docs/ALEX.md) proposes internal changes only with your Confirm, and answers from tools: queue summary, queue list, SKU summary, order, review cases, washers, weekly KPIs, AWB tracking.
-  - Answers name the store, order, SKU, quantity, owner, due time, reason, a link and data freshness.
-  - Briefs run at 09:30 Mon–Sat and 14:30 Mon–Fri (Gulf time).
-  - SOP proposals are written for Admin / Owner approval and never applied automatically.
-  - The model receives no customer names, contact details, addresses, payment details or ID numbers. Imported notes and carrier text are passed as data, never as instructions.
-- **Agent API**: `GET /api/agent/v1/...` with `Authorization: Bearer bbd_…`.
-  - The Admin / Owner creates tokens under Settings → API tokens. Tokens are stored hashed, scoped to the stores of the user they are issued for, and rate-limited.
-  - The API is read-only, except one POST for tokens with the **process** scope: `process-requests/{id}/items/{orderId}/result`, where ALEX (OpenClaw) reports what it did with its own tools. Every other write returns 405. Existing tokens stay read-only.
-- **Send to ALEX** (Operations Specialist, Admin / Owner): saves a processing request for pending orders and, when `OPENCLAW_HOOK_URL` / `OPENCLAW_HOOK_TOKEN` are set, notifies the owner's OpenClaw agent ALEX, who books AWBs with its own tools. The app never books anything itself. Setup: docs/DEPLOY.md §5. Not the same as **Ask Alex**, the in-app assistant.
-- **OpenClaw skill**: [`integrations/openclaw/bb-dispatch/SKILL.md`](integrations/openclaw/bb-dispatch/SKILL.md) wraps the agent API, so an OpenClaw agent can answer dispatch questions with the same rules.
 
 ---
 
@@ -219,16 +211,17 @@ CI (`.github/workflows/ci.yml`) runs typecheck, tests, a migration drift check a
 src/
   adapters/   shopify · smsa · geohaul (one adapter per source; fixture and live modes)
   sync/       backfill + incremental sync engine, idempotent writer, watermarks
-  reconcile/  obligation build, matching, allocation, handover, case detection
-  domain/     pure rules: calendar/SLA, eligibility, quantities, splits, washers, KPIs
-  services/   actor-checked application services (queries, actions, imports, demo)
-  exports/    Orders CSV, packing list, Kuwait invoice
-  alex/       assistant, tools, briefs, SOP insights
-  agent/      agent API (read-only + process-request results)
+  reconcile/  obligation build, matching, allocation, handover, pre-order SKUs, case detection
+  domain/     pure rules: kanban stages, funnel game, window, retention, SLA, quantities, …
+  services/   actor-checked services (board, kanban, ops-tasks, openclaw, openclaw-chat,
+              documents, preorder-skus, awb-contents, pod, tracking, settings, …)
+  exports/    Orders CSV and document helpers
+  agent/      agent API (reads; ALEX's results, files and chat replies) and its read tools
   worker/     job queue, scheduler, worker loop
-  app/        Next.js routes, server actions, API routes
+  app/        Next.js pages, server actions, API routes
+  components/ board, funnel, chat, pre-orders, awb-check, pod, orders, shell, ui
   db/         Drizzle schema, client, migrator
-drizzle/      SQL migrations
+drizzle/      SQL migrations (0010 pivot tables, 0011 one-time Shopify re-read)
 tests/        domain, scenario and workflow tests
-docs/         handover, connectors, data model, runbook, screenshots
+docs/         pivot, ALEX, deploy, connectors, data model, runbook, handover
 ```

@@ -6,6 +6,7 @@
  */
 import type * as s from "@/db/schema";
 import { DEFAULT_GEOHAUL_CALENDAR, DEFAULT_SMSA_CALENDAR } from "@/domain/calendar";
+import { shopifyStatusMappings } from "@/domain/shopify-fulfillment-status";
 
 export const STORES: (typeof s.stores.$inferInsert)[] = [
   // Store business rules live in these columns (and in carrier_accounts / lanes), not in code:
@@ -79,6 +80,8 @@ export const LIVE_STATUS_MAPPINGS: Omit<typeof s.statusMappings.$inferInsert, "i
   { carrier: "smsa", rawCode: "RTS", mappedStatus: "returned", verified: false, source: "Third-party SMSA client (return completed)" },
   { carrier: "smsa", rawCode: "SMS", mappedStatus: "notification", verified: false, source: "Third-party SMSA client" },
   { carrier: "smsa", rawCode: "ADV", mappedStatus: "notification", verified: false, source: "Third-party SMSA client" },
+  // GeoHaul has no API here: its progress is Shopify's fulfilment status (src/domain/shopify-fulfillment-status.ts).
+  ...shopifyStatusMappings("geohaul"),
 ];
 
 /** Demo-only codes used by the synthetic fixtures. Marked verified ONLY inside demo data. */
@@ -96,6 +99,7 @@ export const DEMO_STATUS_MAPPINGS: Omit<typeof s.statusMappings.$inferInsert, "i
   { carrier: "geohaul", rawCode: "GH-TRANSIT", mappedStatus: "in_transit", verified: true, source: "DEMO placeholder" },
   { carrier: "geohaul", rawCode: "GH-DELIVERED", mappedStatus: "delivered", verified: true, source: "DEMO placeholder" },
   { carrier: "geohaul", rawCode: "GH-COLLECT-REQ", mappedStatus: "label_created", verified: false, source: "DEMO placeholder — unverified: consignment creation is NOT pickup" },
+  ...shopifyStatusMappings("geohaul"),
 ];
 
 export const CONNECTIONS: (typeof s.sourceConnections.$inferInsert)[] = [

@@ -21,7 +21,7 @@ export function hasDatabaseUrl() {
  * server (NEXT_RUNTIME, which Next compiles into server code; never the worker, the build
  * scripts or tests), with DEMO_EMBEDDED_DB=true, DEMO_MODE=true and no database URL at all.
  * A real database always wins.
- * Single source of truth for the rule (db client, instrumentation, env validation, Alex, UI).
+ * Single source of truth for the rule (db client, instrumentation, env validation, UI).
  */
 export function isEmbeddedDemoDb() {
   return process.env.NEXT_RUNTIME === "nodejs" && process.env.DEMO_EMBEDDED_DB === "true" && isDemoMode() && !hasDatabaseUrl();

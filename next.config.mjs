@@ -1,7 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   poweredByHeader: false,
-  serverExternalPackages: ["postgres", "@electric-sql/pglite", "bcryptjs"],
+  serverExternalPackages: ["postgres", "@electric-sql/pglite", "bcryptjs", "exceljs"],
   // Embedded demo database (DEMO_EMBEDDED_DB=true): PGlite reads its .wasm/.data files from
   // its own dist folder and the migrator reads ./drizzle at runtime; neither is visible to
   // static file tracing, so ship them with every server function.

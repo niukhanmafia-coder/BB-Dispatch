@@ -1,6 +1,8 @@
 /**
  * Admin GraphQL queries. Field names were checked against the Admin GraphQL schema
- * (Order, LineItem, Refund/RefundLineItem, Fulfillment, AppInstallation). Customer name,
+ * (Order, LineItem, Refund/RefundLineItem, Fulfillment, AppInstallation). Fulfillment
+ * displayStatus / inTransitAt / deliveredAt / estimatedDeliveryAt are read (queries only) so
+ * delivery progress of AWBs made by a carrier app in Shopify (KSA: GeoHaul) is known. Customer name,
  * email and full address are not requested; address1/phone are read only to compute a
  * "shipping details present" boolean and are never stored.
  *
@@ -62,6 +64,10 @@ const orderFields = (nested: number) => /* GraphQL */ `
           id
           status
           createdAt
+          displayStatus
+          inTransitAt
+          deliveredAt
+          estimatedDeliveryAt
           trackingInfo { company number }
           fulfillmentLineItems(first: ${nested}) { pageInfo { hasNextPage } nodes { quantity lineItem { id } } }
         }

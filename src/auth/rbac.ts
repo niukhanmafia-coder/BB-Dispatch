@@ -7,8 +7,9 @@
  *   Operations Specialist  runs the day and is the person who creates AWBs through ALEX
  *                          ("Send to ALEX"); can also update AWBs / Shopify tracking
  *   Logistics (dispatch)   updates order AWBs and pushes them to Shopify as tracking (the
- *                          customer is notified by Shopify); carrier handover, splits. No
- *                          access to ALEX or the in-app Alex assistant
+ *                          customer is notified by Shopify); confirms the SKUs in each KSA
+ *                          AWB (awb.contents); carrier handover, splits. No
+ *                          access to ALEX
  *   Warehouse              confirms physical SKU/quantity and allocation (packing, restock)
  *   Customer Service       owns ETA follow-up and refund exceptions
  *   ALEX agent             service account the owner's OpenClaw agent token acts as: reads
@@ -46,7 +47,6 @@ export type Permission =
   | "admin.credentials"
   | "sop.approve"
   | "docs.download"
-  | "alex.use"
   | "parcel.match"
   // OpenClaw hand-off ("Send to ALEX") and the plain-language team pages
   | "openclaw.view"
@@ -57,14 +57,16 @@ export type Permission =
   // Save an AWB on an order and push it to Shopify as tracking (customer notified)
   | "tracking.update"
   // Add / edit stores and connect or disconnect their Shopify ("Connect store"): Admin / Owner only
-  | "stores.manage";
+  | "stores.manage"
+  // KSA AWB check: confirm which SKUs (and how many) went in each AWB (Logistics, Ops, Admin)
+  | "awb.contents";
 
 const ALL: Permission[] = [
   "queue.view", "queue.assign", "evidence.packing", "evidence.handover.submit", "evidence.review", "evidence.closure.submit",
   "hold.place", "hold.confirm", "hold.release", "stock.notice", "restock.decide", "preorder.eta", "preorder.release",
   "split.record", "split.approve", "case.resolve", "case.assign", "sync.retry", "import.ledger", "import.manifest", "import.orders",
-  "admin.users", "admin.calendars", "admin.mappings", "admin.components", "admin.tokens", "admin.credentials", "sop.approve", "docs.download", "alex.use", "parcel.match",
-  "openclaw.view", "openclaw.send", "openclaw.report", "kpi.team", "kpi.people", "tracking.update", "stores.manage",
+  "admin.users", "admin.calendars", "admin.mappings", "admin.components", "admin.tokens", "admin.credentials", "sop.approve", "docs.download", "parcel.match",
+  "openclaw.view", "openclaw.send", "openclaw.report", "kpi.team", "kpi.people", "tracking.update", "stores.manage", "awb.contents",
 ];
 
 /** Admin-only configuration and security rights the Operations Specialist does not get. */
@@ -76,10 +78,10 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
   // Owner decision (§I.2): the Admin / Owner keeps "Send to ALEX".
   admin: ALL.filter((p) => !AGENT_ONLY.includes(p)),
   ops_manager: ALL.filter((p) => !LEAD_ONLY.includes(p) && !AGENT_ONLY.includes(p)),
-  warehouse: ["queue.view", "queue.assign", "evidence.packing", "hold.place", "stock.notice", "import.manifest", "import.ledger", "split.record", "case.resolve", "docs.download", "alex.use", "openclaw.view", "kpi.team"],
-  // Logistics: no alex.use and no openclaw.* (owner request: no access to ALEX).
-  dispatch: ["queue.view", "queue.assign", "evidence.handover.submit", "hold.place", "split.record", "case.resolve", "case.assign", "docs.download", "parcel.match", "import.manifest", "kpi.team", "tracking.update"],
-  customer_service: ["queue.view", "queue.assign", "evidence.closure.submit", "preorder.eta", "hold.place", "case.resolve", "alex.use", "openclaw.view", "kpi.team"],
+  warehouse: ["queue.view", "queue.assign", "evidence.packing", "hold.place", "stock.notice", "import.manifest", "import.ledger", "split.record", "case.resolve", "docs.download", "openclaw.view", "kpi.team"],
+  // Logistics: no openclaw.* (owner request: no access to ALEX).
+  dispatch: ["queue.view", "queue.assign", "evidence.handover.submit", "hold.place", "split.record", "case.resolve", "case.assign", "docs.download", "parcel.match", "import.manifest", "kpi.team", "tracking.update", "awb.contents"],
+  customer_service: ["queue.view", "queue.assign", "evidence.closure.submit", "preorder.eta", "hold.place", "case.resolve", "openclaw.view", "kpi.team"],
   openclaw_agent: ["queue.view", "openclaw.report"],
 };
 

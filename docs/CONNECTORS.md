@@ -23,8 +23,9 @@ Adapters only read; none of them calls a write endpoint. When a source is missin
   - Auth failures (401/403) are never retried.
 - A run that fails or stops part-way keeps what it already wrote but **does not advance the watermark**, so the next run picks up the same window.
 - Records that fail schema validation are rejected and counted. The run is marked `partial` and coverage incomplete.
-- Every run is recorded in `sync_runs` and shown under **Carrier health & sources**. Lead/Admin can retry a source from there.
-- To test the saved Shopify/SMSA credentials without syncing (also in demo mode), an admin uses **Sources → Live credentials → Check live credentials**; see docs/DEPLOY.md, "Check live credentials".
+- Every run is recorded in `sync_runs` and shown under **Settings → Connections**. The Admin / Owner and the Operations Specialist (`sync.retry`) can press **Sync now** there.
+- Only orders placed in the operations window (`OPS_WINDOW_DAYS`, default 60 days) are imported and tracked.
+- To test the saved Shopify/SMSA credentials without syncing (also in demo mode), an admin uses **Settings → Live credentials → Check live credentials**; see docs/DEPLOY.md, "Check live credentials".
 
 ---
 
@@ -61,16 +62,31 @@ Required access scopes:
 | `read_all_orders` | Orders older than 60 days, for backfill and the weekly review. Shopify must grant it for the app. |
 | `read_products` | SKU and variant lookups for the bundle map |
 
-No write scope is needed. Do not grant one.
+No other write scope is needed. The only write scopes are the fulfillment-order scopes for **Update AWB** (docs/ROLES_AND_TRACKING.md); grant nothing else.
 
 `SHOPIFY_COD_APPROVED_TAG` (default `cod-approved`) is the order tag that marks a cash-on-delivery order as cleared for dispatch. Confirm the tag the CS team actually uses.
 
+### Fulfilment status and the KSA / GeoHaul AWBs
+
+The sync also reads each fulfilment's `displayStatus`, `inTransitAt`, `deliveredAt` and
+`estimatedDeliveryAt` (migration 0010). GeoHaul is connected to the KSA Shopify store and
+creates the KSA fulfilments and AWBs there, so:
+
+- a fulfilment whose tracking company names no known carrier ("Other", empty) gets a parcel on
+  the store's default carrier (KSA: GeoHaul);
+- Shopify's fulfilment status (in transit / out for delivery / delivered) moves GeoHaul
+  parcels on the board, because GeoHaul has no API here;
+- the **Logistics** coordinator confirms which SKUs (and how many) went in each new KSA AWB on
+  **KSA AWB check** (`/awb-check`).
+
+Migration `0011_reread_shopify_window` re-reads every order of the window once so orders
+synced earlier get these rules (docs/DEPLOY.md §3).
+
 ### Historical orders without API access
 
-**Runs & documents → Imports** accepts a Shopify Orders CSV export. It fills gaps only:
-
-- It never overwrites an order already synced from the API.
-- Each batch records the limits of the CSV format, e.g. no fulfillment line detail.
+The Shopify Orders CSV import (`src/services/imports.ts`) fills gaps only and never
+overwrites an order already synced from the API. It has no page in the app since the pivot
+(docs/PIVOT.md).
 
 ---
 
@@ -92,7 +108,7 @@ To complete it:
 2. Set the env vars and `SMSA_ENDPOINT_VERIFIED=true`.
 3. Under Settings → Status mappings, map the pickup/possession codes and mark them verified.
 
-**AWB label PDFs**: no verified read-only label endpoint exists, and the app must not create AWBs. Labels stay in the SMSA portal. AWB numbers can be pasted into **Carrier health & sources → Track AWBs**, or imported with the packing manifest.
+**AWB label PDFs**: no verified read-only label endpoint exists, and the app must not create AWBs. Labels stay in the SMSA portal. AWB numbers reach tracking from Shopify fulfilments, from **Update AWB** on the order page, or from ALEX's task-card results.
 
 ---
 
@@ -108,9 +124,9 @@ GeoHaul has not supplied API documentation, and endpoints are not guessed. The a
 - status-code list;
 - history window.
 
-Consignment creation is **never** treated as pickup. The GeoHaul calendar in Settings is a labelled placeholder until GeoHaul confirms pickup days and cutoff.
+Consignment creation is **never** treated as pickup. The GeoHaul calendar is a labelled placeholder until GeoHaul confirms pickup days and cutoff.
 
-Until then, GeoHaul handover can be recorded as evidence: a manifest, or a signed pickup sheet. The submitter cannot review their own evidence; a Lead reviews it.
+Until then, KSA progress comes from the Shopify fulfilment status that GeoHaul's Shopify app sets (above).
 
 **Public tracking link (for people).** KSA parcels show a "Track on GeoHaul ↗" link to
 `https://app.geohaulexpress.com/public/track?awb=<AWB>` (override with `GEOHAUL_PUBLIC_TRACK_URL`,
@@ -122,31 +138,29 @@ a "Track on SMSA ↗" link only when `SMSA_PUBLIC_TRACK_URL` is set (no default;
 
 ## Warehouse records
 
-| Source | How it arrives | Effect |
-|---|---|---|
-| Packing manifest (CSV) | Imports → Manifest | Packing evidence per AWB, SKU and quantity. Bad rows are reported; re-importing the same rows changes nothing. |
-| Washer sheet (CSV) | Imports → Washer ledger | **Reference only.** Compared with verified state on the Washer recovery page. It never changes quantities and is never written back to the Google Sheet. |
-| Stock notices | Washer recovery → Stock notices | Out-of-stock / restock notices that drive washer eligibility and oldest-first restock proposals |
+The packing-manifest, washer-sheet and stock-notice imports (`src/services/imports.ts`) and
+their rules are unchanged, but since the pivot they have no page in the app (docs/PIVOT.md).
+Packing per AWB in KSA is now confirmed on **KSA AWB check** (allocations with source
+`logistics_confirmation`).
 
 ---
 
-## Alex (Claude API)
-
-Optional. Set `ANTHROPIC_API_KEY` to enable AI answers and briefs; leave it empty to run rule-based. Only Claude Sonnet models are accepted (`ALEX_MODEL`, default `claude-sonnet-5-5`), with monthly, daily and per-user spending caps. Alex reads through its tools and can only propose internal changes that the user confirms. The data it sends is minimised (see the README). Details: docs/ALEX.md.
-
 ## Agent API
 
-`GET /api/agent/v1/{summary|queue|skus|orders/{n}|cases|washers|weekly|awb/{awb}|brief/latest}`
+`GET /api/agent/v1/{summary|queue|skus|orders/{n}|cases|washers|weekly|awb/{awb}}`
+(`GET /api/agent/v1/` lists every endpoint with a description).
 
 - Auth: `Authorization: Bearer bbd_…`.
-- Tokens are created by Lead/Admin, stored as SHA-256 hashes and scoped to the stores of the user they are issued for. They can be revoked.
+- Tokens are created by the Admin / Owner under **Settings → Agent tokens (ALEX)**, stored as SHA-256 hashes and scoped to the stores of the user they are issued for. They can be revoked.
 - Rate limit: `AGENT_RATE_LIMIT_PER_MINUTE` per token.
-- Write methods return 405, except `POST process-requests/{id}/items/{orderId}/result` for tokens with the **process** scope (created with "Can report processing results" ticked). Existing tokens are read-only.
-- Process-scope endpoints: `GET process-requests`, `GET process-requests/{id}`, the POST above. See integrations/openclaw/bb-dispatch/SKILL.md.
+- Tokens with the **process** scope ("Let ALEX work on task cards and orders and report results"), whose user has the role **ALEX agent (service account)**, can also use:
+  - `GET process-requests`, `GET process-requests/{id}`, `POST process-requests/{id}/items/{orderId}/result`, `POST process-requests/{id}/items/{orderId}/documents`;
+  - `GET tasks`, `GET tasks/{id}` (with the recipient; audited), `POST tasks/{id}/result`, `POST tasks/{id}/documents`;
+  - `GET chat/pending`, `POST chat/{threadId}/messages`.
+- Every other write returns 405. Read-only tokens stay read-only. Details: docs/ALEX.md and integrations/openclaw/bb-dispatch/SKILL.md.
 
-## ALEX (OpenClaw) — order processing hand-off
+## ALEX (OpenClaw)
 
-Two different things share the name:
+ALEX is the owner's own OpenClaw agent. It processes orders and task cards (AWBs, labels, invoices) with its own tools and chats with the team on **Chat with ALEX**. The app saves the work and, when `OPENCLAW_HOOK_URL` and `OPENCLAW_HOOK_TOKEN` are set, POSTs a short message (no customer data) to ALEX's gateway `/hooks/agent`; ALEX calls back through the agent API. In code, DB tables, permissions and env this side is called `openclaw`. Details: docs/ALEX.md; setup: docs/DEPLOY.md §5.
 
-- **Ask Alex** — the in-app assistant (Claude API, `/alex`, docs/ALEX.md).
-- **ALEX (OpenClaw)** — the owner's own OpenClaw agent that processes orders and AWBs with its own tools. "Send to ALEX" saves a processing request and, when `OPENCLAW_HOOK_URL` and `OPENCLAW_HOOK_TOKEN` are set, POSTs a short message (no customer data) to ALEX's gateway `/hooks/agent`. ALEX reports results back through the agent API. In code, DB tables, permissions and env this side is called `openclaw`. Setup: docs/DEPLOY.md §5.
+The in-app Anthropic assistant "Ask Alex" was removed; `ANTHROPIC_API_KEY` and `ALEX_*` are no longer read.

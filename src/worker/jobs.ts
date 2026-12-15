@@ -7,22 +7,24 @@ import { errorText } from "@/lib/errors";
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
-import { OPS_TZ, localDate, weekdayOf, zonedParts } from "@/domain/time";
+import { OPS_TZ, localDate, zonedParts } from "@/domain/time";
 import { syncAll, syncPassInProgress } from "@/services/sync";
-import { generateBrief, sopInsights } from "@/alex/alex";
-import { briefStoreScopes, systemActor } from "@/services/stores";
 import { reconcile } from "@/reconcile/engine";
 import { log } from "@/lib/log";
 import { refreshOpenClawItems, retryFailedOpenClawNotifies } from "@/services/openclaw";
+import { purgeExpiredDocuments, purgeTaskRecipients, retryFailedTaskNotifies } from "@/services/ops-tasks";
+import { retryFailedChatNotifies } from "@/services/openclaw-chat";
 import { sweepExpiredTrackingLocks } from "@/services/tracking";
 
-export type JobType = "sync_all" | "brief" | "sop_insights" | "reconcile" | "prune";
+export type JobType = "sync_all" | "reconcile" | "prune";
 
-export const BRIEF_SLOTS = [
-  { slot: "09:30", days: ["mon", "tue", "wed", "thu", "fri", "sat"] },
-  { slot: "14:30", days: ["mon", "tue", "wed", "thu", "fri"] },
-] as const;
-export const SOP_SLOT = "18:00";
+/**
+ * Job types of the removed in-app assistant. Rows already queued in a database are claimed
+ * and closed as "done" without doing anything; nothing enqueues them any more.
+ */
+export const RETIRED_JOB_TYPES = ["brief", "sop_insights"] as const;
+type RetiredJobType = (typeof RETIRED_JOB_TYPES)[number];
+const isRetired = (t: string): t is RetiredJobType => (RETIRED_JOB_TYPES as readonly string[]).includes(t);
 
 export async function enqueue(db: DB, type: JobType, payload: Record<string, unknown> = {}, opts: { dedupeKey?: string; runAt?: Date; maxAttempts?: number } = {}) {
   const rows = await db
@@ -54,13 +56,6 @@ export async function schedule(db: DB, now: Date, intervalMinutes: number) {
   const date = localDate(now, OPS_TZ);
   const p = zonedParts(now, OPS_TZ);
   const hhmm = `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`;
-  const day = weekdayOf(date);
-  for (const b of BRIEF_SLOTS) {
-    if ((b.days as readonly string[]).includes(day) && hhmm >= b.slot && hhmm < addMinutes(b.slot, 60)) {
-      if (await enqueue(db, "brief", { slot: b.slot }, { dedupeKey: `brief:${date}:${b.slot}`, maxAttempts: 2 })) created.push(`brief ${b.slot}`);
-    }
-  }
-  if (hhmm >= SOP_SLOT && hhmm < addMinutes(SOP_SLOT, 60) && (await enqueue(db, "sop_insights", {}, { dedupeKey: `sop:${date}` }))) created.push("sop_insights");
   if (hhmm >= "03:00" && hhmm < "04:00" && (await enqueue(db, "prune", {}, { dedupeKey: `prune:${date}` }))) created.push("prune");
   return created;
 }
@@ -74,17 +69,11 @@ async function pendingJob(db: DB, type: JobType) {
   return rows.length > 0;
 }
 
-function addMinutes(hhmm: string, n: number) {
-  const [h, m] = hhmm.split(":").map(Number);
-  const t = h * 60 + m + n;
-  return `${String(Math.min(23, Math.floor(t / 60))).padStart(2, "0")}:${String(t >= 24 * 60 ? 59 : t % 60).padStart(2, "0")}`;
-}
-
 /**
  * Claim one due job (optionally only of the given types). Stale locks (worker crashed
  * mid-job) are reclaimed after 30 minutes.
  */
-export async function claim(db: DB, workerId: string, opts: { types?: readonly JobType[] } = {}) {
+export async function claim(db: DB, workerId: string, opts: { types?: readonly (JobType | RetiredJobType)[] } = {}) {
   if (opts.types && !opts.types.length) return null;
   const typeFilter = opts.types ? sql`and type in (${sql.join(opts.types.map((t) => sql`${t}`), sql`, `)})` : sql``;
   const res = await db.execute(sql`
@@ -99,7 +88,7 @@ export async function claim(db: DB, workerId: string, opts: { types?: readonly J
       limit 1
     )
     returning id, type, payload, attempts, max_attempts`);
-  const rows = (Array.isArray(res) ? res : (res as { rows: unknown[] }).rows) as { id: number; type: JobType; payload: Record<string, unknown>; attempts: number; max_attempts: number }[];
+  const rows = (Array.isArray(res) ? res : (res as { rows: unknown[] }).rows) as { id: number; type: JobType | RetiredJobType; payload: Record<string, unknown>; attempts: number; max_attempts: number }[];
   return rows[0] ?? null;
 }
 
@@ -116,14 +105,11 @@ export interface JobRunOptions {
  * deadline or is short, but none should start when it cannot finish: with less time left
  * than this, the job stays queued for the next tick (which claims it first — oldest run_at).
  *  - sync_all: deadline-aware, plus RECONCILE_RESERVE_MS for the reconcile and upkeep.
- *  - brief: an AI call bounded by the deadline (falls back to the rule-based brief).
  */
 export const JOB_MIN_START_MS: Record<JobType, number> = {
   sync_all: RECONCILE_RESERVE_MS + 5_000,
   reconcile: 15_000,
   prune: 10_000,
-  sop_insights: 10_000,
-  brief: 30_000,
 };
 
 /** Job types that can still start with `leftMs` of the tick's budget left. */
@@ -131,7 +117,8 @@ export function jobTypesFor(leftMs: number): JobType[] {
   return (Object.keys(JOB_MIN_START_MS) as JobType[]).filter((t) => JOB_MIN_START_MS[t] <= leftMs);
 }
 
-export async function runJob(db: DB, job: { type: JobType; payload: Record<string, unknown> }, opts: JobRunOptions = {}) {
+export async function runJob(db: DB, job: { type: JobType | RetiredJobType; payload: Record<string, unknown> }, opts: JobRunOptions = {}) {
+  if (isRetired(job.type)) return { skipped: "retired job type" };
   switch (job.type) {
     case "sync_all": {
       const r = await syncAll(db, opts.deadline != null ? { deadline: opts.deadline - RECONCILE_RESERVE_MS } : {});
@@ -144,7 +131,16 @@ export async function runJob(db: DB, job: { type: JobType; payload: Record<strin
         openclaw = { error: e instanceof Error ? e.message.slice(0, 200) : String(e) };
         log.error("openclaw upkeep failed", openclaw);
       }
+      // Task cards and chat messages to ALEX: retry deliveries that failed for a temporary reason.
+      let openclawTasks: { tasks: number; chat: number } | { error: string };
+      try {
+        openclawTasks = { tasks: await retryFailedTaskNotifies(db), chat: await retryFailedChatNotifies(db) };
+      } catch (e) {
+        openclawTasks = { error: errorText(e, 200) };
+        log.error("openclaw task/chat retry failed", openclawTasks);
+      }
       return {
+        openclawTasks,
         connections: Object.fromEntries(Object.entries(r.results).map(([k, v]) => [k, r.skipped.includes(k) ? "skipped" : v?.inProgress && v.status !== "failed" ? "continuing" : (v?.status ?? "error")])),
         notes: r.notes,
         cases: r.summary?.casesDetected ?? 0,
@@ -153,27 +149,16 @@ export async function runJob(db: DB, job: { type: JobType; payload: Record<strin
     }
     case "reconcile":
       return reconcile(db, { force: true });
-    case "brief": {
-      // One brief per store scope (every store first), so people who are not given a newly
-      // added store still get their brief. See briefStoreScopes.
-      const system = await systemActor(db);
-      const briefs: { id: string; mode: string; stores: string[] }[] = [];
-      for (const storeIds of await briefStoreScopes(db)) {
-        const b = await generateBrief(db, { ...system, storeIds }, { slot: String(job.payload.slot ?? "adhoc"), store: "all", deadline: opts.deadline });
-        briefs.push({ id: b.id, mode: b.mode, stores: storeIds });
-      }
-      const main = briefs[0];
-      return { briefId: main?.id ?? null, mode: main?.mode ?? null, briefs };
-    }
-    case "sop_insights":
-      return { created: (await sopInsights(db)).length };
     case "prune": {
       // Keep the queue table small; audit, evidence and runs are never pruned.
       await db.delete(s.jobs).where(and(eq(s.jobs.status, "done"), lt(s.jobs.finishedAt, new Date(Date.now() - 14 * 86400000))));
       await db.delete(s.sessions).where(lt(s.sessions.expiresAt, new Date()));
       await db.delete(s.apiRateLimits).where(lt(s.apiRateLimits.windowStart, new Date(Date.now() - 86400000)));
-      await db.update(s.alexActions).set({ status: "expired" }).where(and(eq(s.alexActions.status, "pending"), lt(s.alexActions.createdAt, new Date(Date.now() - 86400000))));
-      return { pruned: true };
+      // Privacy: task recipients, and the files ALEX uploaded (labels carry them), are wiped
+      // 30 days after the task or hand-off item closes.
+      const taskRecipientsPurged = await purgeTaskRecipients(db);
+      const documentsPurged = await purgeExpiredDocuments(db);
+      return { pruned: true, taskRecipientsPurged, documentsPurged };
     }
     default:
       throw new Error(`Unknown job type ${String(job.type)}`);
@@ -183,7 +168,8 @@ export async function runJob(db: DB, job: { type: JobType; payload: Record<strin
 /** Claim and run one job. Returns false when the queue is empty. */
 export async function workOnce(db: DB, workerId: string, opts: JobRunOptions = {}): Promise<boolean> {
   // In a serverless tick, only start jobs that can finish in the time left.
-  const job = await claim(db, workerId, opts.deadline != null ? { types: jobTypesFor(opts.deadline - Date.now()) } : {});
+  // Retired job types finish at once, so they can always be claimed (and closed).
+  const job = await claim(db, workerId, opts.deadline != null ? { types: [...jobTypesFor(opts.deadline - Date.now()), ...RETIRED_JOB_TYPES] } : {});
   if (!job) return false;
   const started = Date.now();
   try {

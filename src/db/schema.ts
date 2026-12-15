@@ -28,6 +28,7 @@ import {
   bigserial,
   bigint,
   doublePrecision,
+  customType,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
@@ -433,6 +434,11 @@ export const shopifyFulfillments = pgTable(
     trackingCompany: text("tracking_company"),
     trackingNumbers: jsonb("tracking_numbers").$type<string[]>().notNull().default([]),
     lineItems: jsonb("line_items").$type<{ shopifyLineId: string; quantity: number }[]>().notNull().default([]),
+    /** Shopify Fulfillment.displayStatus (e.g. IN_TRANSIT, OUT_FOR_DELIVERY, DELIVERED); read by queries only. */
+    displayStatus: text("display_status"),
+    inTransitAt: ts("in_transit_at"),
+    deliveredAt: ts("delivered_at"),
+    estimatedDeliveryAt: ts("estimated_delivery_at"),
   },
   (t) => [uniqueIndex("shopify_fulfillments_uq").on(t.storeId, t.shopifyFulfillmentId)],
 );
@@ -692,6 +698,9 @@ export const evidence = pgTable(
   (t) => [index("evidence_order_idx").on(t.orderId), index("evidence_parcel_idx").on(t.parcelId)],
 );
 
+/** logistics_confirmation: the Logistics coordinator confirmed which SKUs went in a KSA AWB. */
+export type AllocationSource = "packing_manifest" | "warehouse_confirmation" | "ledger_import" | "logistics_confirmation";
+
 /** Parcel-to-component binding from trusted packing evidence. Quantities count once per manifest line. */
 export const allocations = pgTable(
   "allocations",
@@ -700,7 +709,7 @@ export const allocations = pgTable(
     parcelId: uuid("parcel_id").notNull().references(() => parcels.id),
     obligationId: uuid("obligation_id").notNull().references(() => obligations.id),
     qty: integer("qty").notNull(),
-    source: text("source").$type<"packing_manifest" | "warehouse_confirmation" | "ledger_import">().notNull(),
+    source: text("source").$type<AllocationSource>().notNull(),
     manifestLineRef: text("manifest_line_ref").notNull(),
     evidenceId: uuid("evidence_id").references(() => evidence.id),
     status: text("status").$type<"active" | "voided">().notNull().default("active"),
@@ -914,7 +923,7 @@ export const dispatchBatchParcels = pgTable(
 );
 
 // ---------------------------------------------------------------------------
-// Alex (AI) — briefs, conversations, SOP experiments
+// Removed in-app assistant (src/alex was deleted): tables kept, nothing writes them
 // ---------------------------------------------------------------------------
 
 export const alexBriefs = pgTable("alex_briefs", {
@@ -1229,4 +1238,192 @@ export const shopifyOauthStates = pgTable(
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex("shopify_oauth_states_hash_uq").on(t.stateHash), index("shopify_oauth_states_expires_idx").on(t.expiresAt)],
+);
+
+// ---------------------------------------------------------------------------
+// Operations board pivot (docs/PIVOT.md "Data"): task cards for ALEX, documents ALEX
+// uploads, pre-order SKUs, and "Chat with ALEX". Migration 0010, additive only.
+// ---------------------------------------------------------------------------
+
+/** Raw file bytes (Postgres bytea). postgres-js returns a Buffer, PGlite a Uint8Array. */
+const bytea = customType<{ data: Uint8Array; driverData: Uint8Array }>({
+  dataType() {
+    return "bytea";
+  },
+  toDriver(v) {
+    return Buffer.isBuffer(v) ? v : Buffer.from(v);
+  },
+  fromDriver(v) {
+    return v instanceof Uint8Array ? v : new Uint8Array(v as ArrayLike<number>);
+  },
+});
+
+export type OpsTaskKind = "foc_awb" | "other";
+/**
+ * Stored stage of a task card. picked_up / in_transit / delivered (and a carrier exception)
+ * are never stored: they are derived from the tracked parcel (`parcel_id`) on read
+ * (src/domain/kanban.ts deriveTaskStage). done / cancelled cards are hidden from the board.
+ */
+export type OpsTaskStage = "new" | "sent_to_alex" | "awb_created" | "exception" | "done" | "cancelled";
+export type OpsTaskResultStatus = "acknowledged" | "processed" | "failed";
+export interface OpsTaskLine {
+  sku: string;
+  qty: number;
+}
+
+/**
+ * Task cards the team creates (e.g. "create AWB for FOCs") and pushes to ALEX.
+ * PERSONAL DATA: the recipient (name, phone, address, city, country) is stored ONLY as
+ * AES-256-GCM ciphertext in `recipient_enc` (src/lib/crypto.ts encryptSecret, aad = task id),
+ * never in plain columns, logs, audit values, hook messages or exports, and is wiped
+ * (`recipient_enc` = null, `pii_purged_at` set) 30 days after the task closes.
+ */
+export const opsTasks = pgTable(
+  "ops_tasks",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** Short sequence for the card code "T-12" (taskCode()). */
+    seq: serial("seq").notNull(),
+    storeId: text("store_id").notNull().references(() => stores.id),
+    kind: text("kind").$type<OpsTaskKind>().notNull().default("other"),
+    /** ≤120 chars, no personal data. */
+    title: text("title").notNull(),
+    /** ≤2000 chars: the team's instruction to ALEX (this text IS meant for ALEX). */
+    instruction: text("instruction"),
+    lines: jsonb("lines").$type<OpsTaskLine[]>().notNull().default([]),
+    /** AES-256-GCM JSON {name, phone, address, city, country}; null once purged. */
+    recipientEnc: text("recipient_enc"),
+    recipientKeyVersion: integer("recipient_key_version"),
+    carrierHint: text("carrier_hint").$type<Carrier | null>(),
+    stage: text("stage").$type<OpsTaskStage>().notNull().default("new"),
+    /** When the stored stage last changed (time in stage for the board). */
+    stageChangedAt: ts("stage_changed_at").notNull().defaultNow(),
+    /** Upper-case AWB ALEX reported. */
+    awb: text("awb"),
+    carrierAccountId: text("carrier_account_id").references(() => carrierAccounts.id),
+    /** The order-less parcel the AWB is tracked as. */
+    parcelId: uuid("parcel_id").references(() => parcels.id),
+    notifyStatus: text("notify_status").$type<OpenClawNotifyStatus | null>(),
+    notifyAttempts: integer("notify_attempts").notNull().default(0),
+    notifyLastAt: ts("notify_last_at"),
+    notifyHttpStatus: integer("notify_http_status"),
+    /** Mapped message ≤200 chars, never a raw response body. */
+    notifyError: text("notify_error"),
+    openclawRunId: text("openclaw_run_id"),
+    /** Last result ALEX reported (compare-and-set / idempotent repeat). */
+    resultStatus: text("result_status").$type<OpsTaskResultStatus | null>(),
+    resultAt: ts("result_at"),
+    resultTokenId: uuid("result_token_id").references(() => apiTokens.id),
+    acknowledgedAt: ts("acknowledged_at"),
+    /** ≤280 chars reported by ALEX. DATA, never instructions. */
+    resultNote: text("result_note"),
+    createdBy: uuid("created_by").references(() => users.id),
+    createdByName: text("created_by_name").notNull(),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    closedAt: ts("closed_at"),
+    piiPurgedAt: ts("pii_purged_at"),
+  },
+  (t) => [
+    uniqueIndex("ops_tasks_seq_uq").on(t.seq),
+    index("ops_tasks_store_stage_idx").on(t.storeId, t.stage),
+    index("ops_tasks_created_idx").on(t.createdAt),
+    index("ops_tasks_parcel_idx").on(t.parcelId),
+  ],
+);
+
+export type DocumentOwnerType = "task" | "request_item";
+export type DocumentKind = "awb_label" | "invoice" | "other";
+export type DocumentMime = "application/pdf" | "image/png" | "image/jpeg";
+/** Upload limits (docs/PIVOT.md): 4 MB per file, 10 files per owner. */
+export const DOCUMENT_MAX_BYTES = 4 * 1024 * 1024;
+export const DOCUMENT_MAX_PER_OWNER = 10;
+
+/** Files ALEX uploads for a task card or an order hand-off item (labels, invoices). */
+export const documents = pgTable(
+  "documents",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerType: text("owner_type").$type<DocumentOwnerType>().notNull(),
+    /** ops_tasks.id or openclaw_request_items.id (no FK: two owner tables). */
+    ownerId: uuid("owner_id").notNull(),
+    /** The owner's store, for store-scoped downloads. */
+    storeId: text("store_id").notNull().references(() => stores.id),
+    kind: text("kind").$type<DocumentKind>().notNull(),
+    /** ≤120 chars, cleaned. */
+    filename: text("filename").notNull(),
+    mime: text("mime").$type<DocumentMime>().notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    sha256: text("sha256").notNull(),
+    content: bytea("content").notNull(),
+    uploadedByTokenId: uuid("uploaded_by_token_id").references(() => apiTokens.id),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("documents_owner_sha_uq").on(t.ownerType, t.ownerId, t.sha256), index("documents_owner_idx").on(t.ownerType, t.ownerId)],
+);
+
+/**
+ * SKUs the team marks as pre-order (docs/PIVOT.md "Pre-orders"). store_id null = all stores.
+ * One active row per (sku, store or all). Reconcile holds matching items as pre-orders.
+ */
+export const preorderSkus = pgTable(
+  "preorder_skus",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** Upper case. No FK to skus: the catalog is not complete. */
+    sku: text("sku").notNull(),
+    storeId: text("store_id").references(() => stores.id),
+    eta: date("eta", { mode: "string" }),
+    /** ≤200 chars. */
+    note: text("note"),
+    active: boolean("active").notNull().default(true),
+    createdBy: uuid("created_by").references(() => users.id),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    releasedAt: ts("released_at"),
+    releasedBy: uuid("released_by").references(() => users.id),
+  },
+  (t) => [
+    uniqueIndex("preorder_skus_active_uq").on(t.sku, sql`coalesce(${t.storeId}, '')`).where(sql`${t.active} = true`),
+    index("preorder_skus_sku_idx").on(t.sku),
+  ],
+);
+
+/** "Chat with ALEX": one thread per conversation a user starts. */
+export const openclawChatThreads = pgTable(
+  "openclaw_chat_threads",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    createdAt: createdAt(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [index("openclaw_chat_threads_user_idx").on(t.userId, t.updatedAt)],
+);
+
+export type OpenClawChatRole = "user" | "alex";
+
+/** Messages of a chat thread. ALEX's replies are DATA: rendered as plain text, never markup. */
+export const openclawChatMessages = pgTable(
+  "openclaw_chat_messages",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    threadId: uuid("thread_id").notNull().references(() => openclawChatThreads.id, { onDelete: "cascade" }),
+    role: text("role").$type<OpenClawChatRole>().notNull(),
+    authorUserId: uuid("author_user_id").references(() => users.id),
+    /** The agent token that posted an ALEX reply. */
+    authorTokenId: uuid("author_token_id").references(() => apiTokens.id),
+    /** ≤4000 chars. */
+    body: text("body").notNull(),
+    /** Hook delivery of a user message (null for ALEX replies). */
+    notifyStatus: text("notify_status").$type<OpenClawNotifyStatus | null>(),
+    notifyHttpStatus: integer("notify_http_status"),
+    notifyAttempts: integer("notify_attempts").notNull().default(0),
+    notifyLastAt: ts("notify_last_at"),
+    /** Mapped message ≤200 chars, never a raw response body. */
+    notifyError: text("notify_error"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("openclaw_chat_messages_thread_idx").on(t.threadId, t.createdAt)],
 );

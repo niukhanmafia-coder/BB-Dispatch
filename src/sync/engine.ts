@@ -8,7 +8,7 @@
  *    same transaction as each page's orders, so a run that hits its time budget — or is
  *    killed by the platform — is continued by the next run instead of starting again.
  *  - Every step is floored at the operations window (src/domain/window.ts, owner's rule):
- *    only orders PLACED in the last OPS_WINDOW_DAYS days (default 90) are read and written;
+ *    only orders PLACED in the last OPS_WINDOW_DAYS days (default 60) are read and written;
  *    older orders are never fetched, never upserted and never re-read.
  *  - First pass (no watermark): step "initial_recent" = orders placed since the window start.
  *  - Later passes: step "incremental" = orders updated since the watermark minus an overlap

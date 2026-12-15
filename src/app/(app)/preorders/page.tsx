@@ -2,97 +2,81 @@ import Link from "next/link";
 import { requireActor } from "@/auth/actor";
 import { can } from "@/auth/rbac";
 import { getDb } from "@/db/client";
+import { Card, Forbidden, PageHeader, StatTile, link } from "@/components/ui";
+import { AddSkuForm } from "@/components/preorders/add-sku-form";
+import { HeldOrders } from "@/components/preorders/held-orders";
+import { PreorderSkuTable, type SkuTableRow } from "@/components/preorders/sku-table";
+import { storeName } from "@/components/preorders/format";
 import { currentStore } from "@/lib/view";
-import { preorderRows } from "@/services/queries";
-import { localDate } from "@/domain/time";
-import * as act from "@/app/actions";
-import { ActionForm } from "@/components/action-form";
-import { Badge, Card, Empty, PageHeader, StatTile, StoreTag, Time, btn, input, link } from "@/components/ui";
+import { requestNow } from "@/services/board";
+import { heldOrdersBySku, listPreorderSkus } from "@/services/preorder-skus";
+import { listStores } from "@/services/stores";
 
-export const metadata = { title: "Preorders" };
+export const metadata = { title: "Pre-orders" };
 
-export default async function PreordersPage({ searchParams }: { searchParams: Promise<Record<string, string | undefined>> }) {
+/**
+ * Pre-orders (docs/PIVOT.md "Pre-orders"): the SKUs marked pre-order (Add / Edit ETA / Release
+ * with preorder.release, read-only otherwise) and the orders held as pre-order, grouped by SKU
+ * (Shopify pre-order lines included). Store scope follows the store switcher.
+ */
+export default async function PreordersPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const sp = await searchParams;
   const { user, actor } = await requireActor();
-  const store = await currentStore(sp.store);
-  const rows = await preorderRows(getDb(), actor, store);
-  const today = localDate(new Date());
-  const open = rows.filter((r) => r.p.reservationStatus !== "released");
-  const released = rows.filter((r) => r.p.reservationStatus === "released");
-  const missing = open.filter((r) => !r.p.currentPromisedDate);
-  const pastDue = open.filter((r) => r.p.currentPromisedDate && r.p.currentPromisedDate < today);
-  const slipped = open.filter((r) => r.p.originalPromisedDate && r.p.currentPromisedDate && r.p.currentPromisedDate > r.p.originalPromisedDate);
-  const perm = (p: Parameters<typeof can>[1]) => can(user.role, p);
+  if (!can(user.role, "queue.view")) return <Forbidden what="see pre-orders" />;
+  const canManage = can(user.role, "preorder.release");
+  const showReleased = sp.released === "1";
+  const store = await currentStore(undefined, user.storeIds);
+  const db = getDb();
+  const now = requestNow();
+  const [skus, held, stores] = await Promise.all([listPreorderSkus(db, actor, { store, now, includeReleased: showReleased }), heldOrdersBySku(db, actor, { store, now }), listStores(db)]);
+
+  const myStores = stores.filter((st) => user.storeIds.includes(st.id));
+  const hasEveryStore = stores.every((st) => user.storeIds.includes(st.id));
+  const rows: SkuTableRow[] = skus.map((r) => ({ ...r, canEdit: canManage && (r.storeId ? user.storeIds.includes(r.storeId) : hasEveryStore) }));
+  const active = skus.filter((r) => r.active);
+  const heldOrders = new Set(held.flatMap((g) => g.orders.map((o) => o.orderId))).size;
+  const heldUnits = held.reduce((a, g) => a + g.units, 0);
+  const overdue = active.filter((r) => r.etaOverdue).length;
 
   return (
-    <div className="space-y-6">
+    <>
       <PageHeader
-        title="Preorders"
-        subtitle="Preorders are kept out of the SLA queue until released. Releasing starts the dispatch clock; the original customer ETA is always kept."
-        actions={<Link href="/washers" className={btn.secondary}>← Washers</Link>}
+        title="Pre-orders"
+        subtitle="Mark a SKU as pre-order and its orders wait in Pre-order hold until you release it. Held orders show as stuck in the funnel until they are released."
       />
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-        <StatTile label="Open preorders" value={open.reduce((a, r) => a + r.p.units, 0)} sub={`${open.length} lines`} tone="violet" />
-        <StatTile label="Missing ETA" value={missing.length} tone={missing.length ? "red" : "neutral"} hint="Customer Service must set a promised date" />
-        <StatTile label="ETA passed" value={pastDue.length} tone={pastDue.length ? "amber" : "neutral"} />
-        <StatTile label="ETA slipped" value={slipped.length} sub="current later than original" tone={slipped.length ? "amber" : "neutral"} />
+      <div className="space-y-5">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <StatTile label="SKUs marked pre-order" value={active.length} tone="violet" />
+          <StatTile label="Orders held" value={heldOrders} sub={`${heldUnits} ${heldUnits === 1 ? "unit" : "units"}`} tone="amber" />
+          <StatTile label="ETA passed" value={overdue} tone={overdue ? "red" : "neutral"} hint={overdue ? "Update the ETA or release the SKU" : undefined} />
+        </div>
+
+        {canManage && (
+          <Card title="Add SKU" id="add-sku">
+            <AddSkuForm stores={myStores.map((st) => ({ id: st.id, name: storeName(st) }))} allowAll={hasEveryStore} defaultStore={store !== "all" ? store : undefined} />
+          </Card>
+        )}
+
+        <Card
+          title="Pre-order SKUs"
+          flush
+          actions={
+            <Link href={showReleased ? "/preorders" : "/preorders?released=1"} className={`${link} text-sm`}>
+              {showReleased ? "Hide released SKUs" : "Show released SKUs"}
+            </Link>
+          }
+        >
+          <div className="p-4 sm:p-5">
+            {!canManage && <p className="mb-3 text-sm text-muted">You can see the pre-order SKUs. An Admin / Owner or an Operations Specialist can add, change or release them.</p>}
+            <PreorderSkuTable rows={rows} showActions={canManage} />
+          </div>
+        </Card>
+
+        <Card title="Orders held as pre-order" id="held">
+          <p className="mb-4 text-sm text-muted">Grouped by SKU, including Shopify pre-order lines. These orders count as stuck in the funnel until they are released.</p>
+          <HeldOrders groups={held} canRelease={canManage} releasableStores={user.storeIds} />
+        </Card>
       </div>
-
-      <Card title={`Waiting (${open.length})`} flush>
-        {open.length === 0 ? <div className="p-5"><Empty>No open preorders.</Empty></div> : (
-          <ul className="divide-y divide-line-2">
-            {open.map(({ p, ob, orderNumber, orderId, storeId, createdAt, ownerName }) => (
-              <li key={p.id} className="grid gap-3 px-5 py-4 text-sm md:grid-cols-[1fr_auto]">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Link href={`/orders/${orderId}`} className={`${link} font-mono text-[13px] font-semibold`}>{orderNumber}</Link>
-                    <StoreTag storeId={storeId} />
-                    <span className="font-mono text-xs text-ink">{ob.componentSku}</span> <span className="tabular text-ink-3">× {p.units}</span>
-                    <Badge tone={p.reservationStatus === "reserved" || p.reservationStatus === "allocated" ? "green" : "neutral"}>{p.reservationStatus}</Badge>
-                    {!p.currentPromisedDate && <Badge tone="red">ETA missing</Badge>}
-                    {p.currentPromisedDate && p.currentPromisedDate < today && <Badge tone="amber">ETA passed</Badge>}
-                  </div>
-                  <div className="mt-1.5 break-words text-xs leading-relaxed text-muted">
-                    Ordered <Time d={createdAt} /> · original ETA <strong className="tabular font-medium text-ink">{p.originalPromisedDate ?? "—"}</strong> · current ETA <strong className="tabular font-medium text-ink">{p.currentPromisedDate ?? "—"}</strong>
-                    {p.reason && <> · {p.reason}</>} · next review <Time d={p.nextReviewAt} /> · owner {ownerName ?? "unassigned"}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-start gap-2">
-                  {perm("preorder.eta") && (
-                    <details className="min-w-0">
-                      <summary className={`${btn.small} cursor-pointer list-none [&::-webkit-details-marker]:hidden`}>Update ETA</summary>
-                      <ActionForm action={act.preorderEtaAction} submit="Save" submitClassName={btn.primary} className="mt-2 w-64 max-w-full space-y-2 rounded-lg border border-line bg-pane p-3">
-                        <input type="hidden" name="obligationId" value={ob.id} />
-                        <input name="currentPromisedDate" type="date" defaultValue={p.currentPromisedDate ?? ""} className={input} aria-label="Promised date" />
-                        <input name="nextReviewAt" type="datetime-local" className={input} aria-label="Next review" />
-                        <input name="reason" required placeholder="Reason" className={input} aria-label="Reason" />
-                      </ActionForm>
-                    </details>
-                  )}
-                  {perm("preorder.release") && (
-                    <ActionForm action={act.releasePreorderAction} submit="Release" submitClassName={btn.small} confirm="Release to the dispatch queue? The SLA clock starts now.">
-                      <input type="hidden" name="obligationId" value={ob.id} />
-                    </ActionForm>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
-
-      <Card title={`Released (${released.length})`} flush>
-        {released.length === 0 ? <div className="p-5"><Empty>None released yet.</Empty></div> : (
-          <ul className="divide-y divide-line-2 text-sm">
-            {released.map(({ p, ob, orderNumber, orderId, storeId }) => (
-              <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
-                <span className="flex flex-wrap items-center gap-2"><Link href={`/orders/${orderId}`} className={`${link} font-mono text-[13px]`}>{orderNumber}</Link> <StoreTag storeId={storeId} /> <span className="font-mono text-xs text-ink">{ob.componentSku}</span> <span className="tabular text-ink-3">× {p.units}</span></span>
-                <span className="text-xs text-muted">released <Time d={p.releasedAt} /> · original ETA <span className="tabular">{p.originalPromisedDate ?? "—"}</span> · now {ob.status.replace(/_/g, " ")}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
-    </div>
+    </>
   );
 }

@@ -16,6 +16,7 @@ import { cache } from "react";
 import { and, desc, eq, gte, inArray, lt, not, or, sql, type SQL } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
+import { placeOrder, type KanbanOrderInput, type KanbanPlacement } from "@/domain/kanban";
 import { deriveOrderStage, needsActionRank, NEW_ORDER_STEP, NEXT_STEP, OPEN_STAGES, PARCEL_WORDS, STAGE_ORDER, type OrderStage, type StageParcel } from "@/domain/order-stage";
 import { can } from "@/auth/rbac";
 import { OPEN_STATUSES } from "@/domain/status";
@@ -155,6 +156,13 @@ export interface DerivedOrder {
   awbs: { awb: string; at: Date }[];
   /** Stage reason / next step before any ALEX wording (for roles without openclaw.view). */
   plain: { reason: string; nextStep: string | null };
+  /**
+   * Facts for the operations board column (src/domain/kanban.ts placeOrder). Built from the
+   * raw derivation (never role-filtered); carries no ALEX text and no customer data.
+   */
+  kanban: KanbanOrderInput;
+  /** Component SKU × units still part of the order (not cancelled), for customer-free card summaries. */
+  skuQty: { sku: string; qty: number }[];
 }
 
 /**
@@ -388,6 +396,12 @@ export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL 
       nextStep = res.late ? "Operations Specialist: ALEX has it but it is late – check with ALEX today." : "Nothing to do now – ALEX has it. If no AWB shows up within a day, check with ALEX.";
     }
     const ofdTimes = oParcels.map((p) => ofdBy.get(p.id)).filter((d): d is Date => !!d).map((d) => d.getTime());
+    const openItem = oItems.find((x) => s.OPENCLAW_OPEN_ITEM_STATUSES.includes(x.i.status) && !isStaleOpenItem(x.i, now));
+    const firstAwbAt = awbTimes.length ? new Date(Math.min(...awbTimes)) : null;
+    const firstPickupAt = pickTimes.length ? new Date(Math.min(...pickTimes)) : null;
+    const lastDeliveredAt = delTimes.length ? new Date(Math.max(...delTimes)) : null;
+    const skuQty = new Map<string, number>();
+    for (const x of live) skuQty.set(x.componentSku, (skuQty.get(x.componentSku) ?? 0) + Math.max(0, x.orderedQty - x.canceledQty));
 
     out.push({
       row: {
@@ -407,9 +421,9 @@ export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL 
         actionDueBy: res.actionDueBy,
         ageMs: Math.max(0, now.getTime() - o.createdAt.getTime()),
         tracking,
-        firstAwbAt: awbTimes.length ? new Date(Math.min(...awbTimes)) : null,
-        firstPickupAt: pickTimes.length ? new Date(Math.min(...pickTimes)) : null,
-        lastDeliveredAt: delTimes.length ? new Date(Math.max(...delTimes)) : null,
+        firstAwbAt,
+        firstPickupAt,
+        lastDeliveredAt,
         openclaw: latest
           ? {
               itemId: latest.i.id,
@@ -435,6 +449,19 @@ export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL 
       outForDeliveryAt: ofdTimes.length ? new Date(Math.max(...ofdTimes)) : null,
       awbs: oParcels.map((p) => ({ awb: p.awb, at: p.bookedAt ?? p.createdAt })),
       plain: { reason: res.reason, nextStep: res.nextStep },
+      kanban: {
+        stage: res.stage,
+        late: res.late,
+        withAlex,
+        orderedAt: o.createdAt,
+        alexSince: withAlex ? (openItem?.i.createdAt ?? reported?.i.createdAt ?? null) : null,
+        firstAwbAt,
+        firstPickupAt,
+        lastDeliveredAt,
+        obligations: oObs.map((x) => ({ status: x.status, blockedReasons: x.blockedReasons, firstEligibleAt: x.firstEligibleAt })),
+        parcels: stageParcels.map((p) => ({ physicalState: p.physicalState, handoverAt: p.handoverAt, deliveredAt: p.deliveredAt, exceptionOpen: p.exceptionOpen })),
+      },
+      skuQty: [...skuQty].filter(([, q]) => q > 0).map(([sku, qty]) => ({ sku, qty })),
     });
   }
   return { orders: out, capped };
@@ -615,6 +642,8 @@ export interface OrderSummary {
   row: BoardRow;
   timeline: { key: "placed" | "awb" | "pickup" | "out_for_delivery" | "delivered"; label: string; at: Date | null; done: boolean }[];
   openclawItems: OpenClawItemView[];
+  /** The order's column on the operations board (src/domain/kanban.ts); null when not shown there. */
+  board: KanbanPlacement | null;
 }
 
 /** Plain summary panel for one order (null when missing, a test order, out of scope or placed before the window). */
@@ -643,6 +672,7 @@ export async function orderSummary(db: DB, actor: Actor, orderId: string, now = 
       { key: "delivered", label: "Delivered", at: delivered, done: !!delivered },
     ],
     openclawItems: items.map(({ i, notifyStatus }) => ({ itemId: i.id, requestId: i.requestId, status: isStaleOpenItem(i, now) ? "expired" : i.status, notifyStatus, createdAt: i.createdAt, acknowledgedAt: i.acknowledgedAt, resultAt: i.resultAt, resultAwb: i.resultAwb, resultNote: i.resultNote, resultSource: i.resultSource })),
+    board: placeOrder(raw.kanban, now),
   };
 }
 

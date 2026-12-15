@@ -64,6 +64,11 @@ export const rawOrder = z.object({
         id: z.string(),
         status: z.string().nullable(),
         createdAt: z.string().nullable(),
+        /** Fulfillment.displayStatus (FulfillmentDisplayStatus enum, e.g. IN_TRANSIT); optional for old fixtures. */
+        displayStatus: z.string().nullable().optional(),
+        inTransitAt: z.string().nullable().optional(),
+        deliveredAt: z.string().nullable().optional(),
+        estimatedDeliveryAt: z.string().nullable().optional(),
         trackingInfo: z.array(z.object({ company: z.string().nullable(), number: z.string().nullable() })).default([]),
         fulfillmentLineItems: z.object({
           pageInfo: z.object({ hasNextPage: z.boolean() }).optional(),

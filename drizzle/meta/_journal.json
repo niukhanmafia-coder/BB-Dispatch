@@ -71,6 +71,20 @@
       "when": 1797277138293,
       "tag": "0009_orders_created_index",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797324115428,
+      "tag": "0010_ops_board_pivot",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797330229442,
+      "tag": "0011_reread_shopify_window",
+      "breakpoints": true
     }
   ]
 }

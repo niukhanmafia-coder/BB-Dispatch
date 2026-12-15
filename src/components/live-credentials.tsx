@@ -1,6 +1,6 @@
 "use client";
 /**
- * Admin-only "Live credentials" panel on Sources: runs read-only checks with the server's
+ * Admin-only "Live credentials" panel on Settings: runs read-only checks with the server's
  * saved Shopify/SMSA credentials (even while the app shows demo data) and shows a pass/fail
  * row per source. The server action returns only sanitized results — never secrets.
  */

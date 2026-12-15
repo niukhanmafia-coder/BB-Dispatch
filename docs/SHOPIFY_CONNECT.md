@@ -1,6 +1,6 @@
 # Connecting Shopify stores ("Connect store")
 
-The Admin / Owner connects each Shopify store from **Carriers & data sources → Shopify
+The Admin / Owner connects each Shopify store from **Settings → Shopify
 stores**. Pressing **Connect store** sends them to Shopify, Shopify asks them to approve the
 app on that store, and Shopify sends them back to the app. The app then keeps an
 **expiring offline token** for that store (encrypted in the database) and refreshes it by
@@ -36,7 +36,7 @@ Owner. Every connect, failure, disconnect, store added and store changed is in t
    - `APP_BASE_URL` = `https://bb-dispatch.vercel.app` (the redirect address is built from
      it; `SHOPIFY_OAUTH_REDIRECT_URI` overrides it if ever needed).
    - Redeploy.
-3. Open **Carriers & data sources**. Each store shows **Connect store**. If the button is
+3. Open **Settings → Shopify stores**. Each store shows **Connect store**. If the button is
    greyed out, the line next to it says which setting is missing.
 
 ## Connecting a store
@@ -44,7 +44,7 @@ Owner. Every connect, failure, disconnect, store added and store changed is in t
 1. Press **Connect store** next to the store.
 2. Sign in to Shopify as the store owner (or a staff member allowed to approve apps) and
    press **Install** / **Update**.
-3. You come back to the Sources page with "Store connected" (or a plain message saying what
+3. You come back to Settings (Shopify stores) with "Store connected" (or a plain message saying what
    went wrong). The store now shows **Connected via Shopify approval**, who connected it
    and when.
 
@@ -73,7 +73,7 @@ store uses is refused before anything is sent to Shopify.
 
 ## Adding another store
 
-Sources → Shopify stores → **Add a store** (Admin / Owner only). Fill in:
+Settings → Shopify stores → **Add a store** (Admin / Owner only). Fill in:
 
 | Field | Example | Notes |
 |---|---|---|
@@ -87,16 +87,16 @@ Sources → Shopify stores → **Add a store** (Admin / Owner only). Fill in:
 | Warehouse, carrier account | DXB, SMSA UAE | where its orders ship from and the carrier account its AWBs use |
 
 The store appears in every store list, filter and switch straight away; admins see it
-automatically, other people only after an admin ticks it for them under Admin → Users. Then
+automatically, other people only after an admin ticks it for them under Settings → Users. Then
 press **Connect store** for it. The store's name, Shopify address, time zone and order
 prefix can be edited later; the address cannot change while the store is connected to a
 different address (disconnect first). ME's and KSA's address is not editable here when it is
 set in Vercel (`SHOPIFY_ME_SHOP_DOMAIN` / `SHOPIFY_KSA_SHOP_DOMAIN`); change it there.
 Stores are never deleted.
 
-People who are not given a new store keep getting the scheduled ALEX brief: each slot writes
-one brief for every store (Admin / Owner) and one for each wider set of stores people have
-(for example ME + KSA), and everyone sees the one that covers their stores.
+A new store's orders appear on the board, funnel, pre-orders and POD export for the people
+who have that store. KSA AWB check covers stores whose default carrier has no API here (KSA:
+GeoHaul).
 
 ## Which credential the app uses (per store)
 

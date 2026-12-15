@@ -61,7 +61,7 @@ export async function continueLabel(db: DB, connectionId: string): Promise<"Sync
   return c?.kind === "shopify" ? "Continue sync" : "Sync now";
 }
 
-/** Admin "Sync now" / "Continue sync" (and Alex's retry). Returns within the page's time limit. */
+/** Settings "Sync now" / "Continue sync". Returns within the page's time limit. */
 export async function retrySource(db: DB, actor: Actor, connectionId: string) {
   requireCan(actor, "sync.retry");
   const outcome = await syncConnection(db, connectionId, { kind: "retry", actor, budgetMs: Math.min(syncTimeBudgetMs(), INTERACTIVE_SYNC_MAX_MS) });
