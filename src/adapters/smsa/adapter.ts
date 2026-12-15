@@ -16,7 +16,7 @@ import { z } from "zod";
 import { parseSourceTimestamp } from "@/domain/time";
 import { budgetedHttpOptions, httpJson, SourceHttpError, SyncBudgetError, type FetchLike } from "../http";
 import type { CallOptions, CarrierSource, ConnectionCheck, NormalizedShipment, TrackResult } from "../types";
-import { describeJson, unwrapList } from "../describe";
+import { classifyMessage, describeJson, unwrapList } from "../describe";
 
 export const smsaScan = z.object({
   ScanType: z.string().nullable().optional(),
@@ -143,19 +143,39 @@ export class SmsaSource implements CarrierSource {
     return list.map((c) => ({ code: c.Code, description: c.ScanDescEN ?? "" }));
   }
 
+  /** A lower batch size SMSA showed in this run (it refused a larger batch with HTTP 400). */
+  private learnedBatchSize?: number;
+  /** A bulk tracking call has worked: a 400 for one AWB is then about that AWB, not the request. */
+  private bulkCallWorked = false;
+  /** SMSA refused even one AWB before any call worked: later calls in this run are not split. */
+  private refusedEveryCall = false;
+
+  get bulkBatchSize(): number {
+    return this.learnedBatchSize ?? Math.max(1, this.cfg.batchSize ?? SMSA_BULK_BATCH);
+  }
+
   async trackAwbs(awbs: string[], opts: { deadline?: number } = {}): Promise<TrackResult> {
     const out: TrackResult = { shipments: [], notFound: [], errors: [] };
-    const size = this.cfg.batchSize ?? 50;
-    for (let i = 0; i < awbs.length; i += size) {
-      const batch = awbs.slice(i, i + size);
+    // SMSA answers HTTP 400 to bulk calls over its batch limit (a batch of 30 was accepted, 50
+    // was not). A 400 batch is split in half and asked again, so a lower limit or one AWB SMSA
+    // refuses cannot hold back the rest; an AWB refused on its own is recorded against itself.
+    let size = this.bulkBatchSize;
+    const split: string[][] = [];
+    let next = 0;
+    let first = true;
+    let refusedAlone = 0;
+    for (;;) {
+      const batch = split.shift() ?? (next < awbs.length ? awbs.slice(next, (next += size)) : null);
+      if (!batch) break;
       let limits: ReturnType<typeof budgetedHttpOptions>;
       try {
         limits = budgetedHttpOptions(opts.deadline);
       } catch (e) {
         // Out of time: return what was read; the caller leaves the rest for the next run.
-        if (i === 0) throw e;
+        if (first) throw e;
         return out;
       }
+      first = false;
       try {
         const res = await httpJson<unknown>({
           url: `${this.cfg.baseUrl}/api/track/bulk/`,
@@ -169,15 +189,15 @@ export class SmsaSource implements CarrierSource {
             this.retries++;
           },
         });
+        this.bulkCallWorked = true;
         const list = unwrapList(res.data);
         if (!list) {
           const what = `Bulk tracking reply was not a list. SMSA sent: ${describeJson(res.data)}`;
           for (const a of batch) out.errors.push({ awb: a, error: what, transient: true });
           continue;
         }
-        const arr = { data: list };
         const seen = new Set<string>();
-        for (const item of arr.data) {
+        for (const item of list) {
           const p = smsaShipment.safeParse(item);
           if (!p.success) {
             const awb = (item as { AWB?: unknown })?.AWB;
@@ -193,14 +213,62 @@ export class SmsaSource implements CarrierSource {
         for (const a of batch) if (!seen.has(a)) out.notFound.push(a);
       } catch (e) {
         // Out of time mid-call: return what was read; the rest waits for the next run.
-        if (e instanceof SyncBudgetError) {
-          if (i === 0) throw e;
-          return out;
+        if (e instanceof SyncBudgetError) return out;
+        if (e instanceof SourceHttpError && e.status === 400) {
+          if (batch.length > 1 && !(this.refusedEveryCall && !this.bulkCallWorked)) {
+            const half = Math.ceil(batch.length / 2);
+            split.unshift(batch.slice(0, half), batch.slice(half));
+            // Later batches use the smaller size too, but never below a floor: a single AWB
+            // SMSA refuses must not turn the rest of the run into one call per parcel.
+            size = Math.max(SMSA_MIN_BATCH, Math.min(size, half));
+            this.learnedBatchSize = size;
+            continue;
+          }
+          if (!this.bulkCallWorked || refusedAlone >= SMSA_MAX_REFUSED_ALONE) {
+            if (!this.bulkCallWorked) this.refusedEveryCall = true;
+            // SMSA refuses even one AWB and no call has worked (or it refuses AWB after AWB): the
+            // request itself is the problem. That is a failed call, not an answer about these
+            // parcels — they stay due and are asked again on the next sync.
+            const why = `HTTP 400: SMSA refused ${this.bulkCallWorked ? "AWB after AWB" : "every tracking call, even for one AWB"}${reasonOf(e)}`;
+            for (const a of [...batch, ...split.flat(), ...awbs.slice(next)]) out.errors.push({ awb: a, error: why, transient: true });
+            return out;
+          }
+          // SMSA refused this AWB on its own: an answer about this parcel, not a failed call.
+          refusedAlone++;
+          out.errors.push({ awb: batch[0], error: `SMSA refused this AWB (HTTP 400)${reasonOf(e)}` });
+          continue;
         }
         // A failed call is NOT evidence of anything: record the error, keep prior state.
-        for (const a of batch) out.errors.push({ awb: a, error: e instanceof Error ? e.message : String(e), transient: true });
+        const msg = e instanceof Error ? e.message : String(e);
+        const reason = e instanceof SourceHttpError ? `${msg}${reasonOf(e)}` : msg;
+        for (const a of batch) out.errors.push({ awb: a, error: reason, transient: true });
       }
     }
     return out;
   }
+}
+
+/** SMSA's bulk tracking batch size: SMSA accepted 30 AWBs per call and refused 50 (HTTP 400). */
+export const SMSA_BULK_BATCH = 25;
+const SMSA_MIN_BATCH = 5;
+/** AWBs SMSA may refuse one by one in a call before the request itself is taken to be the problem. */
+const SMSA_MAX_REFUSED_ALONE = 5;
+
+/**
+ * What SMSA's error reply says, as a fixed phrase or its structure — never its text, which can
+ * quote AWBs, customer details or the API key.
+ */
+function reasonOf(e: SourceHttpError): string {
+  const body = e.bodySnippet?.trim();
+  if (!body) return "";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    parsed = body;
+  }
+  if (parsed !== null && typeof parsed === "object") return `. SMSA sent: ${describeJson(parsed)}`;
+  const text = String(parsed);
+  const phrase = classifyMessage(text);
+  return phrase ? `. SMSA said ${phrase}` : `. SMSA sent a text reply of ${text.length} characters`;
 }

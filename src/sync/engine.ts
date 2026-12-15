@@ -739,15 +739,17 @@ export async function runCarrierSync(
     const awbs = [...new Set(due.map((k) => k.awb))].filter((a) => !listed.has(a));
     total = awbs.length;
     if (!stopped && awbs.length && source.capabilities.trackByAwb) {
-      const size = Math.max(1, opts.batchSize ?? CARRIER_BATCH);
       let lastBatchMs = 0;
-      for (let i = 0; i < awbs.length; i += size) {
+      for (let i = 0; i < awbs.length; ) {
+        // At most what the carrier takes in one call (it can drop mid-run), so a batch is one call.
+        const size = Math.max(1, Math.min(opts.batchSize ?? CARRIER_BATCH, source.bulkBatchSize ?? Infinity));
         const t0 = clock();
         if (t0 + Math.max(MIN_CALL_MS, lastBatchMs) > deadline) {
           stopped = true;
           break;
         }
         const batch = awbs.slice(i, i + size);
+        i += batch.length;
         let tr: Awaited<ReturnType<CarrierSource["trackAwbs"]>>;
         try {
           tr = await source.trackAwbs(batch, { deadline });
@@ -775,7 +777,8 @@ export async function runCarrierSync(
         await write(tr.shipments, [...tr.shipments.map((x) => x.awb), ...tr.notFound, ...unreadable]);
         checked += answered + tr.errors.filter((er) => er.transient).length;
         lastBatchMs = clock() - t0;
-        if (tr.shipments.length + tr.notFound.length + tr.errors.length < batch.length) {
+        const answeredAwbs = new Set([...tr.shipments.map((x) => x.awb), ...tr.notFound, ...tr.errors.map((er) => er.awb)].map((a) => a.toUpperCase()));
+        if (batch.some((a) => !answeredAwbs.has(a.toUpperCase()))) {
           // The adapter stopped early for the time budget: the rest waits for the next run.
           stopped = true;
           break;

@@ -1,8 +1,9 @@
 /**
  * Secret-free descriptions of a JSON reply from a source, for error messages and logs when a
  * reply is not in the expected format. Only the reply's structure is described: list sizes,
- * field names (simple names only) and a short `message`-style text if the source sent one.
- * Values (AWBs, names, addresses, keys) are never included.
+ * field names (simple names only) and, for a `message`-style field, a fixed phrase for what
+ * it says (see classifyMessage) — never its text. Values (AWBs, names, phone numbers,
+ * addresses, keys) are never included: an error text can quote any of them.
  */
 
 const SAFE_KEY = /^[A-Za-z0-9_]{1,40}$/;
@@ -48,7 +49,7 @@ export function describeJson(data: unknown): string {
       .map((k) => `${k} {${fieldsOf(obj[k]).join(", ")}}`);
     if (nested.length) parts.push(`objects ${nested.join("; ")}`);
     const msgKey = keys.find((k) => MESSAGE_KEY.test(k) && typeof obj[k] === "string");
-    if (msgKey) parts.push(`${msgKey}: "${String(obj[msgKey]).replace(/\s+/g, " ").slice(0, 120)}"`);
+    if (msgKey) parts.push(describeMessage(msgKey, String(obj[msgKey])));
     return parts.join("; ");
   }
   if (typeof data === "string") {
@@ -56,6 +57,24 @@ export function describeJson(data: unknown): string {
     return inner !== data ? `a JSON text that itself holds ${describeJson(inner)}` : `a JSON text of ${data.length} characters`;
   }
   return `JSON ${typeof data}`;
+}
+
+/**
+ * A fixed phrase for what an error text says, or null. The text itself is never passed on:
+ * it can quote AWBs, customer names, phone numbers or the API key.
+ */
+export function classifyMessage(text: string): string | null {
+  const t = text.toLowerCase();
+  if (/\b(max|maximum|limit|limits|exceeds?|exceeded|too many|too large|too long)\b/.test(t)) return "the request is too large";
+  if (/(api ?key|unauthori[sz]ed|not authori[sz]ed|forbidden|access denied|permission|credential)/.test(t)) return "the API key was refused";
+  if (/\b(invalid|not valid|incorrect|wrong|not found|does not exist|doesn't exist|unknown)\b/.test(t) && /\b(awbs?|waybills?|shipments?|tracking)\b/.test(t)) return "an AWB is not valid";
+  if (/(invalid|malformed|bad request|format|deserializ|could not be converted|json|required|must be|validation)/.test(t)) return "the request format is not accepted";
+  return null;
+}
+
+function describeMessage(key: string, text: string): string {
+  const phrase = classifyMessage(text);
+  return phrase ? `${key} says ${phrase}` : `${key} of ${text.length} characters`;
 }
 
 /** Keys under which APIs commonly wrap a list: {data: [...]}, {Result: [...]}, ... */

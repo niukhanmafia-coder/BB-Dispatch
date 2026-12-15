@@ -497,7 +497,7 @@ describe("carrier sync is time-budgeted", () => {
       clock.offset += 10_000;
       return json(batch.map((a) => ({ AWB: a, Reference: null, Pieces: 1, Scans: [] })));
     };
-    const smsa = new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, sleep: async () => {} });
+    const smsa = new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, batchSize: 40, sleep: async () => {} });
     const opts = { kind: "incremental" as const, batchSize: 40, budgetMs: 25_000, clock: () => Date.now() + clock.offset };
 
     const r1 = await runCarrierSync(db, smsa, opts);
@@ -727,7 +727,7 @@ describe("carrier rounds always complete", () => {
       clock.offset += 10_000;
       return json(batch.map((a) => ({ AWB: a, Reference: null, Pieces: 1, Scans: [] })));
     };
-    const smsa = new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, sleep: async () => {} });
+    const smsa = new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, batchSize: 50, sleep: async () => {} });
     const opts = { kind: "incremental" as const, batchSize: 50, budgetMs: 25_000, clock: () => Date.now() + clock.offset };
     const fifteenMinutesPass = async () => {
       await db.execute(sql`update parcels set last_tracked_at = last_tracked_at - interval '15 minutes' where last_tracked_at is not null`);
@@ -891,5 +891,29 @@ describe("carrier rounds always complete", () => {
     const r2 = await runCarrierSync(db, smsa, { kind: "incremental" });
     expect(r2.status).toBe("succeeded");
     expect((await conn("smsa-uae")).lastSuccessAt).not.toBeNull();
+  });
+});
+
+describe("an SMSA outage is not a finished round", () => {
+  it("SMSA answering HTTP 400 to every call leaves the parcels due and says so", async () => {
+    const awbs = Array.from({ length: 30 }, (_, i) => `34${String(i).padStart(8, "0")}`);
+    await db.insert(s.parcels).values(awbs.map((awb) => ({ carrierAccountId: "smsa-uae", carrier: "smsa" as const, awb, pieceId: "", source: "manual" as const })));
+    let calls = 0;
+    const fetchImpl = async (url: string) => {
+      if (url.endsWith("/api/track/statuslookup")) return json([]);
+      calls++;
+      return json({ Message: "Bad request" }, 400);
+    };
+    const smsa = new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, sleep: async () => {} });
+    const r = await runCarrierSync(db, smsa, { kind: "incremental" as const });
+    expect(r.status).toBe("partial");
+    expect(r.watermarkAdvanced).toBe(false);
+    // 25, 13, 7, 4, 2, 1 for the first batch; the second batch is asked once, not split again.
+    expect(calls).toBe(7);
+    const c = await conn("smsa-uae");
+    expect(c.lastSuccessAt).toBeNull();
+    expect(c.lastError).toMatch(/^Partial: 30 AWB\(s\) could not be asked .* First problem: HTTP 400: SMSA refused every tracking call, even for one AWB/);
+    const tracked = await db.select({ n: count() }).from(s.parcels).where(sql`last_tracked_at is not null and carrier_account_id = 'smsa-uae'`);
+    expect(tracked[0].n).toBe(0);
   });
 });

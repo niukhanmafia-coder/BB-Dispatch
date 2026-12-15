@@ -170,6 +170,12 @@ export interface CarrierSource {
   checkConnection(opts?: CallOptions): Promise<ConnectionCheck>;
   /** `deadline` (epoch ms): finish within the run's time budget (see SyncBudgetError). */
   trackAwbs(awbs: string[], opts?: { deadline?: number }): Promise<TrackResult>;
+  /**
+   * Most AWBs the carrier takes in one tracking call, as known so far in this run (it can
+   * drop when the carrier refuses a batch). The sync engine sends batches of at most this
+   * many, so each batch is one carrier call and its time estimate holds.
+   */
+  readonly bulkBatchSize?: number;
   listShipments?(args: { since: Date; cursor: string | null }): Promise<{ shipments: NormalizedShipment[]; nextCursor: string | null }>;
 }
 

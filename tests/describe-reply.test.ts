@@ -11,7 +11,8 @@ describe("describeReply (SMSA credential check)", () => {
     const d = await describeReply(r('{"success":false,"message":"Invalid ApiKey","data":[1,2],"token":"s3cr3t"}'));
     expect(d).toContain("keys success, message, data, token");
     expect(d).toContain("lists under data (2 items)");
-    expect(d).toContain('message: "Invalid ApiKey"');
+    expect(d).toContain("message says the API key was refused");
+    expect(d).not.toContain("Invalid ApiKey");
     expect(d).not.toContain("s3cr3t");
   });
   it("spots an HTML page", async () => {

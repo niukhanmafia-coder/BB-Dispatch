@@ -18,6 +18,7 @@
  * unless the owner opts in with LIVE_CREDENTIAL_CHECK=true and, on an embedded demo, sets a
  * private DEMO_PASSWORD of 12+ characters. See liveCheckAvailability().
  */
+import { classifyMessage } from "@/adapters/describe";
 import type { Executor } from "@/db/client";
 import type { FetchLike } from "@/adapters/http";
 import type { CarrierSource, ConnectionCheck, ShopifySource } from "@/adapters/types";
@@ -144,7 +145,11 @@ export async function describeReply(res: Response): Promise<string> {
     const lists = keys.filter((k) => Array.isArray(obj[k])).map((k) => `${k} (${(obj[k] as unknown[]).length} items)`);
     if (lists.length) parts.push(`lists under ${lists.join(", ")}`);
     const msgKey = keys.find((k) => /^(message|msg|error|errors|title|detail|description|errormessage|status)$/i.test(k) && typeof obj[k] === "string");
-    if (msgKey) parts.push(`${msgKey}: "${String(obj[msgKey]).replace(/\s+/g, " ").slice(0, 120)}"`);
+    // Never the text itself: it can quote the key or customer details. A fixed phrase instead.
+    if (msgKey) {
+      const phrase = classifyMessage(String(obj[msgKey]));
+      parts.push(phrase ? `${msgKey} says ${phrase}` : `${msgKey} of ${String(obj[msgKey]).length} characters`);
+    }
     return parts.join("; ");
   }
   return `JSON ${typeof data}`;
