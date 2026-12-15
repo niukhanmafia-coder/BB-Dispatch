@@ -42,6 +42,7 @@ import { InvalidCursorError, NotConnectedError } from "@/adapters/types";
 import { MIN_CALL_MS, SyncBudgetError } from "@/adapters/http";
 import { buildOrdersSearch, ORDERS_PAGE_SIZE, ORDERS_PAGE_SIZE_MAX } from "@/adapters/shopify/query";
 import { syncTimeBudgetMs } from "@/lib/env";
+import { errorText } from "@/lib/errors";
 import { opsWindowDays, opsWindowStart, opsWindowText } from "@/domain/window";
 import { loadRoutingContext, upsertOrder, upsertShipment } from "./writer";
 
@@ -73,7 +74,7 @@ export interface BudgetOptions {
   clock?: () => number;
 }
 
-const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errMsg = (e: unknown) => errorText(e);
 
 /** A run row still "running" this recently is a live run (functions are killed after 60 s). */
 const LIVE_RUN_MS = 90_000;
@@ -740,6 +741,15 @@ export async function runCarrierSync(
     total = awbs.length;
     if (!stopped && awbs.length && source.capabilities.trackByAwb) {
       let lastBatchMs = 0;
+      // The parcel with the most recent scan the carrier sent: lets the adapter tell an AWB the
+      // carrier refuses from a refused request (see CarrierSource.trackAwbs). By latest scan, not
+      // latest check: a parcel the carrier now refuses is still stamped as checked.
+      const [control] = await db
+        .select({ awb: s.parcels.awb })
+        .from(s.parcels)
+        .where(and(eq(s.parcels.carrierAccountId, source.carrierAccountId), eq(s.parcels.pieceId, ""), sql`${s.parcels.lastTrackedAt} is not null`, sql`${s.parcels.latestEventAt} is not null`))
+        .orderBy(sql`${s.parcels.latestEventAt} desc`)
+        .limit(1);
       for (let i = 0; i < awbs.length; ) {
         // At most what the carrier takes in one call (it can drop mid-run), so a batch is one call.
         const size = Math.max(1, Math.min(opts.batchSize ?? CARRIER_BATCH, source.bulkBatchSize ?? Infinity));
@@ -752,7 +762,7 @@ export async function runCarrierSync(
         i += batch.length;
         let tr: Awaited<ReturnType<CarrierSource["trackAwbs"]>>;
         try {
-          tr = await source.trackAwbs(batch, { deadline });
+          tr = await source.trackAwbs(batch, { deadline, controlAwb: control?.awb });
         } catch (e) {
           if (e instanceof SyncBudgetError) {
             stopped = true;

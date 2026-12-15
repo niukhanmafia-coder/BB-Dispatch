@@ -192,6 +192,53 @@ describe("SMSA bulk tracking batch size and HTTP 400", () => {
     expect(src.bulkBatchSize).toBe(25);
   });
 
+  it("with a control AWB: a lone refused AWB is settled at once, even when nothing else is due", async () => {
+    const control = "299999999999";
+    const { src, calls } = smsa(30, [AWB]);
+    const out = await src.trackAwbs([AWB], { controlAwb: control });
+    expect(calls).toEqual([1, 1]);
+    expect(out.errors).toHaveLength(1);
+    expect(out.errors[0]).toMatchObject({ awb: AWB });
+    expect(out.errors[0].transient).toBeFalsy();
+    // Without a control AWB it cannot be settled: asked again next time.
+    const { src: src2 } = smsa(30, [AWB]);
+    const out2 = await src2.trackAwbs([AWB]);
+    expect(out2.errors[0].transient).toBe(true);
+  });
+
+  it("with a control AWB: three refused AWBs asked first do not stop the others", async () => {
+    const all = awbList(25);
+    const { src } = smsa(30, all.slice(0, 3));
+    const out = await src.trackAwbs(all, { controlAwb: "299999999999" });
+    expect(out.shipments).toHaveLength(22);
+    expect(out.errors.map((e) => e.awb)).toEqual(all.slice(0, 3));
+    expect(out.errors.every((e) => !e.transient)).toBe(true);
+  });
+
+  it("with a control AWB: an outage is found after one control call, then no more calls", async () => {
+    const calls: number[] = [];
+    const src = source((url, init) => {
+      calls.push((JSON.parse(String(init?.body)) as string[]).length);
+      return json({ Message: "Bad request" }, 400);
+    });
+    const out = await src.trackAwbs(awbList(25), { controlAwb: "299999999999" });
+    // 25 … 1 (refused), the control (refused: one more refusal), the next AWB (refused): outage.
+    expect(calls).toEqual([25, 13, 7, 4, 2, 1, 1, 1]);
+    expect(out.errors.every((e) => e.transient)).toBe(true);
+    expect(out.errors[0].error).toMatch(/^HTTP 400: SMSA refused every tracking call/);
+  });
+
+  it("a refused control AWB alone is not taken for an outage: the next AWB that works settles it", async () => {
+    const all = awbList(6);
+    const control = "299999999999";
+    const { src } = smsa(30, [all[0], control]);
+    const out = await src.trackAwbs(all, { controlAwb: control });
+    expect(out.shipments).toHaveLength(5);
+    expect(out.errors).toHaveLength(1);
+    expect(out.errors[0]).toMatchObject({ awb: all[0] });
+    expect(out.errors[0].transient).toBeFalsy();
+  });
+
   it("a lower batch size SMSA shows is kept for the next calls", async () => {
     const { src, calls } = smsa(12);
     await src.trackAwbs(awbList(25));

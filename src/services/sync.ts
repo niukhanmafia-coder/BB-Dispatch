@@ -3,6 +3,7 @@
  * the cron tick, "Sync now" in Sources, and the seed. Every run is time-budgeted and
  * resumable (src/sync/engine.ts), so it fits a 60 s serverless function.
  */
+import { errorText } from "@/lib/errors";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
@@ -154,7 +155,7 @@ export async function syncAll(db: DB, opts: BudgetOptions & { skipReconcile?: bo
       results[id] = await syncConnection(db, id, { skipReconcile: true, deadline: Math.min(deadline, clock() + share), clock });
     } catch (e) {
       results[id] = null;
-      log.error("sync failed", { connection: id, error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
+      log.error("sync failed", { connection: id, error: errorText(e, 300) });
     }
   };
   for (let i = 0; i < order.length; i++) {

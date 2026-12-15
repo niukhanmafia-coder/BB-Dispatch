@@ -955,3 +955,29 @@ describe("one AWB SMSA refuses does not hold the others back", () => {
     expect((await conn("smsa-uae")).lastError).toMatch(/^Partial: 300 AWB\(s\) could not be asked/);
   });
 });
+
+describe("a refused AWB alone in a run does not stall the round", () => {
+  it("the account's last answered parcel settles it: the AWB is recorded and the round completes", async () => {
+    const bad = "3700000001";
+    const control = "3700000099";
+    const day = 86400000;
+    await db.insert(s.parcels).values([
+      { carrierAccountId: "smsa-uae", carrier: "smsa" as const, awb: bad, pieceId: "", source: "manual" as const },
+      { carrierAccountId: "smsa-uae", carrier: "smsa" as const, awb: control, pieceId: "", source: "manual" as const, lastTrackedAt: new Date(Date.now() - 20 * 60000), latestEventAt: new Date(Date.now() - day) },
+    ]);
+    const asked: string[][] = [];
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/track/statuslookup")) return json([]);
+      const batch = JSON.parse(String(init?.body)) as string[];
+      asked.push(batch);
+      if (batch.includes(bad)) return json({ Message: "Invalid AWB" }, 400);
+      return json(batch.map((a) => ({ AWB: a, Reference: null, Pieces: 1, Scans: [] })));
+    };
+    const smsa = new SmsaSource({ connectionId: "smsa-uae", carrierAccountId: "smsa-uae", baseUrl: "https://smsa.test", apiKey: "k", endpointVerified: false, defaultTimezone: "Asia/Dubai", fetchImpl, sleep: async () => {} });
+    const r = await runCarrierSync(db, smsa, { kind: "incremental" as const, freshMinutes: 60 });
+    expect(asked).toEqual([[bad], [control]]);
+    expect(r.inProgress).toBe(false);
+    const [p] = await db.select().from(s.parcels).where(eq(s.parcels.awb, bad));
+    expect(p.lastTrackedAt).not.toBeNull();
+  });
+});

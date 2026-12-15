@@ -13,7 +13,8 @@ const PATTERNS: [RegExp, string][] = [
 
 export function redact(value: unknown, depth = 0): unknown {
   if (depth > 6) return "[depth]";
-  if (typeof value === "string") return PATTERNS.reduce((s, [re, r]) => s.replace(re, r), value);
+  // Database errors end with the query's parameter values ("\nparams: …"): never written.
+  if (typeof value === "string") return PATTERNS.reduce((s, [re, r]) => s.replace(re, r), value.replace(/\nparams:[^]*$/, "\nparams: [redacted]"));
   if (Array.isArray(value)) return value.map((v) => redact(v, depth + 1));
   if (value instanceof Error) return { name: value.name, message: redact(value.message) };
   if (value && typeof value === "object") {

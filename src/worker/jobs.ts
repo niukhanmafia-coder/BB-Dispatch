@@ -3,6 +3,7 @@
  * FOR UPDATE SKIP LOCKED so several workers can run safely; a partial unique index on
  * dedupe_key stops the scheduler from enqueuing the same slot twice.
  */
+import { errorText } from "@/lib/errors";
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
@@ -190,7 +191,7 @@ export async function workOnce(db: DB, workerId: string, opts: JobRunOptions = {
     await db.update(s.jobs).set({ status: "done", finishedAt: new Date(), lastError: null }).where(eq(s.jobs.id, job.id));
     log.info("job done", { id: job.id, type: job.type, ms: Date.now() - started, result });
   } catch (e) {
-    const msg = e instanceof Error ? e.message.slice(0, 500) : String(e);
+    const msg = errorText(e, 500);
     const retry = job.attempts < job.max_attempts;
     // Bounded exponential backoff: 1, 4, 9 … minutes.
     await db

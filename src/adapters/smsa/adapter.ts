@@ -151,6 +151,8 @@ export class SmsaSource implements CarrierSource {
   private refusedAnAwb = false;
   /** SMSA refused every call in this run, even for single AWBs: the reason, and no more calls. */
   private outage?: string;
+  /** What SMSA did with the control AWB (asked at most once a run). */
+  private control?: "answered" | "refused";
 
   get bulkBatchSize(): number {
     return this.learnedBatchSize ?? this.defaultBatchSize();
@@ -160,7 +162,7 @@ export class SmsaSource implements CarrierSource {
     return Math.max(1, this.cfg.batchSize ?? SMSA_BULK_BATCH);
   }
 
-  async trackAwbs(awbs: string[], opts: { deadline?: number } = {}): Promise<TrackResult> {
+  async trackAwbs(awbs: string[], opts: { deadline?: number; controlAwb?: string } = {}): Promise<TrackResult> {
     const out: TrackResult = { shipments: [], notFound: [], errors: [] };
     if (this.outage) {
       // SMSA already refused every call in this run, even for one AWB: these stay due.
@@ -269,7 +271,31 @@ export class SmsaSource implements CarrierSource {
             continue;
           }
           undecided.push({ awb: batch[0], why: reasonOf(e) });
-          if (undecided.length >= SMSA_OUTAGE_SINGLES) {
+          // Ask once about a parcel SMSA answered recently: answered, the request is fine and the
+          // refusal is about this AWB; refused too, SMSA refuses the request.
+          const control = opts.controlAwb;
+          if (control && !this.control && !awbs.includes(control)) {
+            try {
+              await httpJson<unknown>({ url: `${this.cfg.baseUrl}/api/track/bulk/`, method: "POST", headers: this.headers(), body: [control], fetchImpl: this.cfg.fetchImpl, sleep: this.cfg.sleep, ...budgetedHttpOptions(opts.deadline) });
+              this.control = "answered";
+            } catch (c) {
+              if (c instanceof SourceHttpError && c.status === 400) this.control = "refused";
+              else {
+                // No answer about the control AWB (out of time, or the call failed): undecided.
+                const why = c instanceof SyncBudgetError ? "Not settled before this run's time was up; asked again on the next sync" : `${c instanceof Error ? c.message : String(c)}${c instanceof SourceHttpError ? reasonOf(c) : ""}`;
+                stopHere(why, c instanceof SyncBudgetError ? [] : notAsked());
+                return out;
+              }
+            }
+          }
+          if (this.control === "answered") {
+            this.bulkCallWorked = true;
+            for (const u of undecided.splice(0)) refuse(u.awb, u.why);
+            continue;
+          }
+          // A refused control counts as one more lone refusal, not as proof on its own: SMSA may
+          // have dropped that AWB too.
+          if (undecided.length + (this.control === "refused" ? 1 : 0) >= SMSA_OUTAGE_SINGLES) {
             // Several AWBs refused one by one and no call has worked: the request itself is
             // refused. A failed call, not an answer about these parcels: they stay due, and no
             // more calls are made in this run.

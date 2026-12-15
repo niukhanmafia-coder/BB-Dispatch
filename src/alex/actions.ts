@@ -8,6 +8,7 @@
  * fulfills Shopify orders, changes inventory, refunds, or messages anyone. User and token
  * administration and physical evidence (packing, handover proof) stay human-only.
  */
+import { DB_BUSY_MESSAGE, errorText, isDbBusy } from "@/lib/errors";
 import { z } from "zod";
 import { and, eq, inArray } from "drizzle-orm";
 import type { DB } from "@/db/client";
@@ -305,7 +306,7 @@ export async function executeAction(db: DB, actor: Actor, actionId: string) {
     await db.insert(s.alexActivity).values({ userId: actor.id, kind: "action", summary: `${d.title}: ${row.summary}`.slice(0, 500), detail: { actionId: row.id, kind: row.kind } });
     return { status: "done" as const, result };
   } catch (e) {
-    const msg = e instanceof Error ? e.message.slice(0, 300) : "Failed";
+    const msg = isDbBusy(e) ? DB_BUSY_MESSAGE : e instanceof Error ? errorText(e, 300) : "Failed";
     await db.update(s.alexActions).set({ status: "failed", result: msg }).where(eq(s.alexActions.id, row.id));
     return { status: "failed" as const, result: msg };
   }

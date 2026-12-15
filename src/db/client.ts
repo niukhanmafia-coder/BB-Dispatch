@@ -87,9 +87,12 @@ export function connectionOptions(url: string): postgres.Options<Record<string, 
   }
   const serverless = !!process.env.VERCEL;
   return {
-    max: Number(process.env.DB_POOL_MAX ?? (serverless ? 3 : 10)),
+    // Supabase session mode allows pool_size (15) client connections in all: every function
+    // instance holds at most 2, and gives them back after 5 s idle (seen live: 3 per instance
+    // held 20 s ran out — "max clients reached in session mode" — when two syncs ran at once).
+    max: Number(process.env.DB_POOL_MAX ?? (serverless ? 2 : 10)),
     prepare: false,
-    idle_timeout: serverless ? 20 : undefined,
+    idle_timeout: serverless ? Number(process.env.DB_IDLE_TIMEOUT_S ?? 5) : undefined,
     connect_timeout: 15,
     ssl: local || /sslmode=disable/.test(url) ? undefined : "require",
     onnotice: () => {},

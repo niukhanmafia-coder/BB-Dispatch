@@ -168,8 +168,13 @@ export interface CarrierSource {
   readonly capabilities: { trackByAwb: boolean; listByDate: boolean; trackByReference: boolean };
   /** Throws SyncBudgetError (not a failed check) when the deadline leaves no time for it. */
   checkConnection(opts?: CallOptions): Promise<ConnectionCheck>;
-  /** `deadline` (epoch ms): finish within the run's time budget (see SyncBudgetError). */
-  trackAwbs(awbs: string[], opts?: { deadline?: number }): Promise<TrackResult>;
+  /**
+   * `deadline` (epoch ms): finish within the run's time budget (see SyncBudgetError).
+   * `controlAwb`: an AWB of this account the carrier answered recently. When the carrier
+   * refuses an AWB and nothing has worked yet, asking about it tells a refused AWB from a
+   * refused request.
+   */
+  trackAwbs(awbs: string[], opts?: { deadline?: number; controlAwb?: string }): Promise<TrackResult>;
   /**
    * Most AWBs the carrier takes in one tracking call, as known so far in this run (it can
    * drop when the carrier refuses a batch). The sync engine sends batches of at most this

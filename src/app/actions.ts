@@ -3,6 +3,7 @@
  * Server actions: authenticate, then delegate to the service layer, which enforces role
  * permissions and store scope itself. Errors are returned as messages, never stack traces.
  */
+import { DB_BUSY_MESSAGE, errorText, isDbBusy } from "@/lib/errors";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
@@ -41,7 +42,8 @@ async function run(fn: () => Promise<string | void>, paths: string[] = ["/"]): P
     if (e instanceof ValidationError) return { ok: false, message: e.message };
     if (e instanceof ForbiddenError) return { ok: false, message: "You do not have permission for this action." };
     if (e && typeof e === "object" && "digest" in e) throw e; // redirect()
-    log.error("action failed", { error: e instanceof Error ? e.message : String(e) });
+    log.error("action failed", { error: errorText(e) });
+    if (isDbBusy(e)) return { ok: false, message: DB_BUSY_MESSAGE };
     return { ok: false, message: "Something went wrong. The error was logged." };
   }
 }
