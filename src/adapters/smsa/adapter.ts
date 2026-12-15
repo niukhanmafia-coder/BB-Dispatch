@@ -16,6 +16,7 @@ import { z } from "zod";
 import { parseSourceTimestamp } from "@/domain/time";
 import { budgetedHttpOptions, httpJson, SourceHttpError, SyncBudgetError, type FetchLike } from "../http";
 import type { CallOptions, CarrierSource, ConnectionCheck, NormalizedShipment, TrackResult } from "../types";
+import { describeJson, unwrapList } from "../describe";
 
 export const smsaScan = z.object({
   ScanType: z.string().nullable().optional(),
@@ -117,14 +118,16 @@ export class SmsaSource implements CarrierSource {
         ...limits,
         maxRetries: Math.min(2, limits.maxRetries ?? 2),
       });
-      const ok = Array.isArray(res.data);
+      // SMSA accepted the key (HTTP 2xx with JSON). The status-code list is only a catalogue:
+      // an unrecognised format is noted (structure only, no values) but does not block tracking.
+      const list = unwrapList(res.data);
+      if (!list) notes.unshift(`Status code list not recognised. SMSA sent: ${describeJson(res.data)}.`);
       return {
-        ok,
-        status: ok ? "coverage_incomplete" : "error",
-        identity: { baseUrl: this.cfg.baseUrl, statusCodes: ok ? (res.data as unknown[]).length : 0 },
+        ok: true,
+        status: "coverage_incomplete",
+        identity: { baseUrl: this.cfg.baseUrl, statusCodes: list ? list.length : 0 },
         coverageNotes: notes,
         endpointVerified: this.cfg.endpointVerified,
-        error: ok ? undefined : "Status lookup returned an unexpected shape",
       };
     } catch (e) {
       // Out of time is not a failed check: the run stops and the next one continues.
@@ -136,7 +139,7 @@ export class SmsaSource implements CarrierSource {
 
   async fetchStatusCatalogue(): Promise<{ code: string; description: string }[]> {
     const res = await httpJson<unknown>({ url: `${this.cfg.baseUrl}/api/track/statuslookup`, headers: this.headers(), fetchImpl: this.cfg.fetchImpl, sleep: this.cfg.sleep });
-    const list = z.array(z.object({ Code: z.string(), ScanDescEN: z.string().nullable().optional() })).parse(res.data);
+    const list = z.array(z.object({ Code: z.string(), ScanDescEN: z.string().nullable().optional() })).parse(unwrapList(res.data) ?? res.data);
     return list.map((c) => ({ code: c.Code, description: c.ScanDescEN ?? "" }));
   }
 
@@ -166,11 +169,13 @@ export class SmsaSource implements CarrierSource {
             this.retries++;
           },
         });
-        const arr = z.array(z.unknown()).safeParse(res.data);
-        if (!arr.success) {
-          for (const a of batch) out.errors.push({ awb: a, error: "Bulk response was not a list", transient: true });
+        const list = unwrapList(res.data);
+        if (!list) {
+          const what = `Bulk tracking reply was not a list. SMSA sent: ${describeJson(res.data)}`;
+          for (const a of batch) out.errors.push({ awb: a, error: what, transient: true });
           continue;
         }
+        const arr = { data: list };
         const seen = new Set<string>();
         for (const item of arr.data) {
           const p = smsaShipment.safeParse(item);
@@ -178,7 +183,8 @@ export class SmsaSource implements CarrierSource {
             const awb = (item as { AWB?: unknown })?.AWB;
             // Recorded once, as an error — never also as "not returned by the carrier".
             if (typeof awb === "string") seen.add(awb);
-            out.errors.push({ awb: typeof awb === "string" ? awb : "?", error: `Schema: ${p.error.issues[0]?.message}` });
+            const issue = p.error.issues[0];
+            out.errors.push({ awb: typeof awb === "string" ? awb : "?", error: `Schema: ${issue?.path.join(".") || "item"} ${issue?.message ?? ""}. SMSA sent: ${describeJson(item)}` });
             continue;
           }
           seen.add(p.data.AWB);

@@ -423,7 +423,12 @@ async function checkSmsa(accountId: "smsa-uae" | "smsa-ksa", opts: Required<Pick
       const smsa = { statusCodes, endpointVerified };
       if (check.ok) {
         const verified = endpointVerified ? "" : " The endpoint is not yet marked verified (SMSA_ENDPOINT_VERIFIED), so handover still needs verified status mappings.";
-        return { ...base, configured: true, ok: true, status: "connected" as const, message: `SMSA accepted the API key: the status lookup returned ${statusCodes} status code(s).${verified}`, smsa };
+        const unrecognised = check.coverageNotes?.find((n) => n.startsWith("Status code list not recognised"));
+        const reply = [...seen].reverse().find((x) => x.stage === "statuslookup" && x.reply)?.reply;
+        const listed = unrecognised
+          ? ` The status code list was not in the expected format${reply ? `; SMSA sent: ${reply}` : ""}. Tracking still runs; check the next SMSA sync.`
+          : ` The status lookup returned ${statusCodes} status code(s).`;
+        return { ...base, configured: true, ok: true, status: "connected" as const, message: `SMSA accepted the API key (HTTP 200).${listed}${verified}`, smsa: reply ? { ...smsa, reply } : smsa };
       }
       const o = lastFailure(seen);
       const reply = [...seen].reverse().find((x) => x.stage === "statuslookup" && x.reply)?.reply;

@@ -650,6 +650,8 @@ export async function runCarrierSync(
     total = 0;
   let stopped = false;
   let transient = 0;
+  /** The first carrier problem this run (no AWB, no values), shown as the connection's last error. */
+  let firstError: string | undefined;
   let latestEvent: Date | null = null;
   // Continue the saved round, or start a new one now.
   const continuing = conn.syncPassStep === CARRIER_ROUND && !!conn.syncPassStartedAt;
@@ -666,6 +668,8 @@ export async function runCarrierSync(
     if (deadline - clock() < MIN_CALL_MS) throw new SyncBudgetError();
     const check = await source.checkConnection({ deadline });
     if (!check.ok) throw new NotConnectedError(check.error ?? "Connection check failed");
+    // Format warnings from the check (structure only, no values) go into the run's notes.
+    for (const n of check.coverageNotes ?? []) if (n.startsWith("Status code list not recognised")) notes.push(n);
     const mappings = await db.select().from(s.statusMappings).where(eq(s.statusMappings.carrier, source.carrier));
     const recheckSince = new Date(Date.now() - (opts.recheckDays ?? 14) * 86400000);
     // Today's window (not the round's start: a round can continue for days after failures).
@@ -757,6 +761,7 @@ export async function runCarrierSync(
         for (const nf of tr.notFound) notes.push(`AWB ${nf} not returned by carrier (no change made)`);
         const unreadable: string[] = [];
         for (const er of tr.errors) {
+          firstError ??= er.error.replace(/^AWB \S+: /, "").slice(0, 300);
           rejected++;
           notes.push(`AWB ${er.awb}: ${er.error}`);
           if (er.transient) transient++;
@@ -790,15 +795,17 @@ export async function runCarrierSync(
           ? {
               lastSuccessAt: now,
               completedWatermark: roundStart,
-              lastError: roundIssues ? `Last round: ${roundIssues} AWB answer(s) could not be read (see Recent sync runs)` : null,
+              lastError: roundIssues ? `Last round: ${roundIssues} AWB answer(s) could not be read (see Recent sync runs).${firstError ? ` First problem: ${firstError}` : ""}` : null,
               syncPassStep: null,
               syncPassStartedAt: null,
               syncPassRecords: null,
               syncPassIssues: null,
             }
           : transient
-            ? { lastError: `Partial: ${transient} AWB(s) could not be asked (carrier call failed); they are asked again on the next sync` }
-            : { lastError: null }),
+            ? { lastError: `Partial: ${transient} AWB(s) could not be asked (carrier call failed); they are asked again on the next sync.${firstError ? ` First problem: ${firstError}` : ""}` }
+            : roundIssues && firstError
+              ? { lastError: `${roundIssues} AWB answer(s) could not be read so far. First problem: ${firstError}` }
+              : { lastError: null }),
         sourceDataAt: maxOf(conn.sourceDataAt, latestEvent),
         status: check.status === "connected" ? "connected" : "coverage_incomplete",
       })
