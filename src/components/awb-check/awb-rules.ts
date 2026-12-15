@@ -100,6 +100,18 @@ export function checkRows(rows: ContentsRow[], owed: AwbOwed[]): ContentsCheck {
   return { lines, errors, badRows: [...bad] };
 }
 
+/**
+ * True when the lines take everything the order can still put in an AWB (every open unit of
+ * every SKU). With other unchecked AWBs on the order, those would be left with nothing.
+ */
+export function takesEverything(lines: { sku: string; qty: number }[], owed: AwbOwed[]): boolean {
+  const open = owed.filter((o) => o.open > 0);
+  if (!lines.length || !open.length) return false;
+  const qty = new Map<string, number>();
+  for (const l of lines) qty.set(norm(l.sku), (qty.get(norm(l.sku)) ?? 0) + l.qty);
+  return open.every((o) => (qty.get(norm(o.sku)) ?? 0) >= o.open);
+}
+
 /** Units in the rows (for the "n units" line next to the button). */
 export function unitsOf(lines: { qty: number }[]): number {
   return lines.reduce((n, l) => n + l.qty, 0);

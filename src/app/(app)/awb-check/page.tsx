@@ -34,6 +34,7 @@ export default async function AwbCheckPage() {
       shopifyStatus: r.shopifyStatus,
       prefill: r.prefill,
       prefillShared: r.prefillShared,
+      otherAwbs: r.otherAwbs,
       owed: r.owed.map((o) => ({ sku: o.sku, title: o.title, stillOwed: o.stillOwed, open: o.open })),
     };
   });

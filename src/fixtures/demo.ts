@@ -66,9 +66,16 @@ interface L {
 }
 interface F {
   awb: string;
-  company: "SMSA" | "GeoHaul";
+  /** More tracking numbers on the same fulfilment (several boxes, one AWB each). */
+  moreAwbs?: string[];
+  /** "Other": a carrier app that names no known carrier (KSA: GeoHaul, the store's default). */
+  company: "SMSA" | "GeoHaul" | "Other";
   at: Date;
   lines: { idx: number; qty: number }[];
+  /** Shopify Fulfillment.displayStatus / inTransitAt / deliveredAt (GeoHaul's progress in Shopify). */
+  displayStatus?: string;
+  inTransitAt?: Date;
+  deliveredAt?: Date;
 }
 
 export function buildDemo(anchorIn: Date): DemoData {
@@ -124,7 +131,7 @@ export function buildDemo(anchorIn: Date): DemoData {
     for (const f of o.fulfillments ?? []) for (const l of f.lines) fulfilled.set(l.idx, (fulfilled.get(l.idx) ?? 0) + l.qty);
     const fin = o.fin ?? (o.cod ? "PENDING" : "PAID");
     const paidAt = o.paidAt ?? new Date(o.created.getTime() + 4 * 60000);
-    const times = [o.created, paidAt, ...(o.fulfillments ?? []).map((f) => f.at), ...(o.refunds ?? []).map((r) => r.at), ...(o.cancelled ? [o.cancelled] : [])];
+    const times = [o.created, paidAt, ...(o.fulfillments ?? []).flatMap((f) => [f.at, ...(f.inTransitAt ? [f.inTransitAt] : []), ...(f.deliveredAt ? [f.deliveredAt] : [])]), ...(o.refunds ?? []).map((r) => r.at), ...(o.cancelled ? [o.cancelled] : [])];
     const updatedAt = new Date(Math.max(...times.map((t) => t.getTime())));
     const node = {
       id: `gid://shopify/Order/${sn}${String(o.num).padStart(7, "0")}`,
@@ -170,7 +177,8 @@ export function buildDemo(anchorIn: Date): DemoData {
         id: `gid://shopify/Fulfillment/${sn}${o.num}${i}`,
         status: "SUCCESS",
         createdAt: f.at.toISOString(),
-        trackingInfo: [{ company: f.company, number: f.awb }],
+        ...(f.displayStatus ? { displayStatus: f.displayStatus, inTransitAt: f.inTransitAt?.toISOString() ?? null, deliveredAt: f.deliveredAt?.toISOString() ?? null, estimatedDeliveryAt: null } : {}),
+        trackingInfo: [f.awb, ...(f.moreAwbs ?? [])].map((number) => ({ company: f.company, number })),
         fulfillmentLineItems: { nodes: f.lines.map((l) => ({ quantity: l.qty, lineItem: { id: lineId(l.idx) } })) },
       })),
     };
@@ -335,6 +343,47 @@ export function buildDemo(anchorIn: Date): DemoData {
   preorderEtas.push({ storeId: "ksa", orderNumber: "#1010", sku: "BRZ0190", original: addDays(today, 14), current: addDays(today, 14), reason: "Promised at sale" });
   order({ store: "ksa", num: 1011, created: atDate(workingDayBack(1), "10:00"), country: "SA", city: "Riyadh", cod: true, codApproved: true, lines: [{ sku: "STR-0001", qty: 1, price: "599.00" }] });
   order({ store: "ksa", num: 1012, created: at(-1, "09:00"), country: "SA", city: "Riyadh", test: true, lines: [{ sku: "STR-0001", qty: 1, price: "1.00" }] });
+
+  // KSA AWB check (docs/PIVOT.md): GeoHaul's Shopify app made these fulfilments and AWBs; nobody
+  // has said yet which SKUs went in which AWB (no packing manifest), so each AWB waits on
+  // /awb-check, prefilled from its fulfilment. Progress comes from Shopify's displayStatus.
+  // #1020 one SKU, one AWB (label printed).
+  order({ store: "ksa", num: 1020, created: at(-2, "10:00"), country: "SA", city: "Riyadh", lines: [{ sku: "STR-0001", qty: 1, price: "599.00" }], fulfillments: [{ awb: "GH7101", company: "GeoHaul", at: at(-1, "11:00"), lines: [{ idx: 0, qty: 1 }], displayStatus: "LABEL_PRINTED" }] });
+  // #1021 formula maker + accessories in one AWB, in transit.
+  order({
+    store: "ksa",
+    num: 1021,
+    created: at(-4, "15:00"),
+    country: "SA",
+    city: "Riyadh",
+    lines: [
+      { sku: "FPA-0001", qty: 1, price: "999.00" },
+      { sku: "STR-0001", qty: 1, price: "599.00" },
+      { sku: "TAB-0001", qty: 2, price: "79.00" },
+    ],
+    fulfillments: [{ awb: "GH7102", company: "GeoHaul", at: at(-3, "10:30"), lines: [{ idx: 0, qty: 1 }, { idx: 1, qty: 1 }, { idx: 2, qty: 2 }], displayStatus: "IN_TRANSIT", inTransitAt: at(-2, "09:00") }],
+  });
+  // #1022 one order, two fulfilments, two AWBs: the first delivered, the second just made.
+  order({
+    store: "ksa",
+    num: 1022,
+    created: at(-6, "12:00"),
+    country: "SA",
+    city: "Jeddah",
+    lines: [
+      { sku: "STR-0001", qty: 1, price: "599.00" },
+      { sku: "FDM-0001", qty: 2, price: "549.00" },
+    ],
+    fulfillments: [
+      { awb: "GH7103", company: "GeoHaul", at: at(-5, "10:00"), lines: [{ idx: 0, qty: 1 }, { idx: 1, qty: 1 }], displayStatus: "DELIVERED", inTransitAt: at(-4, "09:00"), deliveredAt: at(-3, "14:00") },
+      { awb: "GH7104", company: "GeoHaul", at: at(-1, "10:00"), lines: [{ idx: 1, qty: 1 }], displayStatus: "CONFIRMED" },
+    ],
+  });
+  // #1023 bundle (White washer + tablets): the line SKU is the bundle, the AWB holds its components.
+  // Tracking company "Other": tracked on the store's default carrier (GeoHaul).
+  order({ store: "ksa", num: 1023, created: at(-3, "09:30"), country: "SA", city: "Dammam", lines: [{ sku: "BND-BWP-TAB-W", qty: 1, price: "1249.00" }], fulfillments: [{ awb: "GH7105", company: "Other", at: at(-2, "10:15"), lines: [{ idx: 0, qty: 1 }], displayStatus: "CONFIRMED" }] });
+  // #1024 one fulfilment, two boxes (two AWBs): the split per AWB is unknown until checked.
+  order({ store: "ksa", num: 1024, created: at(-1, "16:00"), country: "SA", city: "Riyadh", lines: [{ sku: "STR-0001", qty: 2, price: "599.00" }], fulfillments: [{ awb: "GH7106", moreAwbs: ["GH7107"], company: "GeoHaul", at: at(0, "10:30"), lines: [{ idx: 0, qty: 2 }], displayStatus: "LABEL_PRINTED" }] });
 
   // ------------------------------------------------------------------ Washer ledger cohort (26 rows)
   const ledgerRows: string[] = ["store,order_number,sku,qty_owed,status,awb,notes"];

@@ -17,6 +17,8 @@ import { listTrackingUpdates } from "@/services/tracking";
 import { KANBAN_META } from "@/domain/kanban";
 import { stageHelpFor, stageLabelFor, stuckReasonFor } from "@/components/board/stage-style";
 import { opsWindowText, tooOldMessage } from "@/domain/window";
+import { awbsInCheckQueue } from "@/services/awb-contents";
+import { awbContentsView } from "@/components/orders/awb-contents-line";
 
 export const metadata = { title: "Order" };
 /** "Send to ALEX" and "Update AWB" (one Shopify read + write, 50 s deadline) run as server actions on this route. */
@@ -99,6 +101,11 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
   };
   const board = summary?.board ?? null;
   const masters = d.parcels.filter((p) => !p.pieceId);
+  // What each AWB holds (active allocations on the parcel or its pieces), SKU × qty, and who said so.
+  // The KSA AWB check link only for AWBs that list shows, and only for users who may confirm.
+  const inCheckQueue = can(user.role, "awb.contents") ? await awbsInCheckQueue(db, actor, masters.map((p) => p.id), { now }) : new Set<string>();
+  const skuOfObligation = new Map(d.obligations.map(({ ob }) => [ob.id, ob.componentSku]));
+  const byOfEvidence = new Map(d.evidence.map((x) => [x.e.id, x.by]));
 
   return (
     <OpenClawProvider canSend={canSend} filters={{ store: "all" }}>
@@ -214,6 +221,43 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
                         </>
                       )}
                     </div>
+                    {(() => {
+                      const c = awbContentsView({ parcel: p, pieceIds: pieces.map((x) => x.id), allocations: d.allocations, skuOfObligation, byOfEvidence, inCheckQueue });
+                      if (c.kind === "none") return null;
+                      if (c.kind === "missing")
+                        return (
+                          <p className="mt-2 text-xs text-muted">
+                            Contents not recorded yet.
+                            {c.checkLink && (
+                              <>
+                                {" "}
+                                <Link href="/awb-check" className={link}>
+                                  Check them in KSA AWB check
+                                </Link>
+                              </>
+                            )}
+                          </p>
+                        );
+                      return (
+                        <div className="mt-2 text-xs">
+                          <span className="text-muted">In this AWB: </span>
+                          <span className="text-ink">
+                            {c.lines.map(([sku, n], i) => (
+                              <span key={sku}>
+                                {i > 0 && ", "}
+                                <span className="font-mono font-semibold">{sku}</span> <span className="tabular">× {n}</span>
+                              </span>
+                            ))}
+                          </span>
+                          {c.confirmedAt && (
+                            <span className="text-muted">
+                              {" "}
+                              · confirmed{c.confirmedBy ? ` by ${c.confirmedBy}` : ""} on <Time d={c.confirmedAt} />
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                     <details className="mt-2">
                       <summary className={SUMMARY_LINK}>Scans ({evs.length})</summary>
                       {evs.length === 0 ? (

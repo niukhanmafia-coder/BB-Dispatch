@@ -49,7 +49,7 @@ carrier, ALEX or the team records something. Mapping from the existing derivatio
 | preorder_hold | a pre-order obligation (Shopify pre-order line **or** an active pre-order SKU) |
 | ready | ready to process (today's stage `new`) and not with ALEX |
 | sent_to_alex | with ALEX (open request item) and no AWB yet |
-| awb_created | AWB exists, not picked up |
+| awb_created | AWB exists, not picked up (also a split shipment whose delivered parcel leaves only booked ones; time from those AWBs) |
 | picked_up | handed over / first carrier scan, not yet in transit |
 | in_transit | in transit or out for delivery |
 | delivered | delivered |
@@ -140,12 +140,22 @@ held (Shopify pre-order lines included), with Add / Edit ETA / Release.
 
 Queue: KSA master parcels matched to an order, in the window, not reference-only, with no
 active allocation (their AWB contents are unconfirmed). Prefilled from the Shopify fulfilment
-that carries the AWB (`line_items` → order lines → component SKUs). The coordinator confirms
+that carries the AWB (`line_items` → order lines → component SKUs); a fulfilment with several
+AWBs is split evenly between them (remainder to the AWBs listed first). The coordinator confirms
 SKU × qty per AWB → allocations (source `logistics_confirmation`) + accepted packing evidence
-(qty ≤ still owed). Sync fix: when a fulfilment's tracking company names no known carrier,
+(qty ≤ still owed). One AWB may not take everything the order still needs while another AWB
+of the order is unchecked (that AWB would drop out of the queue with nothing recorded) unless
+the coordinator ticks "Nothing went in <other AWB>" (`othersEmpty`, audited). Sync fix: when a fulfilment's tracking company names no known carrier,
 the parcel uses the store's default carrier (KSA: GeoHaul). KSA delivery progress comes from
 Shopify fulfilment status (GeoHaul has no API here): in transit / out for delivery /
-delivered move GeoHaul parcels.
+delivered move GeoHaul parcels. The queue is oldest AWB first (Shopify's fulfilment time).
+The order page shows each AWB's recorded contents (SKU × qty, who confirmed them); label copies
+get no contents line, and the "Check them in KSA AWB check" link only shows for AWBs the
+queue lists (`awbsInCheckQueue`) to users with `awb.contents`.
+Demo: KSA #1020–#1024 give 7 AWBs to check (one SKU; formula maker + accessories, in
+transit; one order in two fulfilments, the first delivered; a bundle whose AWB holds its
+components, tracking company "Other"; one fulfilment with two AWBs), loaded through the
+fixture Shopify source → sync → writer like live data.
 
 ## POD export
 

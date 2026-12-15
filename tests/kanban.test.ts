@@ -89,6 +89,33 @@ describe("order card column (spec table)", () => {
     expect(deriveKanbanStage(order({ stage: "on_the_way", obligations: [ob("handed_over")], parcels: [parcel("picked_up"), parcel("in_transit")] }))).toBe("in_transit");
     expect(deriveKanbanStage(order({ stage: "delivered", obligations: [ob("delivered")], parcels: [parcel("delivered")] }))).toBe("delivered");
   });
+
+  it("split shipment: first parcel delivered, second only booked → AWB created, timed from the open AWB", () => {
+    const split = order({
+      stage: "on_the_way",
+      late: true, // the order's delivery lateness, not a missed pickup
+      obligations: [ob("delivered"), ob("ready")],
+      orderedAt: ago(150),
+      firstAwbAt: ago(120),
+      firstPickupAt: ago(100),
+      lastDeliveredAt: ago(70),
+      parcels: [parcel("delivered", { handoverAt: ago(100), deliveredAt: ago(70), bookedAt: ago(120) }), parcel("booked", { bookedAt: ago(20) })],
+    });
+    expect(deriveKanbanStage(split)).toBe("awb_created");
+    const p = placeOrder(split, NOW)!;
+    expect(p).toMatchObject({ stage: "awb_created", ageHours: 20, stuck: false });
+    expect(p.since).toEqual(ago(20));
+    // The open AWB waits > 48 h for pickup: stuck on its own time, not the delivered parcel's.
+    const waited = placeOrder({ ...split, parcels: [split.parcels[0], parcel("booked", { bookedAt: ago(50) })] }, NOW)!;
+    expect(waited).toMatchObject({ stage: "awb_created", ageHours: 50, stuck: true, stuckReason: "AWB created 2 days ago – not picked up" });
+    // Label created (no scan) counts as booked too; once the second parcel is picked up it is picked up, timed from its pickup.
+    expect(deriveKanbanStage({ ...split, parcels: [split.parcels[0], parcel("label_created")] })).toBe("awb_created");
+    const picked = placeOrder({ ...split, parcels: [split.parcels[0], parcel("picked_up", { handoverAt: ago(10) })] }, NOW)!;
+    expect(picked).toMatchObject({ stage: "picked_up", ageHours: 10, stuck: false });
+    expect(placeOrder({ ...split, parcels: [split.parcels[0], parcel("in_transit", { handoverAt: ago(10) })] }, NOW)).toMatchObject({ stage: "in_transit", ageHours: 10 });
+    // Without a delivered parcel the old rule stands: handover proof only → picked up.
+    expect(deriveKanbanStage(order({ stage: "on_the_way", obligations: [ob("handed_over")], parcels: [parcel("booked")] }))).toBe("picked_up");
+  });
 });
 
 describe("stuck rules and thresholds", () => {

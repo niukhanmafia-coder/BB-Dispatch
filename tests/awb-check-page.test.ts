@@ -28,7 +28,7 @@ import { rawOrder } from "@/adapters/shopify/schema";
 import { loadRoutingContext, upsertOrder } from "@/sync/writer";
 import { reconcile } from "@/reconcile/engine";
 import { listUnconfirmedAwbs } from "@/services/awb-contents";
-import { checkRows, fulfilmentStatusText, fulfilmentStatusTone, initialRows, pickableSkus, unitsOf, type AwbOwed } from "@/components/awb-check/awb-rules";
+import { checkRows, fulfilmentStatusText, fulfilmentStatusTone, initialRows, pickableSkus, takesEverything, unitsOf, type AwbOwed } from "@/components/awb-check/awb-rules";
 import { AwbCheckList } from "@/components/awb-check/awb-check-list";
 import { confirmAwbContentsAction } from "@/app/actions/awb-contents";
 import AwbCheckPage from "@/app/(app)/awb-check/page";
@@ -158,6 +158,13 @@ describe("AWB check form rules (pure)", () => {
     expect(checkRows([{ key: "a", sku: "", qty: "" }], OWED).errors).toEqual(["Add at least one SKU and quantity."]);
   });
 
+  it("takesEverything: every open unit of every SKU (used to warn about the order's other AWBs)", () => {
+    expect(takesEverything([{ sku: "fdm-0001", qty: 2 }, { sku: "BRZ0103", qty: 3 }], OWED)).toBe(true);
+    expect(takesEverything([{ sku: "FDM-0001", qty: 2 }, { sku: "BRZ0103", qty: 2 }], OWED)).toBe(false);
+    expect(takesEverything([{ sku: "FDM-0001", qty: 2 }], OWED)).toBe(false);
+    expect(takesEverything([], OWED)).toBe(false);
+  });
+
   it("says Shopify's status in plain words", () => {
     expect(fulfilmentStatusText("IN_TRANSIT")).toBe("In transit");
     expect(fulfilmentStatusText("OUT_FOR_DELIVERY")).toBe("Out for delivery");
@@ -223,6 +230,7 @@ describe("/awb-check page", () => {
             prefill: [{ sku: "FDM-0001", qty: 2 }],
             prefillShared: true,
             owed: [{ sku: "FDM-0001", title: "Formula <i>maker</i>", stillOwed: 2, open: 2 }],
+            otherAwbs: ["GH2"],
           },
         ],
       }),

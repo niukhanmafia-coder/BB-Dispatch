@@ -268,6 +268,13 @@ describe("KSA AWB check", () => {
       ],
     );
     expect(r).toEqual({ prefill: [{ sku: "X-1", qty: 2 }, { sku: "Y-1", qty: 4 }], shared: false });
+    // A fulfilment with three AWBs: 5 units → 2, 2, 1; 1 unit → only the first AWB.
+    const three = [{ trackingNumbers: ["GH1", "gh2", "GH3"], lineItems: [{ shopifyLineId: "L1", quantity: 5 }, { shopifyLineId: "L2", quantity: 1 }] }];
+    const lines = [{ id: "a", shopifyLineId: "L1" }, { id: "b", shopifyLineId: "L2" }];
+    const obs = [{ lineId: "a", componentSku: "X-1", qtyPerUnit: 1 }, { lineId: "b", componentSku: "Z-1", qtyPerUnit: 1 }];
+    expect(prefillFromFulfillments("GH1", three, lines, obs)).toEqual({ prefill: [{ sku: "X-1", qty: 2 }, { sku: "Z-1", qty: 1 }], shared: true });
+    expect(prefillFromFulfillments("GH2", three, lines, obs)).toEqual({ prefill: [{ sku: "X-1", qty: 2 }], shared: true });
+    expect(prefillFromFulfillments("GH3", three, lines, obs)).toEqual({ prefill: [{ sku: "X-1", qty: 1 }], shared: true });
   });
 
   it("lists matched KSA AWBs without contents, with a prefill and what is still owed", async () => {
@@ -278,11 +285,15 @@ describe("KSA AWB check", () => {
     expect(mine.map((r) => r.awb).sort()).toEqual(["GH91910A", "GH91910B"]);
     const a = mine.find((r) => r.awb === "GH91910A")!;
     expect(a.prefillShared).toBe(true);
+    // One fulfilment, two AWBs: each gets an even share (the odd unit goes to the AWB listed first).
     expect(a.prefill).toEqual([
       { sku: "BRZ0103", qty: 1 },
-      { sku: "FDM-0001", qty: 2 },
+      { sku: "FDM-0001", qty: 1 },
       { sku: "TAB-0001", qty: 1 },
     ]);
+    const b = mine.find((r) => r.awb === "GH91910B")!;
+    expect(b).toMatchObject({ prefillShared: true, prefill: [{ sku: "FDM-0001", qty: 1 }], otherAwbs: ["GH91910A"] });
+    expect(a.otherAwbs).toEqual(["GH91910B"]);
     expect(a.owed.map((o) => [o.sku, o.stillOwed, o.open])).toEqual([
       ["BRZ0103", 1, 1],
       ["FDM-0001", 2, 2],
@@ -431,8 +442,14 @@ describe("POD export", () => {
     const rows = await podRows(db, { from: opsWindowStartDate(new Date()), to: today(), storeId: "ksa" });
     expect(rows.filter((r) => r.orderId === "1912").map((r) => [r.awb, r.sku, r.quantity, r.splitUnconfirmed])).toEqual([["GH91912A / GH91912B", "STR-0001", 2, true]]);
 
-    // Both units confirmed in AWB A: B has nothing left (off the queue, no POD row).
-    await confirmAwbContents(db, priya, (await parcelOf("GH91912A")).id, [{ sku: "STR-0001", qty: 2 }]);
+    // Both units in AWB A would leave B with nothing: refused unless the coordinator says B is empty.
+    const a = (await parcelOf("GH91912A")).id;
+    await expect(confirmAwbContents(db, priya, a, [{ sku: "STR-0001", qty: 2 }])).rejects.toThrow(/Nothing would be left for AWB GH91912B of order #1912/);
+    expect((await listUnconfirmedAwbs(db, priya)).rows.filter((r) => r.orderNumber === "#1912").map((r) => r.awb)).toEqual(["GH91912A", "GH91912B"]);
+    await confirmAwbContents(db, priya, a, [{ sku: "STR-0001", qty: 2 }], { othersEmpty: true });
+    const [log] = await db.select().from(s.auditLog).where(and(eq(s.auditLog.action, "awb_contents_confirm"), eq(s.auditLog.entityId, a)));
+    expect(log.newValue).toMatchObject({ awb: "GH91912A", othersEmpty: ["GH91912B"] });
+    // B has nothing left (off the queue, no POD row).
     expect((await listUnconfirmedAwbs(db, priya)).rows.some((r) => r.awb === "GH91912B")).toBe(false);
     const after = await podRows(db, { from: opsWindowStartDate(new Date()), to: today(), storeId: "ksa" });
     expect(after.filter((r) => r.orderId === "1912").map((r) => [r.awb, r.quantity, r.source])).toEqual([["GH91912A", 2, "confirmed"]]);

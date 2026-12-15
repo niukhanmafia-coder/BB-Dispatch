@@ -459,7 +459,7 @@ export async function deriveOrdersCapped(db: DB, storeIds: string[], where: SQL 
         firstPickupAt,
         lastDeliveredAt,
         obligations: oObs.map((x) => ({ status: x.status, blockedReasons: x.blockedReasons, firstEligibleAt: x.firstEligibleAt })),
-        parcels: stageParcels.map((p) => ({ physicalState: p.physicalState, handoverAt: p.handoverAt, deliveredAt: p.deliveredAt, exceptionOpen: p.exceptionOpen })),
+        parcels: stageParcels.map((p) => ({ physicalState: p.physicalState, handoverAt: p.handoverAt, deliveredAt: p.deliveredAt, exceptionOpen: p.exceptionOpen, bookedAt: p.bookedAt ?? p.createdAt })),
       },
       skuQty: [...skuQty].filter(([, q]) => q > 0).map(([sku, qty]) => ({ sku, qty })),
     });

@@ -14,7 +14,7 @@ import { useId, useRef, useState, useTransition } from "react";
 import { Check, ChevronDown, Plus, X } from "lucide-react";
 import { confirmAwbContentsAction } from "@/app/actions/awb-contents";
 import { Badge, btn, cx, input, label } from "@/components/ui";
-import { AWB_FORM_MAX_LINES, AWB_FORM_MAX_QTY, checkRows, fulfilmentStatusText, fulfilmentStatusTone, initialRows, pickableSkus, unitsOf, type AwbOwed, type ContentsRow } from "./awb-rules";
+import { AWB_FORM_MAX_LINES, AWB_FORM_MAX_QTY, checkRows, fulfilmentStatusText, fulfilmentStatusTone, initialRows, pickableSkus, takesEverything, unitsOf, type AwbOwed, type ContentsRow } from "./awb-rules";
 
 export interface AwbCheckRowView {
   parcelId: string;
@@ -29,6 +29,8 @@ export interface AwbCheckRowView {
   prefill: { sku: string; qty: number }[];
   prefillShared: boolean;
   owed: AwbOwed[];
+  /** The order's other AWBs still waiting for a check. */
+  otherAwbs: string[];
 }
 
 interface Done {
@@ -123,6 +125,9 @@ function AwbRow({ row, open, onToggle, onConfirmed }: { row: AwbCheckRowView; op
   );
 }
 
+/** A field the check flagged (aria-invalid): red border, so the line with the problem is easy to find. */
+const INVALID = "aria-[invalid=true]:border-red-500 aria-[invalid=true]:ring-2 aria-[invalid=true]:ring-red-500/15";
+
 let rowSeq = 0;
 const newKey = () => `n${++rowSeq}`;
 
@@ -132,9 +137,14 @@ function ContentsForm({ row, onConfirmed }: { row: AwbCheckRowView; onConfirmed:
   const [errors, setErrors] = useState<string[]>([]);
   const [badRows, setBadRows] = useState<string[]>([]);
   const [serverMsg, setServerMsg] = useState<string | null>(null);
+  const [othersEmpty, setOthersEmpty] = useState(false);
   const [pending, start] = useTransition();
   const pickable = pickableSkus(row.owed);
   const check = checkRows(rows, row.owed);
+  const others = row.otherAwbs.join(", ");
+  // Everything still open in this AWB while the order has other unchecked AWBs: they would be
+  // left with nothing, so the coordinator must say that nothing went in them.
+  const leavesOthersEmpty = row.otherAwbs.length > 0 && takesEverything(check.lines, row.owed);
 
   const update = (key: string, patch: Partial<ContentsRow>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
 
@@ -144,9 +154,15 @@ function ContentsForm({ row, onConfirmed }: { row: AwbCheckRowView; onConfirmed:
     setErrors(c.errors);
     setBadRows(c.badRows);
     setServerMsg(null);
+    const emptyOthers = row.otherAwbs.length > 0 && takesEverything(c.lines, row.owed);
+    if (!c.errors.length && emptyOthers && !othersEmpty) {
+      setErrors([`Nothing would be left for AWB ${others}. Keep only what is in ${row.awb}, or tick the box if nothing went in ${others}.`]);
+      return;
+    }
     if (c.errors.length) return;
     const fd = new FormData();
     fd.set("parcelId", row.parcelId);
+    if (emptyOthers && othersEmpty) fd.set("othersEmpty", "1");
     for (const l of c.lines) {
       fd.append("sku", l.sku);
       fd.append("qty", String(l.qty));
@@ -172,7 +188,8 @@ function ContentsForm({ row, onConfirmed }: { row: AwbCheckRowView; onConfirmed:
         )}
         {row.prefillShared && (
           <p className="rounded-lg border border-[#f1d58c] bg-[#fdf3dc] px-3 py-2 text-[#6b4100]">
-            This Shopify fulfilment has more than one AWB. The rows show the whole fulfilment: keep only what is in <span className="font-mono">{row.awb}</span>.
+            This Shopify fulfilment has more than one AWB. The rows split it evenly between them: check them against the parcel and keep only what is in{" "}
+            <span className="font-mono">{row.awb}</span>.
           </p>
         )}
       </div>
@@ -183,7 +200,7 @@ function ContentsForm({ row, onConfirmed }: { row: AwbCheckRowView; onConfirmed:
           <thead>
             <tr className="text-left text-xs text-muted">
               <th scope="col" className="px-3 py-2 font-medium">SKU</th>
-              <th scope="col" className="px-3 py-2 font-medium">Item</th>
+              <th scope="col" className="hidden px-3 py-2 font-medium sm:table-cell">Item</th>
               <th scope="col" className="px-3 py-2 text-right font-medium">Still owed</th>
               <th scope="col" className="px-3 py-2 text-right font-medium">Can go in this AWB</th>
             </tr>
@@ -191,8 +208,12 @@ function ContentsForm({ row, onConfirmed }: { row: AwbCheckRowView; onConfirmed:
           <tbody>
             {row.owed.map((o) => (
               <tr key={o.sku} className="border-t border-line-2">
-                <td className="px-3 py-1.5 font-mono">{o.sku}</td>
-                <td className="px-3 py-1.5 text-ink-3">{o.title}</td>
+                <td className="px-3 py-1.5">
+                  <span className="whitespace-nowrap font-mono">{o.sku}</span>
+                  {/* Small screens: the item name under the SKU instead of its own column. */}
+                  <span className="block text-xs text-ink-3 sm:hidden">{o.title}</span>
+                </td>
+                <td className="hidden px-3 py-1.5 text-ink-3 sm:table-cell">{o.title}</td>
                 <td className="tabular px-3 py-1.5 text-right">{o.stillOwed}</td>
                 <td className="tabular px-3 py-1.5 text-right">{o.open}</td>
               </tr>
@@ -213,7 +234,7 @@ function ContentsForm({ row, onConfirmed }: { row: AwbCheckRowView; onConfirmed:
                   <label htmlFor={`${base}-sku-${r.key}`} className={label}>
                     SKU, line {i + 1}
                   </label>
-                  <select id={`${base}-sku-${r.key}`} className={cx(input, "mt-1 font-mono")} value={r.sku} aria-invalid={invalid || undefined} onChange={(e) => update(r.key, { sku: e.target.value })}>
+                  <select id={`${base}-sku-${r.key}`} className={cx(input, INVALID, "mt-1 font-mono")} value={r.sku} aria-invalid={invalid || undefined} onChange={(e) => update(r.key, { sku: e.target.value })}>
                     <option value="">Pick a SKU</option>
                     {pickable.map((p) => (
                       <option key={p.sku} value={p.sku}>
@@ -229,7 +250,7 @@ function ContentsForm({ row, onConfirmed }: { row: AwbCheckRowView; onConfirmed:
                   </label>
                   <input
                     id={`${base}-qty-${r.key}`}
-                    className={cx(input, "tabular mt-1")}
+                    className={cx(input, INVALID, "tabular mt-1")}
                     type="number"
                     inputMode="numeric"
                     min={0}
@@ -241,7 +262,7 @@ function ContentsForm({ row, onConfirmed }: { row: AwbCheckRowView; onConfirmed:
                     onChange={(e) => update(r.key, { qty: e.target.value })}
                   />
                 </div>
-                <p id={`${base}-max-${r.key}`} className="tabular w-full text-xs text-muted sm:w-auto sm:pb-2.5">
+                <p id={`${base}-max-${r.key}`} className="tabular pb-2.5 text-xs text-muted">
                   {o ? `Up to ${o.open}` : ""}
                 </p>
                 <button type="button" className={cx(btn.icon, "mb-0.5")} aria-label={`Remove line ${i + 1}`} disabled={rows.length === 1} onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}>
@@ -256,6 +277,21 @@ function ContentsForm({ row, onConfirmed }: { row: AwbCheckRowView; onConfirmed:
           Add a line
         </button>
       </fieldset>
+
+      {leavesOthersEmpty && (
+        <div className="mt-3 rounded-lg border border-[#f1d58c] bg-[#fdf3dc] px-3 py-2 text-sm text-[#6b4100]">
+          <p>
+            This takes everything order {row.orderNumber} still needs. AWB <span className="font-mono">{others}</span> of the same order is not checked yet and would leave this
+            list with nothing recorded.
+          </p>
+          <label className="mt-2 flex items-start gap-2">
+            <input type="checkbox" className="mt-0.5" checked={othersEmpty} onChange={(e) => setOthersEmpty(e.target.checked)} />
+            <span>
+              Nothing went in <span className="font-mono">{others}</span> (an empty or spare label).
+            </span>
+          </label>
+        </div>
+      )}
 
       {errors.length > 0 && (
         <ul role="alert" className="mt-3 list-disc space-y-0.5 pl-5 text-sm text-red-800">

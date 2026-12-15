@@ -9,11 +9,14 @@
  * allocation on the parcel or its pieces (its contents are unconfirmed), whose order still owes
  * something not already in another AWB. Each comes with a
  * prefill from the Shopify fulfilment(s) that carry the AWB (line items → order lines →
- * component SKUs) and the quantities still owed.
+ * component SKUs; a fulfilment with several AWBs is split evenly between them) and the
+ * quantities still owed.
  *
  * Confirming writes, per item: accepted packing evidence and an allocation with source
  * 'logistics_confirmation' (the same facts recordPacking() writes), qty ≤ still owed and not
- * already in another AWB; then reconcile. Repeating the same confirmation is a no-op.
+ * already in another AWB; then reconcile. Repeating the same confirmation is a no-op. One AWB may
+ * not take everything the order still needs while another AWB of the order is unchecked (that AWB
+ * would leave the queue with nothing recorded) unless the coordinator says nothing went in it.
  *
  * Reads: queue.view. Confirm: awb.contents (Admin, Operations Specialist, Logistics).
  * No personal data is read or written: SKUs, quantities, AWBs and order numbers only.
@@ -61,9 +64,11 @@ export interface UnconfirmedAwb {
   shopifyStatus: string | null;
   /** SKU × qty from the Shopify fulfilment(s) that carry this AWB, capped at what is open. */
   prefill: AwbContentsLine[];
-  /** True when a fulfilment carries several AWBs: the prefill is the whole fulfilment, check the split. */
+  /** True when a fulfilment carries several AWBs: the prefill is an even split of it, check it. */
   prefillShared: boolean;
   owed: AwbOwedLine[];
+  /** The order's other AWBs still waiting for a contents check (sorted). */
+  otherAwbs: string[];
 }
 
 export interface UnconfirmedAwbList {
@@ -138,6 +143,11 @@ function owedLines(obs: ObRow[]): AwbOwedLine[] {
 /**
  * SKU × qty from the Shopify fulfilment line items of the fulfilments whose tracking numbers
  * include `awb` (line → order line → component SKUs × qty per unit). Pure.
+ *
+ * Shopify does not say how a fulfilment with several AWBs was split, so each of its AWBs gets an
+ * even share of every SKU (the remainder goes to the AWBs listed first). Prefilling the whole
+ * fulfilment on each would let the first confirmation take everything and drop the other AWBs
+ * from the queue with nothing recorded.
  */
 export function prefillFromFulfillments(
   awb: string,
@@ -151,31 +161,38 @@ export function prefillFromFulfillments(
   let shared = false;
   for (const f of fulfillments) {
     const nums = [...new Set(f.trackingNumbers.map((n) => n.trim().toUpperCase()).filter(Boolean))];
-    if (!nums.includes(target)) continue;
+    const idx = nums.indexOf(target);
+    if (idx < 0) continue;
     if (nums.length > 1) shared = true;
+    const whole = new Map<string, AwbContentsLine>();
     for (const li of f.lineItems) {
       const lineId = lineByShopify.get(li.shopifyLineId);
       if (!lineId || !(li.quantity > 0)) continue;
       for (const o of obs.filter((x) => x.lineId === lineId)) {
         const k = o.componentSku.toUpperCase();
-        const cur = out.get(k) ?? { sku: o.componentSku, qty: 0 };
+        const cur = whole.get(k) ?? { sku: o.componentSku, qty: 0 };
         cur.qty += li.quantity * o.qtyPerUnit;
-        out.set(k, cur);
+        whole.set(k, cur);
       }
+    }
+    for (const [k, l] of whole) {
+      const share = Math.floor(l.qty / nums.length) + (idx < l.qty % nums.length ? 1 : 0);
+      if (share <= 0) continue;
+      const cur = out.get(k) ?? { sku: l.sku, qty: 0 };
+      cur.qty += share;
+      out.set(k, cur);
     }
   }
   return { prefill: [...out.values()].sort((a, b) => a.sku.localeCompare(b.sku)), shared };
 }
 
-export async function listUnconfirmedAwbs(db: DB | Executor, actor: Actor, opts: { store?: StoreFilter; now?: Date; limit?: number } = {}): Promise<UnconfirmedAwbList> {
-  requireCan(actor, "queue.view");
-  const now = opts.now ?? new Date();
-  const limit = Math.max(1, Math.min(500, opts.limit ?? 200));
-  const storeIds = await awbCheckStores(db, actor, opts.store);
-  const canConfirm = can(actor.role, "awb.contents");
-  if (!storeIds.length) return { rows: [], total: 0, storeIds, canConfirm };
-
-  const where = and(
+/**
+ * The queue's conditions (use with parcels inner-joined to orders): a master parcel of one of
+ * `storeIds`, matched, not a label copy, of a live non-test order inside the window, with no
+ * contents recorded, whose order still has something open.
+ */
+function queueWhere(storeIds: string[], now: Date) {
+  return and(
     inArray(s.parcels.storeId, storeIds),
     eq(s.parcels.pieceId, ""),
     eq(s.parcels.matchStatus, "matched"),
@@ -186,6 +203,34 @@ export async function listUnconfirmedAwbs(db: DB | Executor, actor: Actor, opts:
     noActiveAllocation,
     somethingOpen,
   );
+}
+
+/**
+ * Which of `parcelIds` are waiting in the KSA AWB check queue for `actor` right now (same rules as
+ * the list). For links such as the order page's "Check them in KSA AWB check": only an AWB the
+ * list actually shows gets one.
+ */
+export async function awbsInCheckQueue(db: DB | Executor, actor: Actor, parcelIds: string[], opts: { now?: Date } = {}): Promise<Set<string>> {
+  if (!parcelIds.length || !can(actor.role, "queue.view")) return new Set();
+  const storeIds = await awbCheckStores(db, actor, "all");
+  if (!storeIds.length) return new Set();
+  const rows = await db
+    .select({ id: s.parcels.id })
+    .from(s.parcels)
+    .innerJoin(s.orders, eq(s.orders.id, s.parcels.orderId))
+    .where(and(inArray(s.parcels.id, parcelIds), queueWhere(storeIds, opts.now ?? new Date())));
+  return new Set(rows.map((r) => r.id));
+}
+
+export async function listUnconfirmedAwbs(db: DB | Executor, actor: Actor, opts: { store?: StoreFilter; now?: Date; limit?: number } = {}): Promise<UnconfirmedAwbList> {
+  requireCan(actor, "queue.view");
+  const now = opts.now ?? new Date();
+  const limit = Math.max(1, Math.min(500, opts.limit ?? 200));
+  const storeIds = await awbCheckStores(db, actor, opts.store);
+  const canConfirm = can(actor.role, "awb.contents");
+  if (!storeIds.length) return { rows: [], total: 0, storeIds, canConfirm };
+
+  const where = queueWhere(storeIds, now);
   const [{ n }] = await db
     .select({ n: sql<number>`count(*)::int` })
     .from(s.parcels)
@@ -208,12 +253,13 @@ export async function listUnconfirmedAwbs(db: DB | Executor, actor: Actor, opts:
     .from(s.parcels)
     .innerJoin(s.orders, eq(s.orders.id, s.parcels.orderId))
     .where(where)
-    .orderBy(asc(s.parcels.createdAt), asc(s.parcels.awb))
+    // Oldest AWB first: when it was made (Shopify's fulfilment time), else when the app learned it.
+    .orderBy(sql`coalesce(${s.parcels.bookedAt}, ${s.parcels.createdAt})`, asc(s.parcels.awb))
     .limit(limit);
   if (!parcels.length) return { rows: [], total: n, storeIds, canConfirm };
 
   const orderIds = [...new Set(parcels.map((p) => p.orderId))];
-  const [fuls, lines, obs] = await Promise.all([
+  const [fuls, lines, obs, queued] = await Promise.all([
     db
       .select({ orderId: s.shopifyFulfillments.orderId, trackingNumbers: s.shopifyFulfillments.trackingNumbers, lineItems: s.shopifyFulfillments.lineItems, displayStatus: s.shopifyFulfillments.displayStatus })
       .from(s.shopifyFulfillments)
@@ -234,6 +280,12 @@ export async function listUnconfirmedAwbs(db: DB | Executor, actor: Actor, opts:
       })
       .from(s.obligations)
       .where(inArray(s.obligations.orderId, orderIds)),
+    // Every queued AWB of these orders (also past `limit`), for "the order's other AWBs".
+    db
+      .select({ orderId: s.parcels.orderId, awb: s.parcels.awb })
+      .from(s.parcels)
+      .innerJoin(s.orders, eq(s.orders.id, s.parcels.orderId))
+      .where(and(inArray(s.parcels.orderId, orderIds), where)),
   ]);
 
   const rows: UnconfirmedAwb[] = parcels.map((p) => {
@@ -249,7 +301,8 @@ export async function listUnconfirmedAwbs(db: DB | Executor, actor: Actor, opts:
     const openBy = new Map(owed.map((o) => [o.sku.toUpperCase(), o.open]));
     const capped = prefill.map((l) => ({ sku: l.sku, qty: Math.min(l.qty, openBy.get(l.sku.toUpperCase()) ?? 0) })).filter((l) => l.qty > 0);
     const carrying = oFuls.find((f) => f.trackingNumbers.some((t) => t.trim().toUpperCase() === p.awb));
-    return { ...p, shopifyStatus: carrying?.displayStatus ?? null, prefill: capped, prefillShared: shared, owed };
+    const otherAwbs = [...new Set(queued.filter((q) => q.orderId === p.orderId && q.awb !== p.awb).map((q) => q.awb))].sort();
+    return { ...p, shopifyStatus: carrying?.displayStatus ?? null, prefill: capped, prefillShared: shared, owed, otherAwbs };
   });
   return { rows, total: n, storeIds, canConfirm };
 }
@@ -287,13 +340,17 @@ export interface ConfirmAwbContentsResult {
 /**
  * Record what went in one AWB. Each SKU's quantity is spread over the order's items of that SKU
  * (oldest first), each up to what it still owes and is not already in another AWB.
+ *
+ * When this AWB would take everything the order still needs while another AWB of the order is
+ * not checked yet, it is refused unless `othersEmpty` says nothing went in those AWBs (an empty
+ * or spare label): otherwise they would leave the queue with nothing recorded.
  */
 export async function confirmAwbContents(
   db: DB,
   actor: Actor,
   parcelId: string,
   linesIn: AwbContentsLine[],
-  opts: { now?: Date } = {},
+  opts: { now?: Date; othersEmpty?: boolean } = {},
 ): Promise<ConfirmAwbContentsResult> {
   requireCan(actor, "awb.contents");
   const now = opts.now ?? new Date();
@@ -353,6 +410,23 @@ export async function confirmAwbContents(
       }
     }
 
+    // The order's other AWBs still waiting for a check (same rules as the queue).
+    const others = (
+      await tx
+        .select({ awb: s.parcels.awb })
+        .from(s.parcels)
+        .where(and(eq(s.parcels.orderId, o.id), eq(s.parcels.pieceId, ""), eq(s.parcels.matchStatus, "matched"), eq(s.parcels.referenceOnly, false), ne(s.parcels.id, p.id), noActiveAllocation))
+        .orderBy(asc(s.parcels.awb))
+    ).map((x) => x.awb);
+    const openTotal = obs.reduce((a, x) => a + openOf(x), 0);
+    const takesAll = plan.reduce((a, x) => a + x.qty, 0) >= openTotal;
+    if (takesAll && others.length && !opts.othersEmpty) {
+      const list = others.join(", ");
+      throw new ValidationError(
+        `Nothing would be left for AWB ${list} of order ${o.orderNumber}, which is not checked yet. Keep in ${p.awb} only what is in it, or confirm that nothing went in ${list}.`,
+      );
+    }
+
     for (const { ob, qty } of plan) {
       const [ev] = await tx
         .insert(s.evidence)
@@ -386,7 +460,7 @@ export async function confirmAwbContents(
       entityType: "parcel",
       entityId: p.id,
       storeId: o.storeId,
-      newValue: { awb: p.awb, orderId: o.id, lines },
+      newValue: { awb: p.awb, orderId: o.id, lines, ...(takesAll && others.length ? { othersEmpty: others } : {}) },
     });
     return { status: "confirmed" as const, allocations: plan.length, awb: p.awb, orderNumber: o.orderNumber };
   });

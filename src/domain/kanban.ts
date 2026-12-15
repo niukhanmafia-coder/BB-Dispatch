@@ -101,6 +101,8 @@ export interface KanbanParcel {
   handoverAt: Date | null;
   deliveredAt: Date | null;
   exceptionOpen: boolean;
+  /** When the AWB was made (else when the app learned it); optional, for time in stage of split shipments. */
+  bookedAt?: Date | null;
 }
 
 /** What an order card needs: the board row's stage data plus the facts behind it. */
@@ -124,11 +126,33 @@ export interface KanbanOrderInput {
 const MOVING: (CanonicalStatus | "booked" | "none")[] = ["in_transit", "out_for_delivery"];
 const PICKED: (CanonicalStatus | "booked" | "none")[] = ["picked_up", "in_transit", "out_for_delivery"];
 
-/** Picked up vs in transit from the parcels that left but are not delivered. */
-function pickupStage(parcels: KanbanParcel[], orderStage?: OrderStage): "picked_up" | "in_transit" {
+const isDelivered = (p: KanbanParcel) => !!p.deliveredAt || p.physicalState === "delivered";
+const isPicked = (p: KanbanParcel) => !!p.handoverAt || PICKED.includes(p.physicalState);
+/** Only an AWB so far: no carrier scan that moves it (label made, booked, or no state yet). */
+const BOOKED_ONLY: (CanonicalStatus | "booked" | "none")[] = ["booked", "label_created", "none"];
+
+/** Parcels not delivered yet (the ones the card is still waiting on). */
+const openParcels = (parcels: KanbanParcel[]) => parcels.filter((p) => !isDelivered(p));
+
+/**
+ * A split shipment whose delivered part leaves only booked parcels: the order is "on the way"
+ * because of the delivered parcel, but what is still open has not been picked up.
+ */
+function onlyBookedLeft(parcels: KanbanParcel[]): boolean {
+  const open = openParcels(parcels);
+  return parcels.some(isDelivered) && open.length > 0 && open.every((p) => !isPicked(p) && BOOKED_ONLY.includes(p.physicalState));
+}
+
+/**
+ * Picked up vs in transit from the parcels that left but are not delivered. A split shipment whose
+ * first parcel was delivered while the next one is only booked waits for pickup: AWB created.
+ */
+function pickupStage(parcels: KanbanParcel[], orderStage?: OrderStage): "awb_created" | "picked_up" | "in_transit" {
   if (orderStage === "out_for_delivery") return "in_transit";
-  const moving = parcels.filter((p) => !p.deliveredAt && (!!p.handoverAt || PICKED.includes(p.physicalState)));
-  return moving.some((p) => MOVING.includes(p.physicalState)) ? "in_transit" : "picked_up";
+  const moving = openParcels(parcels).filter(isPicked);
+  if (moving.some((p) => MOVING.includes(p.physicalState))) return "in_transit";
+  if (!moving.length && onlyBookedLeft(parcels)) return "awb_created";
+  return "picked_up";
 }
 
 /**
@@ -139,7 +163,7 @@ function pickupStage(parcels: KanbanParcel[], orderStage?: OrderStage): "picked_
  *  preorder_hold  an item held as a pre-order (Shopify pre-order line or a pre-order SKU)
  *  ready          order stage New and ALEX does not have it
  *  sent_to_alex   order stage New and ALEX has it (no AWB yet)
- *  awb_created    order stage AWB created
+ *  awb_created    order stage AWB created, or a split shipment whose delivered parcel leaves only booked ones
  *  picked_up      picked up, no in-transit scan yet
  *  in_transit     in transit or out for delivery
  *  delivered      delivered
@@ -180,9 +204,16 @@ export function orderStageSince(stage: KanbanStage, input: KanbanOrderInput): Da
     case "sent_to_alex":
       return input.alexSince ?? placed;
     case "awb_created":
+      // A split shipment past its first delivery: the time of the AWBs still waiting, not the delivered one.
+      if (input.stage !== "awb_created" && onlyBookedLeft(input.parcels)) return minDate(openParcels(input.parcels).map((p) => p.bookedAt)) ?? input.firstAwbAt ?? placed;
       return input.firstAwbAt ?? placed;
     case "picked_up":
     case "in_transit":
+      // Split shipment with a delivered parcel: the pickup of the parcels still on the way, not the delivered one's.
+      if (input.parcels.some(isDelivered)) {
+        const open = minDate(openParcels(input.parcels).filter(isPicked).map((p) => p.handoverAt));
+        if (open) return open;
+      }
       return input.firstPickupAt ?? input.firstAwbAt ?? placed;
     case "delivered":
       return input.lastDeliveredAt ?? placed;
@@ -240,8 +271,9 @@ function place(stage: KanbanStage, since: Date, now: Date, late: boolean): Kanba
 export function placeOrder(input: KanbanOrderInput, now: Date): KanbanPlacement | null {
   const stage = deriveKanbanStage(input);
   if (!stage) return null;
-  // SLA lateness only counts in the columns whose rule uses it.
-  const late = (stage === "ready" || stage === "awb_created") && input.late;
+  // SLA lateness only counts in the columns whose rule uses it, and only when it is that stage's SLA
+  // (an on-the-way order's lateness is about delivery, not about a missed pickup).
+  const late = (stage === "ready" || (stage === "awb_created" && input.stage === "awb_created")) && input.late;
   return place(stage, orderStageSince(stage, input), now, late);
 }
 
