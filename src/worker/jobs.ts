@@ -15,6 +15,7 @@ import { refreshOpenClawItems, retryFailedOpenClawNotifies } from "@/services/op
 import { purgeExpiredDocuments, purgeTaskRecipients, retryFailedTaskNotifies } from "@/services/ops-tasks";
 import { retryFailedChatNotifies } from "@/services/openclaw-chat";
 import { sweepExpiredTrackingLocks } from "@/services/tracking";
+import { pruneTicks } from "@/services/scheduler";
 
 export type JobType = "sync_all" | "reconcile" | "prune";
 
@@ -48,8 +49,8 @@ export async function schedule(db: DB, now: Date, intervalMinutes: number) {
   }
   const bucket = Math.floor(now.getTime() / (intervalMinutes * 60000));
   if (await enqueue(db, "sync_all", {}, { dedupeKey: `sync_all:${bucket}` })) created.push("sync_all");
-  // A Shopify import is part-way through: keep it moving on every tick, not only once per
-  // interval (at most one sync job queued or running at a time).
+  // A Shopify import or a carrier tracking round is part-way through: keep it moving on every
+  // tick, not only once per interval (at most one sync job queued or running at a time).
   else if ((await syncPassInProgress(db)) && !(await pendingJob(db, "sync_all"))) {
     if (await enqueue(db, "sync_all", { continuation: true }, { dedupeKey: `sync_all:continue:${Math.floor(now.getTime() / 60000)}` })) created.push("sync_all (continue)");
   }
@@ -70,18 +71,37 @@ async function pendingJob(db: DB, type: JobType) {
 }
 
 /**
- * Claim one due job (optionally only of the given types). Stale locks (worker crashed
- * mid-job) are reclaimed after 30 minutes.
+ * A job left "running" by a serverless tick (locked_by 'cron:…') is taken back after this:
+ * a tick function is killed by the platform after 60 s (maxDuration), so its job can no
+ * longer be running. Without this, a killed tick's sync job blocked the schedule (dedupe index,
+ * pendingJob) for 30 minutes.
+ */
+export const CRON_LOCK_STALE_MINUTES = 3; // keep in step with the SQL in claim()
+
+/**
+ * Claim one due job (optionally only of the given types). Stale locks are reclaimed: after
+ * CRON_LOCK_STALE_MINUTES for a serverless tick, after 30 minutes for the long-running worker
+ * (worker crashed mid-job).
  */
 export async function claim(db: DB, workerId: string, opts: { types?: readonly (JobType | RetiredJobType)[] } = {}) {
   if (opts.types && !opts.types.length) return null;
+  // A stale job that already used all its attempts was killed every time (a job that fails
+  // normally is marked failed by workOnce): it fails now instead of taking the head of every
+  // tick for ever and holding the queue behind it.
+  await db.execute(sql`
+    update jobs set status = 'failed', finished_at = now(), locked_at = null, locked_by = null,
+      last_error = 'Stopped before it finished on every attempt (time limit of the scheduled run, or the worker stopped)'
+    where status = 'running' and attempts >= max_attempts
+      and (locked_at < now() - interval '30 minutes'
+        or (locked_by like 'cron:%' and locked_at < now() - interval '3 minutes'))`);
   const typeFilter = opts.types ? sql`and type in (${sql.join(opts.types.map((t) => sql`${t}`), sql`, `)})` : sql``;
   const res = await db.execute(sql`
     update jobs set status = 'running', locked_at = now(), locked_by = ${workerId}, attempts = attempts + 1
     where id = (
       select id from jobs
       where ((status = 'queued' and run_at <= now())
-         or (status = 'running' and locked_at < now() - interval '30 minutes'))
+         or (status = 'running' and attempts < max_attempts and locked_at < now() - interval '30 minutes')
+         or (status = 'running' and attempts < max_attempts and locked_by like 'cron:%' and locked_at < now() - interval '3 minutes'))
         ${typeFilter}
       order by run_at asc
       for update skip locked
@@ -121,7 +141,9 @@ export async function runJob(db: DB, job: { type: JobType | RetiredJobType; payl
   if (isRetired(job.type)) return { skipped: "retired job type" };
   switch (job.type) {
     case "sync_all": {
-      const r = await syncAll(db, opts.deadline != null ? { deadline: opts.deadline - RECONCILE_RESERVE_MS } : {});
+      // A new carrier round at most once per sync interval (at least 15 min); unfinished rounds continue every tick.
+      const minRoundGapMinutes = Math.max(15, Number(process.env.SYNC_INTERVAL_MINUTES ?? 15) || 15);
+      const r = await syncAll(db, { ...(opts.deadline != null ? { deadline: opts.deadline - RECONCILE_RESERVE_MS } : {}), minRoundGapMinutes });
       // "Send to ALEX": close items whose AWB now shows in tracking, expire unanswered ones,
       // and retry notifications that failed for a temporary reason. Never fails the sync.
       let openclaw: { refreshed: number; retried: number } | { error: string };
@@ -154,6 +176,7 @@ export async function runJob(db: DB, job: { type: JobType | RetiredJobType; payl
       await db.delete(s.jobs).where(and(eq(s.jobs.status, "done"), lt(s.jobs.finishedAt, new Date(Date.now() - 14 * 86400000))));
       await db.delete(s.sessions).where(lt(s.sessions.expiresAt, new Date()));
       await db.delete(s.apiRateLimits).where(lt(s.apiRateLimits.windowStart, new Date(Date.now() - 86400000)));
+      await pruneTicks(db);
       // Privacy: task recipients, and the files ALEX uploaded (labels carry them), are wiped
       // 30 days after the task or hand-off item closes.
       const taskRecipientsPurged = await purgeTaskRecipients(db);

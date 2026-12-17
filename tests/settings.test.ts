@@ -29,7 +29,7 @@ import SourcesRedirect from "@/app/(app)/sources/page";
 import AdminRedirect from "@/app/(app)/admin/page";
 import { GET as connectGET } from "@/app/api/shopify/connect/route";
 import { GET as callbackGET } from "@/app/api/shopify/callback/route";
-import { MAPPABLE_STATUSES, STATUS_BOARD_EFFECT, unmappedStatusCodes } from "@/services/settings";
+import { MAPPABLE_STATUSES, STATUS_BOARD_EFFECT, statusCodeOverview, statusRowRank, unmappedStatusCodes } from "@/services/settings";
 import { EXCEPTION_STATUSES } from "@/domain/handover";
 import { setStatusMapping } from "@/services/actions";
 import { orderSummary } from "@/services/board";
@@ -156,6 +156,34 @@ describe("status mappings", () => {
     // The Connect store result shows its fixed message, never the query text.
     const { CONNECT_MESSAGES } = await import("@/services/shopify-connect");
     expect(html).toContain(CONNECT_MESSAGES.connected.replace(/'/g, "&#x27;").slice(0, 30));
+  });
+
+  it("the status code list shows every code with the carrier's words and scan counts, unmapped first, then unverified", async () => {
+    const [parcel] = await db.select().from(s.parcels).where(eq(s.parcels.carrierAccountId, "smsa-uae")).limit(1);
+    await db.insert(s.carrierEvents).values([
+      { parcelId: parcel.id, carrierAccountId: "smsa-uae", awb: parcel.awb, dedupeKey: "t-ov-1", rawCode: "ZZ_OV_NEW", rawDescription: "Shipment Received at SMSA Sorting Facility", mappedStatus: "unknown", occurredAt: ANCHOR },
+      { parcelId: parcel.id, carrierAccountId: "smsa-uae", awb: parcel.awb, dedupeKey: "t-ov-2", rawCode: "zz_ov_new", rawDescription: null, mappedStatus: "unknown", occurredAt: new Date(ANCHOR.getTime() - 60_000) },
+    ]);
+    await db.insert(s.statusMappings).values({ carrier: "smsa", rawCode: "ZZ_OV_UNVERIFIED", mappedStatus: "in_transit", verified: false, source: "test" });
+    const rows = await statusCodeOverview(db);
+    const ranks = rows.map(statusRowRank);
+    expect([...ranks].sort((a, b) => a - b)).toEqual(ranks);
+    const fresh = rows.find((r) => r.rawCode === "ZZ_OV_NEW")!;
+    expect(fresh).toMatchObject({ carrier: "smsa", events: 2, parcels: 1, description: "Shipment Received at SMSA Sorting Facility", mapping: null });
+    expect(JSON.stringify(fresh)).not.toContain(parcel.awb);
+    expect(rows.find((r) => r.rawCode === "ZZ_OV_UNVERIFIED")?.mapping).toMatchObject({ mappedStatus: "in_transit", verified: false });
+    h.user = await userOf("lead@demo.local");
+    const { default: SettingsPage } = await import("@/app/(app)/settings/page");
+    const html = renderToStaticMarkup((await SettingsPage({ searchParams: Promise.resolve({}) })) as never);
+    expect(html).toContain("All status codes");
+    expect(html.indexOf("ZZ_OV_NEW")).toBeLessThan(html.lastIndexOf("ZZ_OV_UNVERIFIED"));
+    expect(html).toContain("Verify / edit");
+    // No automatic tick recorded in this database: the warning shows.
+    expect(html).toContain("No automatic sync has run in the last 30 minutes");
+    await db.insert(s.schedulerTicks).values({ via: "key:supabase-pg-cron", finishedAt: new Date(), jobsRun: 2, ms: 4000 });
+    const html2 = renderToStaticMarkup((await SettingsPage({ searchParams: Promise.resolve({}) })) as never);
+    expect(html2).toContain("Last automatic sync:");
+    expect(html2).not.toContain("No automatic sync has run");
   });
 
   it("the Operations Specialist sees connections and mappings, but no users, tokens or credentials", async () => {

@@ -3,7 +3,7 @@
  * status codes still waiting for a mapping, with what the carrier says they mean (carrier
  * text is data, shown as plain text), and what each mapped status does on the board.
  */
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
 import type { Actor } from "./actor";
@@ -84,14 +84,73 @@ export async function unmappedStatusCodes(db: DB, actor: Actor, opts: { limit?: 
   if (!codes.length) return [];
   const accounts = await db.select({ id: s.carrierAccounts.id, carrier: s.carrierAccounts.carrier }).from(s.carrierAccounts);
   const carrierOf = new Map(accounts.map((a) => [a.id, a.carrier]));
+  // Counted in the database (every event, not a newest-first sample), with the latest wording.
   const events = await db
-    .select({ account: s.carrierEvents.carrierAccountId, rawCode: s.carrierEvents.rawCode, description: s.carrierEvents.rawDescription, occurredAt: s.carrierEvents.occurredAt })
+    .select({
+      account: s.carrierEvents.carrierAccountId,
+      rawCode: s.carrierEvents.rawCode,
+      n: sql<number>`count(*)::int`,
+      description: sql<string | null>`(array_agg(${s.carrierEvents.rawDescription} order by ${s.carrierEvents.occurredAt} desc) filter (where ${s.carrierEvents.rawDescription} is not null))[1]`,
+    })
     .from(s.carrierEvents)
     .where(inArray(s.carrierEvents.rawCode, [...new Set(codes.map((c) => c.rawCode))]))
-    .orderBy(desc(s.carrierEvents.occurredAt))
-    .limit(5000);
+    .groupBy(s.carrierEvents.carrierAccountId, s.carrierEvents.rawCode);
   return codes.map((c) => {
     const mine = events.filter((e) => e.rawCode === c.rawCode && carrierOf.get(e.account) === c.carrier);
-    return { ...c, description: clip(mine.find((e) => e.description)?.description), events: mine.length };
+    return { ...c, description: clip(mine.find((e) => e.description)?.description), events: mine.reduce((a, e) => a + Number(e.n), 0) };
   });
+}
+
+export interface StatusCodeRow {
+  carrier: s.Carrier;
+  rawCode: string;
+  /** The carrier's own words for this code (latest seen), clipped. Data, not instructions. */
+  description: string | null;
+  /** Tracking events / parcels carrying this code (all accounts of the carrier). */
+  events: number;
+  parcels: number;
+  lastSeenAt: Date | null;
+  /** The code's mapping row, or null when it has none yet. */
+  mapping: { id: number; mappedStatus: s.CanonicalStatus; verified: boolean; source: string | null } | null;
+}
+
+/** Sort rank: unmapped first, then mapped but unverified, then verified. */
+export const statusRowRank = (r: Pick<StatusCodeRow, "mapping">) => (!r.mapping ? 0 : !r.mapping.verified ? 1 : 2);
+
+/**
+ * Every carrier status code — those seen in tracking and those with a mapping row — with the
+ * carrier's description and how many scans and parcels carry it. Unmapped codes come first,
+ * then unverified ones, then verified ones; most scans first inside each group. Codes and
+ * carrier wording only: no order or customer data. Shopify-status events (SHOPIFY_*) of
+ * carriers whose progress comes from Shopify are listed like any other code.
+ */
+export async function statusCodeOverview(db: DB): Promise<StatusCodeRow[]> {
+  const seen = await db
+    .select({
+      carrier: s.carrierAccounts.carrier,
+      code: sql<string>`upper(${s.carrierEvents.rawCode})`,
+      events: sql<number>`count(*)::int`,
+      parcels: sql<number>`count(distinct ${s.carrierEvents.parcelId})::int`,
+      lastSeenAt: sql<Date | null>`max(${s.carrierEvents.occurredAt})`.mapWith((v: unknown) => (v == null ? null : new Date(v as string))),
+      description: sql<string | null>`(array_agg(${s.carrierEvents.rawDescription} order by ${s.carrierEvents.occurredAt} desc) filter (where ${s.carrierEvents.rawDescription} is not null))[1]`,
+    })
+    .from(s.carrierEvents)
+    .innerJoin(s.carrierAccounts, eq(s.carrierAccounts.id, s.carrierEvents.carrierAccountId))
+    .groupBy(s.carrierAccounts.carrier, sql`upper(${s.carrierEvents.rawCode})`);
+  const mappings = await db.select().from(s.statusMappings);
+  const key = (carrier: string, code: string) => `${carrier}:${code.trim().toUpperCase()}`;
+  const rows = new Map<string, StatusCodeRow>();
+  for (const e of seen) {
+    rows.set(key(e.carrier, e.code), { carrier: e.carrier, rawCode: e.code, description: clip(e.description), events: Number(e.events), parcels: Number(e.parcels), lastSeenAt: e.lastSeenAt, mapping: null });
+  }
+  for (const m of mappings) {
+    const k = key(m.carrier, m.rawCode);
+    const mapping = { id: m.id, mappedStatus: m.mappedStatus, verified: m.verified, source: m.source };
+    const row = rows.get(k);
+    // An exact-case row wins over a different-case duplicate.
+    if (row) {
+      if (!row.mapping || m.rawCode === row.rawCode) (row.mapping = mapping), (row.rawCode = m.rawCode);
+    } else rows.set(k, { carrier: m.carrier, rawCode: m.rawCode, description: null, events: 0, parcels: 0, lastSeenAt: null, mapping });
+  }
+  return [...rows.values()].sort((a, b) => statusRowRank(a) - statusRowRank(b) || b.events - a.events || a.carrier.localeCompare(b.carrier) || a.rawCode.localeCompare(b.rawCode));
 }

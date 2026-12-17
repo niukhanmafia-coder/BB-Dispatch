@@ -36,7 +36,7 @@ export async function wipeAll(db: DB) {
     "washer_ledger_entries", "import_batches", "restock_proposals", "holds", "stock_notices", "allocations", "evidence", "carrier_events",
     "parcels", "preorders", "fulfillment_splits", "obligations", "shopify_fulfillments", "order_lines", "orders", "jobs", "sync_runs",
     "source_connections", "status_mappings", "bundle_components", "skus", "carrier_calendars", "lanes", "carrier_accounts", "warehouses",
-    "api_tokens", "sessions", "user_stores", "users", "stores",
+    "scheduler_ticks", "scheduler_keys", "api_tokens", "sessions", "user_stores", "users", "stores",
   ];
   await db.execute(sql.raw(`truncate table ${tables.map((t) => `"${t}"`).join(", ")} restart identity cascade`));
 }

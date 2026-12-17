@@ -21,6 +21,13 @@ export function estimateQueryCost(doc: string, vars: Record<string, number> = {}
       ws();
       if (pos >= src.length) throw new Error("unbalanced selection");
       if (src[pos] === "}") return pos++, total;
+      // Inline fragment (`... on Order { … }`): costs what its fields cost.
+      const frag = /^\.\.\.\s*on\s+[A-Za-z_]\w*\s*/.exec(src.slice(pos));
+      if (frag) {
+        pos += frag[0].length;
+        if (src[pos] === "{") total += selection();
+        continue;
+      }
       const name = /^[A-Za-z_]\w*/.exec(src.slice(pos))?.[0];
       if (!name) throw new Error(`cannot parse at ${src.slice(pos, pos + 20)}`);
       pos += name.length;
@@ -31,8 +38,11 @@ export function estimateQueryCost(doc: string, vars: Record<string, number> = {}
         const args = src.slice(pos, end);
         const lit = /\b(?:first|last):\s*(\d+)/.exec(args);
         const v = /\b(?:first|last):\s*\$(\w+)/.exec(args);
+        // nodes(ids: $ids): one object per id (the caller passes the number of ids).
+        const ids = /\bids:\s*\$(\w+)/.exec(args);
         if (lit) first = Number(lit[1]);
         else if (v) first = vars[v[1]] ?? 250;
+        else if (ids) first = vars[ids[1]] ?? 250;
         pos = end + 1;
         ws();
       }

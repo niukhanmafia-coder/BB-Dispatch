@@ -85,6 +85,20 @@
       "when": 1797330229442,
       "tag": "0011_reread_shopify_window",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797497448671,
+      "tag": "0012_smsa_status_mappings",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797498502360,
+      "tag": "0013_scheduler_keys_freshness",
+      "breakpoints": true
     }
   ]
 }

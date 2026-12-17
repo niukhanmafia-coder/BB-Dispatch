@@ -73,18 +73,32 @@ const orderFields = (nested: number) => /* GraphQL */ `
         }
 `;
 
-/** Nested page size in the list query, and in the single-order re-read. */
-export const LIST_NESTED = 10;
+/**
+ * Nested page size in the list query, and in the single-order re-read. Small on purpose: it
+ * sets the cost of every order on a list page (about 2.3× more orders per call at 4 than at
+ * 10). An order with more lines, refund lines or fulfilment lines is re-read on its own with
+ * FULL_NESTED, so nothing is cut short.
+ */
+export const LIST_NESTED = 4;
 export const FULL_NESTED = 50;
 
 export const ORDERS_QUERY = /* GraphQL */ `
-  query Orders($first: Int!, $after: String, $query: String) {
-    orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT) {
+  query Orders($first: Int!, $after: String, $query: String, $reverse: Boolean) {
+    orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT, reverse: $reverse) {
       pageInfo { hasNextPage endCursor }
       edges {
         cursor
         node {${orderFields(LIST_NESTED)}        }
       }
+    }
+  }
+`;
+
+/** Several orders by ID (re-check of open orders), with the list query's nested sizes. */
+export const ORDERS_BY_ID_QUERY = /* GraphQL */ `
+  query OrdersById($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      ... on Order {${orderFields(LIST_NESTED)}      }
     }
   }
 `;

@@ -13,10 +13,10 @@
  * a validated CSV import.
  */
 import { budgetedHttpOptions, httpJson, MIN_CALL_MS, SourceHttpError, SyncBudgetError, type FetchLike } from "../http";
-import { InvalidCursorError, type CallOptions, type ConnectionCheck, type FetchOrdersArgs, type NormalizedOrder, type OrdersPage, type ShopifySource } from "../types";
+import { InvalidCursorError, type CallOptions, type ConnectionCheck, type FetchOrdersArgs, type NormalizedOrder, type OrdersByIdResult, type OrdersPage, type ShopifySource } from "../types";
 import { normalizeShopifyOrder, type ShopifyNormalizeConfig } from "./normalize";
-import { buildOrdersSearch, COST_TARGET, IDENTITY_QUERY, ORDER_QUERY, ORDERS_PAGE_SIZE_MAX, ORDERS_QUERY } from "./query";
-import { identityResponse, orderResponse, ordersResponse, rawOrder, rawOrderTruncated } from "./schema";
+import { buildOrdersSearch, COST_TARGET, IDENTITY_QUERY, ORDER_QUERY, ORDERS_BY_ID_QUERY, ORDERS_PAGE_SIZE, ORDERS_PAGE_SIZE_MAX, ORDERS_QUERY } from "./query";
+import { identityResponse, nodesResponse, orderResponse, ordersResponse, rawOrder, rawOrderTruncated } from "./schema";
 import { requestShopifyToken } from "./token";
 import type { ShopifyTokenProvider } from "./token-provider";
 
@@ -168,11 +168,85 @@ export class ShopifyGraphqlSource implements ShopifySource {
     throw new SourceHttpError("Shopify throttled after repeated attempts", 429, true);
   }
 
+  /**
+   * Re-reads several orders by GID (`nodes`), at most ORDERS_PAGE_SIZE per call. Orders with
+   * more nested rows than the list sizes are re-read alone (like a list page). Out of time
+   * part-way: returns what was read, flagged budgetExhausted.
+   */
+  async fetchOrdersByIds(ids: string[], opts: CallOptions = {}): Promise<OrdersByIdResult> {
+    const out: OrdersByIdResult = { orders: [], missing: [] };
+    let size = Math.max(1, ORDERS_PAGE_SIZE);
+    for (let i = 0; i < ids.length; ) {
+      const chunk = ids.slice(i, i + size);
+      let nodes: unknown[] | null = null;
+      for (let attempt = 0; attempt < 6 && !nodes; attempt++) {
+        let raw: unknown;
+        try {
+          raw = await this.gql(ORDERS_BY_ID_QUERY, { ids: chunk }, opts.deadline);
+        } catch (e) {
+          if (e instanceof SyncBudgetError) return { ...out, budgetExhausted: true };
+          throw e;
+        }
+        const parsed = nodesResponse.safeParse(raw);
+        if (!parsed.success) throw new SourceHttpError("Orders-by-ID response did not match the expected schema", 200, false);
+        const errs = parsed.data.errors ?? [];
+        const code = (errs[0]?.extensions?.code as string | undefined) ?? "";
+        if (code === "MAX_COST_EXCEEDED" && chunk.length > 1) break;
+        if (code === "THROTTLED") {
+          try {
+            await this.throttleWait(parsed.data.extensions?.cost?.throttleStatus, opts.deadline);
+          } catch (e) {
+            if (e instanceof SyncBudgetError) return { ...out, budgetExhausted: true };
+            throw e;
+          }
+          continue;
+        }
+        if (errs.length || !parsed.data.data) throw new SourceHttpError(`Shopify GraphQL error: ${errs.map((e) => e.message).join("; ")}`, 200, false);
+        nodes = parsed.data.data.nodes;
+      }
+      if (!nodes) {
+        if (size > 1) {
+          size = Math.max(1, Math.floor(size / 2));
+          continue;
+        }
+        throw new SourceHttpError("Shopify throttled or cost-limited after repeated attempts", 429, true);
+      }
+      const byId = new Map(nodes.filter((n): n is { id: string } => !!n && typeof (n as { id?: unknown }).id === "string").map((n) => [n.id, n]));
+      for (let k = 0; k < chunk.length; k++) {
+        const node = byId.get(chunk[k]);
+        // No node: deleted, or not an order any more.
+        if (!node) {
+          out.missing.push(chunk[k]);
+          continue;
+        }
+        let r = rawOrder.safeParse(node);
+        if (r.success && rawOrderTruncated(r.data)) {
+          try {
+            const full = await this.fetchFullOrder(r.data.id, opts.deadline);
+            const rf = full ? rawOrder.safeParse(full) : null;
+            if (rf?.success) r = rf;
+          } catch (e) {
+            // Out of time: keep the list version (marked incomplete) and stop after it.
+            if (e instanceof SyncBudgetError) {
+              out.orders.push(normalizeShopifyOrder(r.data, this.cfg.normalize));
+              return { ...out, budgetExhausted: true };
+            }
+          }
+        }
+        // A node that does not read as an order is skipped (counted as answered, not imported).
+        if (!r.success) out.missing.push(chunk[k]);
+        else out.orders.push(normalizeShopifyOrder(r.data, this.cfg.normalize));
+      }
+      i += chunk.length;
+    }
+    return out;
+  }
+
   async fetchOrdersPage(args: FetchOrdersArgs): Promise<OrdersPage> {
     let pageSize = Math.max(1, Math.min(ORDERS_PAGE_SIZE_MAX, args.pageSize));
     const query = buildOrdersSearch(args);
     for (let attempt = 0; attempt < 6; attempt++) {
-      const raw = await this.gql(ORDERS_QUERY, { first: pageSize, after: args.cursor, query }, args.deadline);
+      const raw = await this.gql(ORDERS_QUERY, { first: pageSize, after: args.cursor, query, reverse: !!args.newestFirst }, args.deadline);
       const parsed = ordersResponse.safeParse(raw);
       if (!parsed.success) throw new SourceHttpError("Orders response did not match the expected schema", 200, false);
       const errs = parsed.data.errors ?? [];

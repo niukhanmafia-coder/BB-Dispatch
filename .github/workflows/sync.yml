@@ -1,13 +1,19 @@
-# Calls the app's cron tick every 15 minutes, so Shopify ME/KSA and the SMSA carriers stay in
-# sync on Vercel Hobby (whose own cron runs only once a day). Each tick works for at most
-# ~50 s and saves its progress; a large first import simply continues on the next tick.
+# OPTIONAL secondary caller of the app's sync tick (docs/DEPLOY.md §3b).
+# The PRIMARY scheduler is Supabase pg_cron + pg_net every 5 minutes, authenticated with a
+# scheduler key kept in Supabase Vault (docs/DEPLOY.md §3a); Vercel's own cron runs once a day
+# as a backstop. GitHub runs scheduled workflows late or not at all at busy times, so this
+# workflow is only an extra safety net. Extra ticks are harmless: jobs are claimed with row
+# locks and each source syncs at most once at a time.
 #
-# Setup: GitHub → Settings → Secrets and variables → Actions → New repository secret
+# Each tick works for at most ~50 s and saves its progress; a large import continues on the
+# next tick.
+#
+# Setup (optional): GitHub → Settings → Secrets and variables → Actions → New repository secret
 #   CRON_SECRET = the same value as CRON_SECRET in Vercel (Production).
 # Without the secret this workflow does nothing and exits successfully.
-# GitHub may delay or skip scheduled runs at busy times; the next run catches up.
 # GitHub disables scheduled workflows in a public repository after 60 days without commits:
-# re-enable it under Actions → "Sync (every 15 minutes)" → Enable workflow (docs/DEPLOY.md §3).
+# re-enable it under Actions → "Sync (every 15 minutes)" → Enable workflow.
+# Whether ticks arrive (from any caller) is shown on Settings → Connections ("Last automatic sync").
 name: Sync (every 15 minutes)
 
 on:

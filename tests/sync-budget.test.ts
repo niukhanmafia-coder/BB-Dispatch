@@ -16,7 +16,10 @@ import { MAX_REREAD_ATTEMPTS, runCarrierSync, runShopifySync } from "@/sync/engi
 import { FixtureShopifySource } from "@/adapters/shopify/fixture";
 import { DEFAULT_NORMALIZE } from "@/adapters/shopify/normalize";
 import { ShopifyGraphqlSource, nextPageSize } from "@/adapters/shopify/adapter";
-import { ORDER_QUERY, ORDERS_PAGE_SIZE, ORDERS_QUERY, buildOrdersSearch } from "@/adapters/shopify/query";
+import { ORDER_QUERY, ORDERS_BY_ID_QUERY, ORDERS_PAGE_SIZE, ORDERS_QUERY, buildOrdersSearch } from "@/adapters/shopify/query";
+import { reconcile } from "@/reconcile/engine";
+import { cleanTrackingNumber } from "@/domain/awb";
+import { carrierFromCompany, fulfillmentCarrier, isOtherCarrierCompany, loadRoutingContext } from "@/sync/writer";
 import { opsWindowStart } from "@/domain/window";
 import { estimateQueryCost } from "@/adapters/shopify/cost";
 import { SmsaSource } from "@/adapters/smsa/adapter";
@@ -140,15 +143,21 @@ describe("Shopify sync is resumable and time-budgeted", () => {
     // One step only: orders placed in the operations window (no any-age pass).
     expect(c.syncPassStep).toBe("initial_recent");
     expect(c.syncCursor).toBeTruthy();
-    expect(c.syncPassQuery).toMatch(/^created_at:>='\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z'$/);
+    // Newest-first: the saved search carries its sort, so a saved oldest-first position is never reused.
+    expect(c.syncPassQuery).toMatch(/^created_at:>='\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z' \| newest first$/);
+    const passStartedAt = c.syncPassStartedAt!.getTime();
     expect(c.syncPassSince!.getTime()).toBe(opsWindowStart(new Date()).getTime());
     expect(c.syncPassRecords).toBe(10);
     expect(c.completedWatermark).toBeNull();
     expect(c.status).toBe("coverage_incomplete");
     expect(syncProgressText(c)).toMatch(/^Importing orders placed since \d{4}-\d{2}-\d{2}: 10 orders so far — continuing on the next sync\.$/);
-    expect(first.notes[0]).toMatch(/^First import: orders placed in the last 90 days \(since \d{4}-\d{2}-\d{2}\); older orders are not imported$/);
+    expect(first.notes[0]).toMatch(/^First import: orders placed in the last 90 days \(since \d{4}-\d{2}-\d{2}\), most recently changed first; older orders are not imported$/);
+    // The first pages hold the most recently changed orders (new orders, fresh tracking).
+    const firstTen = (await db.select({ u: s.orders.sourceUpdatedAt }).from(s.orders)).map((x) => x.u.getTime()).sort((a, b) => a - b);
+    const newestTen = nodes.filter((n) => new Date(n.createdAt) >= opsWindowStart(new Date())).map((n) => new Date(n.updatedAt).getTime()).sort((a, b) => b - a).slice(0, 10).sort((a, b) => a - b);
+    expect(firstTen).toEqual(newestTen);
     expect(describeOutcome(first, "Continue sync")).toMatch(/^Imported 10 orders so far — continuing on the next sync\. Press “Continue sync”/);
-    expect(describeOutcome(first)).toBe("Imported 10 orders so far — continuing on the next sync. It carries on with the 15-minute schedule.");
+    expect(describeOutcome(first)).toBe("Imported 10 orders so far — continuing on the next sync. It carries on with the automatic sync.");
 
     const outcomes = [first];
     for (let i = 0; i < 10 && outcomes.at(-1)!.inProgress; i++) {
@@ -174,8 +183,9 @@ describe("Shopify sync is resumable and time-budgeted", () => {
     const numbers = (await db.select({ n: s.orders.orderNumber }).from(s.orders)).map((x) => x.n);
     expect(numbers).toContain("#T26");
     for (const old of ["#T21", "#T22", "#T23", "#T24", "#T25", "#T27"]) expect(numbers).not.toContain(old);
-    const maxRecent = windowMaxUpdated(nodes);
-    expect(c.completedWatermark?.getTime()).toBe(maxRecent);
+    // Newest-first pass: the watermark is the pass's start (orders changed during it are re-read by the next incremental).
+    expect(c.completedWatermark?.getTime()).toBe(passStartedAt);
+    expect(c.completedWatermark!.getTime()).toBeGreaterThan(windowMaxUpdated(nodes));
     expect(c.syncPassStep).toBeNull();
     expect(c.syncCursor).toBeNull();
     expect(c.lastSuccessAt).not.toBeNull();
@@ -189,7 +199,7 @@ describe("Shopify sync is resumable and time-budgeted", () => {
     expect(again.status).toBe("succeeded");
     expect(await orderCount()).toBe(IN_WINDOW);
     const lastRun = (await db.select().from(s.syncRuns).where(eq(s.syncRuns.id, again.runId)))[0];
-    expect(lastRun.cursorFrom?.getTime()).toBe(maxRecent - 15 * 60000);
+    expect(lastRun.cursorFrom?.getTime()).toBe(passStartedAt - 15 * 60000);
   });
 
   it("a run that is killed mid-pass resumes after the last saved page", async () => {
@@ -241,14 +251,18 @@ function mockShop(nodes: ReturnType<typeof node>[], hooks: { badCursor?: string;
       if (hooks.throttleOrder?.(orderCalls)) return json({ errors: [{ message: "Throttled", extensions: { code: "THROTTLED" } }], extensions: { cost: { requestedQueryCost: 713, throttleStatus: { maximumAvailable: 1000, currentlyAvailable: 0, restoreRate: 50 } } } });
       return json({ data: { order: hooks.full?.[body.variables.id] ?? null }, extensions: { cost } });
     }
-    const v = body.variables as { first: number; after: string | null; query: string | null };
+    if (op === "OrdersById") {
+      const ids = body.variables.ids as string[];
+      return json({ data: { nodes: ids.map((id) => nodes.find((n) => n.id === id) ?? null) }, extensions: { cost } });
+    }
+    const v = body.variables as { first: number; after: string | null; query: string | null; reverse?: boolean };
     if (hooks.badCursor && v.after === hooks.badCursor) return json({ errors: [{ message: "Invalid cursor for current pagination sort.", extensions: { code: "BAD_REQUEST" } }] });
     const q = v.query ?? "";
     const since = /updated_at:>='([^']+)'/.exec(q)?.[1];
     const placed = /created_at:>='([^']+)'/.exec(q)?.[1];
     const list = nodes
       .filter((n) => (!since || n.updatedAt >= new Date(since).toISOString()) && (!placed || n.createdAt >= new Date(placed).toISOString()))
-      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+      .sort((a, b) => (v.reverse ? -1 : 1) * a.updatedAt.localeCompare(b.updatedAt));
     const start = v.after ? Number(v.after.replace("c", "")) : 0;
     const page = list.slice(start, start + v.first);
     const next = start + page.length;
@@ -281,7 +295,10 @@ describe("first import window (live adapter, mocked Shopify)", () => {
     expect(await orderCount()).toBe(IN_WINDOW);
     const c = await conn("shopify-me");
     expect(c.status).toBe("connected");
-    expect(c.completedWatermark?.getTime()).toBe(windowMaxUpdated(nodes));
+    expect(c.completedWatermark!.getTime()).toBeGreaterThan(windowMaxUpdated(nodes));
+    expect(c.completedWatermark!.getTime()).toBeLessThanOrEqual(Date.now());
+    // Newest first on the wire (Shopify `reverse: true`).
+    expect(sent.filter((x) => x.op === "Orders").every((x) => x.variables.reverse === true)).toBe(true);
 
     // Incremental: changed since the watermark AND placed in the window. #T27 (91 days old,
     // changed 2 days ago) is newer than the watermark but is still not fetched.
@@ -1032,5 +1049,193 @@ describe("a refused AWB alone in a run does not stall the round", () => {
     expect(r.inProgress).toBe(false);
     const [p] = await db.select().from(s.parcels).where(eq(s.parcels.awb, bad));
     expect(p.lastTrackedAt).not.toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------- Shopify freshness (newest first, frozen window, re-check)
+
+describe("Shopify freshness: newest first, frozen window, re-check of open orders", () => {
+  const today = () => opsWindowStart(new Date());
+  const yesterday = () => opsWindowStart(new Date(Date.now() - DAY));
+  const setPass = (v: Partial<typeof s.sourceConnections.$inferInsert>) => db.update(s.sourceConnections).set({ syncPassStartedAt: new Date(NOW - DAY), syncPassRecords: 2, syncPassIssues: 0, ...v }).where(eq(s.sourceConnections.id, "shopify-me"));
+
+  it("a first import continued the next day keeps its page position and search; orders placed before today's window are still not written", async () => {
+    const nodes = storeNodes();
+    // Placed after yesterday's window start but before today's: the frozen search returns it.
+    const edge = node(29, { created: yesterday().getTime() + 3600000, updated: NOW - DAY });
+    nodes.push(edge);
+    const { source, sent } = mockShop(nodes);
+    const q = `${buildOrdersSearch({ updatedSince: null, createdSince: yesterday() })}`;
+    await setPass({ syncPassStep: "initial_recent", syncCursor: "c2", syncPassQuery: `${q} | newest first`, syncPassSince: yesterday(), syncPassCreatedSince: yesterday() });
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    const orders = sent.filter((x) => x.op === "Orders");
+    expect(orders[0].variables.after).toBe("c2");
+    expect(orders.every((x) => x.variables.query === q && x.variables.reverse === true)).toBe(true);
+    expect(r.notes.some((n) => /restarted from its beginning/.test(n))).toBe(false);
+    const numbers = (await db.select({ n: s.orders.orderNumber }).from(s.orders)).map((x) => x.n);
+    expect(numbers).not.toContain("#T29");
+    expect(numbers).not.toContain("#T27");
+  });
+
+  it("a full re-read continued the next day keeps its page position (migration 0011 pass)", async () => {
+    const { source, sent } = mockShop(storeNodes());
+    const q = buildOrdersSearch({ updatedSince: null, createdSince: yesterday() });
+    await setPass({ syncPassStep: "full", syncCursor: "c3", syncPassQuery: `${q} | newest first`, syncPassSince: null, syncPassCreatedSince: yesterday(), completedWatermark: new Date(NOW - 2 * DAY) });
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    const orders = sent.filter((x) => x.op === "Orders");
+    expect(orders[0].variables.after).toBe("c3");
+    expect(orders[0].variables.query).toBe(q);
+  });
+
+  it("an import saved by the oldest-first version restarts once, newest first, counting from zero", async () => {
+    const nodes = storeNodes();
+    const { source, sent } = mockShop(nodes);
+    const q = buildOrdersSearch({ updatedSince: null, createdSince: today() });
+    await setPass({ syncPassStep: "initial_recent", syncCursor: "c2", syncPassQuery: q, syncPassSince: today(), syncPassRecords: 1290 });
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    expect(r.notes.some((n) => /now reads the most recently changed orders first, so orders placed since \d{4}-\d{2}-\d{2} restarted from its beginning/.test(n))).toBe(true);
+    const orders = sent.filter((x) => x.op === "Orders");
+    expect(orders[0].variables.after).toBeNull();
+    expect(orders[0].variables.reverse).toBe(true);
+    expect(r.passRecords).toBe(IN_WINDOW);
+    expect(await orderCount()).toBe(IN_WINDOW);
+    // Restarted now: its watermark is the restart, not the old import's start a day ago.
+    expect((await conn("shopify-me")).completedWatermark!.getTime()).toBeGreaterThanOrEqual(NOW);
+  });
+
+  it("an order changed (tracking added) while a newest-first import runs is picked up by the first incremental", async () => {
+    const nodes = storeNodes();
+    const fx = new FixtureShopifySource("me", nodes, normalize);
+    const { source, clock } = timed(fx, 10_000);
+    const run = () => runShopifySync(db, source, { connectionId: "shopify-me", kind: "retry", pageSize: 5, budgetMs: 15_000, clock });
+    const r1 = await run();
+    expect(r1.inProgress).toBe(true);
+    // The newest order (#T20) was on the first page. It now gets a tracking number in Shopify.
+    const t20 = nodes.find((n) => n.name === "#T20")!;
+    Object.assign(t20, {
+      updatedAt: new Date().toISOString(),
+      displayFulfillmentStatus: "FULFILLED",
+      fulfillments: [{ id: "gid://shopify/Fulfillment/720", status: "SUCCESS", createdAt: new Date().toISOString(), trackingInfo: [{ company: "SMSA Express", number: "231234567890" }], fulfillmentLineItems: { nodes: [{ quantity: 1, lineItem: { id: t20.lineItems.nodes[0].id } }] } }],
+    });
+    for (let i = 0; i < 10 && (await conn("shopify-me")).syncPassStep; i++) await run();
+    const c = await conn("shopify-me");
+    expect(c.completedWatermark).not.toBeNull();
+    // The import did not see the change (its page was already read) …
+    expect(await db.select().from(s.parcels).where(eq(s.parcels.awb, "231234567890"))).toHaveLength(0);
+    // The watermark is the import's start: before the change, so the incremental reads it.
+    expect(c.completedWatermark!.getTime()).toBeLessThanOrEqual((await db.select().from(s.syncRuns).where(eq(s.syncRuns.id, r1.runId)))[0].startedAt.getTime());
+    expect(new Date(t20.updatedAt).getTime()).toBeGreaterThan(c.completedWatermark!.getTime());
+    // … the next incremental reads everything changed since the import started.
+    await runShopifySync(db, fx, { connectionId: "shopify-me", kind: "incremental" });
+    const [p] = await db.select().from(s.parcels).where(eq(s.parcels.awb, "231234567890"));
+    expect(p?.carrierAccountId).toBe("smsa-uae");
+    expect(p?.source).toBe("shopify_tracking");
+  });
+
+  it("a slow page saved long ago cannot stop later runs from reading: one page still fits a short share", async () => {
+    await db.update(s.sourceConnections).set({ syncOrderMs: 20_000, syncPageSize: 14 }).where(eq(s.sourceConnections.id, "shopify-me"));
+    const { source, clock } = timed(new FixtureShopifySource("me", storeNodes(), normalize), 500);
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "retry", budgetMs: 8_000, clock });
+    expect(r.recordsSeen).toBeGreaterThan(0);
+    expect((await conn("shopify-me")).syncOrderMs!).toBeLessThan(20_000);
+  });
+
+  it("list pages hold at least 12 orders (small nested sizes); larger orders are still read complete", () => {
+    expect(ORDERS_PAGE_SIZE).toBeGreaterThanOrEqual(12);
+    expect(estimateQueryCost(ORDERS_BY_ID_QUERY, { ids: ORDERS_PAGE_SIZE })).toBeLessThan(1000);
+    expect(ORDERS_BY_ID_QUERY).not.toMatch(/\bmutation\b/);
+  });
+
+  it("tracking added later to an existing fulfilment (same Order.updatedAt) is found by the re-check, cleaned, and linked to its order", async () => {
+    const nodes = storeNodes();
+    const { source, sent } = mockShop(nodes);
+    expect((await runShopifySync(db, source, { connectionId: "shopify-me", kind: "retry" })).status).toBe("succeeded");
+    // #T3 was fulfilled without a tracking number. Its tracking is added later; Shopify keeps its updatedAt.
+    const t3 = nodes.find((n) => n.name === "#T3")!;
+    (t3.fulfillments[0] as { trackingInfo: unknown[] }).trackingInfo = [{ company: "SMSA Express", number: " 2312 3456 7890 " }];
+    const t6 = nodes.find((n) => n.name === "#T6")!;
+    (t6.fulfillments[0] as { trackingInfo: unknown[] }).trackingInfo = [{ company: "Aramex", number: "AR123" }];
+    const t9 = nodes.find((n) => n.name === "#T9")!;
+    (t9.fulfillments[0] as { trackingInfo: unknown[] }).trackingInfo = [{ company: "Other", number: "290000000001" }, { company: "Other", number: "290000000002" }];
+    const t12 = nodes.find((n) => n.name === "#T12")!;
+    (t12.fulfillments[0] as { trackingInfo: unknown[] }).trackingInfo = [{ company: "SMSA Express", number: "https://smsaexpress.com/track/290000000003" }];
+    sent.length = 0;
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(r.status).toBe("succeeded");
+    // The incremental's own search does not return them (unchanged updatedAt) …
+    const listed = sent.filter((x) => x.op === "Orders");
+    expect(listed.length).toBeGreaterThan(0);
+    // … the re-check reads the open orders by ID.
+    const byId = sent.filter((x) => x.op === "OrdersById").flatMap((x) => x.variables.ids as string[]);
+    expect(byId).toEqual(expect.arrayContaining([t3.id, t6.id, t9.id, t12.id]));
+    expect(r.notes.some((n) => /^Re-checked \d+ open order\(s\) for tracking changes; \d+ updated$/.test(n))).toBe(true);
+    const parcels = await db.select().from(s.parcels);
+    const byAwb = new Map(parcels.map((p) => [p.awb, p]));
+    expect(byAwb.get("231234567890")?.carrierAccountId).toBe("smsa-uae");
+    // Two numbers on one fulfilment ("Other" → the store's default carrier): two parcels.
+    expect(byAwb.get("290000000001")?.carrierAccountId).toBe("smsa-uae");
+    expect(byAwb.get("290000000002")?.carrierAccountId).toBe("smsa-uae");
+    // A named carrier this app does not track, and a link pasted as the number: no parcel.
+    expect(byAwb.has("AR123")).toBe(false);
+    expect(parcels.some((p) => p.awb.includes("HTTPS") || p.awb.includes("/"))).toBe(false);
+    await reconcile(db);
+    const [linked] = await db.select().from(s.parcels).where(eq(s.parcels.awb, "231234567890"));
+    expect(linked.orderId).toBe((await db.select().from(s.orders).where(eq(s.orders.orderNumber, "#T3")))[0].id);
+    expect(linked.matchBasis).toBe("shopify_tracking");
+
+    // Checked orders are not asked again within the re-check interval; orders that are done are never asked.
+    sent.length = 0;
+    await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    expect(sent.filter((x) => x.op === "OrdersById")).toHaveLength(0);
+    await db.update(s.orders).set({ shopifyCheckedAt: null });
+    await db.update(s.parcels).set({ physicalState: "delivered" });
+    await db.update(s.orders).set({ cancelledAt: new Date() }).where(eq(s.orders.orderNumber, "#T6"));
+    sent.length = 0;
+    await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental" });
+    const again = sent.filter((x) => x.op === "OrdersById").flatMap((x) => x.variables.ids as string[]);
+    expect(again).not.toContain(t3.id); // fulfilled, tracked, its parcel delivered
+    expect(again).not.toContain(t6.id); // cancelled
+    expect(again).not.toContain(nodes.find((n) => n.name === "#T1")!.id); // no fulfilment at all
+  });
+
+  it("the re-check stops at the run's deadline", async () => {
+    const nodes = storeNodes();
+    const { source, sent } = mockShop(nodes);
+    await runShopifySync(db, source, { connectionId: "shopify-me", kind: "retry" });
+    sent.length = 0;
+    const r = await runShopifySync(db, source, { connectionId: "shopify-me", kind: "incremental", budgetMs: 1000 });
+    expect(sent.filter((x) => x.op === "OrdersById")).toHaveLength(0);
+    expect(r.notes.some((n) => /Re-checked/.test(n))).toBe(false);
+  });
+});
+
+describe("tracking numbers typed into Shopify", () => {
+  it("are cleaned the same way for parcels and matching; links and text are not AWBs", () => {
+    expect(cleanTrackingNumber(" 2312 3456 7890 ")).toBe("231234567890");
+    expect(cleanTrackingNumber("#231234567890")).toBe("231234567890");
+    expect(cleanTrackingNumber("2312-3456-7890")).toBe("231234567890");
+    expect(cleanTrackingNumber("ab-12")).toBe("AB-12");
+    expect(cleanTrackingNumber("https://smsaexpress.com/track/1")).toBeNull();
+    expect(cleanTrackingNumber("AWB: 1234")).toBeNull();
+    expect(cleanTrackingNumber("")).toBeNull();
+    expect(carrierFromCompany("SMSA Express")).toBe("smsa");
+    expect(carrierFromCompany("SMSAExpress")).toBe("smsa");
+    expect(carrierFromCompany("سمسا")).toBe("smsa");
+    expect(isOtherCarrierCompany("Aramex")).toBe(true);
+    expect(isOtherCarrierCompany("DHL Express")).toBe(true);
+    expect(isOtherCarrierCompany("Other")).toBe(false);
+    expect(isOtherCarrierCompany("SMSA Express")).toBe(false);
+  });
+
+  it("KSA 'Other' still goes to GeoHaul; ME 'Other' or empty to SMSA UAE; a named other carrier to none", async () => {
+    const ctx = await loadRoutingContext(db);
+    expect(fulfillmentCarrier(ctx, "ksa", { trackingCompany: "Other", trackingNumbers: ["GH1"] })).toBe("geohaul");
+    expect(fulfillmentCarrier(ctx, "me", { trackingCompany: "Other", trackingNumbers: ["1"] })).toBe("smsa");
+    expect(fulfillmentCarrier(ctx, "me", { trackingCompany: null, trackingNumbers: ["1"] })).toBe("smsa");
+    expect(fulfillmentCarrier(ctx, "me", { trackingCompany: "Aramex", trackingNumbers: ["1"] })).toBeNull();
+    expect(fulfillmentCarrier(ctx, "me", { trackingCompany: null, trackingNumbers: ["https://x.y/z"] })).toBeNull();
   });
 });

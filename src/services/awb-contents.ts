@@ -21,6 +21,7 @@
  * Reads: queue.view. Confirm: awb.contents (Admin, Operations Specialist, Logistics).
  * No personal data is read or written: SKUs, quantities, AWBs and order numbers only.
  */
+import { trackingKey } from "@/domain/awb";
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { DB, Executor } from "@/db/client";
 import * as s from "@/db/schema";
@@ -155,12 +156,12 @@ export function prefillFromFulfillments(
   lines: { id: string; shopifyLineId: string }[],
   obs: Pick<ObRow, "lineId" | "componentSku" | "qtyPerUnit">[],
 ): { prefill: AwbContentsLine[]; shared: boolean } {
-  const target = awb.trim().toUpperCase();
+  const target = trackingKey(awb);
   const lineByShopify = new Map(lines.map((l) => [l.shopifyLineId, l.id]));
   const out = new Map<string, AwbContentsLine>();
   let shared = false;
   for (const f of fulfillments) {
-    const nums = [...new Set(f.trackingNumbers.map((n) => n.trim().toUpperCase()).filter(Boolean))];
+    const nums = [...new Set(f.trackingNumbers.map((n) => trackingKey(n)).filter(Boolean))];
     const idx = nums.indexOf(target);
     if (idx < 0) continue;
     if (nums.length > 1) shared = true;
@@ -300,7 +301,7 @@ export async function listUnconfirmedAwbs(db: DB | Executor, actor: Actor, opts:
     );
     const openBy = new Map(owed.map((o) => [o.sku.toUpperCase(), o.open]));
     const capped = prefill.map((l) => ({ sku: l.sku, qty: Math.min(l.qty, openBy.get(l.sku.toUpperCase()) ?? 0) })).filter((l) => l.qty > 0);
-    const carrying = oFuls.find((f) => f.trackingNumbers.some((t) => t.trim().toUpperCase() === p.awb));
+    const carrying = oFuls.find((f) => f.trackingNumbers.some((t) => trackingKey(t) === p.awb));
     const otherAwbs = [...new Set(queued.filter((q) => q.orderId === p.orderId && q.awb !== p.awb).map((q) => q.awb))].sort();
     return { ...p, shopifyStatus: carrying?.displayStatus ?? null, prefill: capped, prefillShared: shared, owed, otherAwbs };
   });

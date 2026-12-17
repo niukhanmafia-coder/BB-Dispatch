@@ -7,6 +7,7 @@ import { env } from "@/lib/env";
 import { getDb } from "@/db/client";
 import { log } from "@/lib/log";
 import { schedule, workOnce } from "./jobs";
+import { finishTick, startTick } from "@/services/scheduler";
 
 const workerId = `${hostname()}:${process.pid}`;
 let stopping = false;
@@ -22,6 +23,8 @@ async function main() {
         lastTick = Date.now();
         const created = await schedule(db, new Date(), e.SYNC_INTERVAL_MINUTES);
         if (created.length) log.info("scheduled", { created });
+        // Settings → "Last automatic sync" counts the worker's scheduling rounds too.
+        await finishTick(db, await startTick(db, "worker", false), { jobsRun: 0, created, ms: 0 });
       }
       let worked = 0;
       while (!stopping && worked < 10 && (await workOnce(db, workerId))) worked++;

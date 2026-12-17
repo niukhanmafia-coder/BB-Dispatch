@@ -17,7 +17,7 @@ import { planSplit } from "@/domain/splits";
 import { proposeRestockAllocation, isWasherSku } from "@/domain/washers";
 import { paymentCleared } from "@/domain/eligibility";
 import { validateCalendarConfig } from "@/domain/calendar";
-import { ensureParcel, remapEvents } from "@/sync/writer";
+import { applyStatusMappings, ensureParcel } from "@/sync/writer";
 import { audit } from "./audit";
 import { requireCan, requireStore, ValidationError, type Actor } from "./actor";
 import { can, ROLE_LABEL } from "@/auth/rbac";
@@ -524,11 +524,12 @@ export async function setStatusMapping(db: DB, actor: Actor, input: { carrier: s
     const [old] = await tx.select().from(s.statusMappings).where(and(eq(s.statusMappings.carrier, input.carrier), eq(s.statusMappings.rawCode, rawCode)));
     const v = { carrier: input.carrier, rawCode, mappedStatus: input.mappedStatus, verified: input.verified, source, verifiedBy: input.verified ? actor.id : null, verifiedAt: input.verified ? new Date() : null };
     await tx.insert(s.statusMappings).values(v).onConflictDoUpdate({ target: [s.statusMappings.carrier, s.statusMappings.rawCode], set: v });
-    await remapEvents(tx, input.carrier, rawCode, input.mappedStatus, input.verified);
     await tx
       .update(s.reviewCases)
       .set({ status: "resolved", resolvedAt: new Date(), resolvedBy: actor.id, resolution: `Mapped to ${input.mappedStatus}${input.verified ? " (verified)" : " (unverified)"}` })
       .where(and(eq(s.reviewCases.dedupeKey, `unmapped:${input.carrier}:${rawCode}`), inArray(s.reviewCases.status, ["open", "in_progress"])));
+    // Every stored scan of this carrier follows the current mappings (batched, idempotent).
+    await applyStatusMappings(tx, { carrier: input.carrier });
     await audit(tx, { actorUserId: actor.id, actorLabel: actor.name, action: "status_mapping", entityType: "status_mapping", entityId: `${input.carrier}:${rawCode}`, oldValue: old ?? null, newValue: v });
   });
   await reconcile(db);

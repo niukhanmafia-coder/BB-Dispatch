@@ -103,7 +103,7 @@ Full steps: docs/DEPLOY.md §3–§4. In short:
 
 1. **First sign-in** as the bootstrap admin (`BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD`).
 2. **Remove `BOOTSTRAP_ADMIN_PASSWORD`** from Vercel and redeploy.
-3. **15-minute sync:** add `CRON_SECRET` (the same value as in Vercel) as a GitHub Actions repository secret (Settings → Secrets and variables → Actions). `.github/workflows/sync.yml` then calls `/api/cron/tick` every 15 minutes; Vercel Hobby's own cron only runs once a day. GitHub turns this schedule off in a public repository after 60 days without commits — if the stores show **Stale**, open Actions → "Sync (every 15 minutes)" → **Enable workflow** (or make the repository private).
+3. **Automatic sync (every 5 minutes):** run the Supabase SQL in docs/DEPLOY.md §3a once. It enables `pg_cron` + `pg_net`, creates a scheduler key inside Postgres (kept only in Supabase Vault; the app stores its SHA-256 in `scheduler_keys`) and calls `/api/cron/tick` every 5 minutes. Vercel's own cron still runs once a day as a backstop; the GitHub Actions workflow is optional (`CRON_SECRET` repository secret). Settings → Connections shows "Last automatic sync" and warns when none ran in the last 30 minutes; docs/DEPLOY.md §3c lists what to check then.
 4. **Settings → Connections → Sync now** for Shopify ME, Shopify KSA, SMSA UAE and SMSA KSA. The first Shopify import reads orders placed in the last 60 days only (`OPS_WINDOW_DAYS`, default 60); Dispatch imports, tracks and shows only those orders, and older ones are kept but hidden and not tracked. It saves its place every page, so a large store takes several presses or ticks: the button says **Continue sync** and the row shows "Importing … N orders so far" until each source shows **Live** with a recent "Last success". Orders that could not be read completely are listed on the row and re-read on their own.
 5. **Create the Logistics and Operations Specialist users** in Settings → Users (stores ME + KSA).
 
@@ -139,7 +139,11 @@ What the team sees: the order page (opened from a board card) has the order's **
 ### 2. SMSA
 
 - Base URL, auth header and status-code list for the UAE and KSA accounts, in writing.
-- Then set `SMSA_ENDPOINT_VERIFIED=true` and verify the pickup codes in Settings → Status mappings.
+- The scan codes seen in live tracking are mapped and verified from SMSA's own descriptions
+  (release 0012, `src/domain/smsa-status-codes.ts`). Still to confirm: "RTOPS" (Collected from
+  Retail, left unverified) and any new code that raises an "Unmapped carrier status" check.
+- A mapping saved in Settings → Status mappings re-maps every stored scan of that carrier at
+  once; a mapping changed any other way (SQL) reaches the stored scans on the next carrier sync.
 
 ### 3. GeoHaul
 

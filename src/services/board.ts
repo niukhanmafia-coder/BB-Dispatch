@@ -491,6 +491,27 @@ export function needsActionSort(a: BoardRow, b: BoardRow) {
 
 const FRESH_RANK: Record<string, number> = { Live: 0, Demo: 0, "Coverage incomplete": 2, Stale: 3, Error: 3, "Not connected": 4 };
 
+/**
+ * The "Live tracking from SMSA isn't confirmed yet" banner. Only live SMSA accounts count:
+ * GeoHaul has no API here (its progress is Shopify's own fulfilment status). SMSA tracking is
+ * confirmed either by the owner (SMSA_ENDPOINT_VERIFIED) or by observation: verified mappings
+ * exist for SMSA's pickup and delivered scans and every live SMSA account has completed a
+ * tracking round.
+ */
+async function smsaTrackingUnconfirmed(db: DB, conns: (typeof s.sourceConnections.$inferSelect)[]): Promise<boolean> {
+  const smsaLive = conns.filter((c) => c.kind === "smsa" && c.mode === "live");
+  if (!smsaLive.length) return false;
+  const smsaFlag = process.env.SMSA_ENDPOINT_VERIFIED === "true" || process.env.SMSA_ENDPOINT_VERIFIED === "1";
+  if (smsaFlag && smsaLive.every((c) => c.endpointVerified)) return false;
+  if (!smsaLive.every((c) => c.lastSuccessAt)) return true;
+  const verified = await db
+    .select({ status: s.statusMappings.mappedStatus })
+    .from(s.statusMappings)
+    .where(and(eq(s.statusMappings.carrier, "smsa"), eq(s.statusMappings.verified, true), inArray(s.statusMappings.mappedStatus, ["picked_up", "delivered"])));
+  const statuses = new Set(verified.map((v) => v.status));
+  return !(statuses.has("picked_up") && statuses.has("delivered"));
+}
+
 export async function boardBanners(db: DB, storeIds: string[], now: Date): Promise<BoardResult["banners"]> {
   const conns = await db.select().from(s.sourceConnections);
   // A carrier connection counts for the stores its carrier account ships for (GeoHaul: KSA).
@@ -504,11 +525,9 @@ export async function boardBanners(db: DB, storeIds: string[], now: Date): Promi
     const ats = cs.map((c) => c.lastSuccessAt).filter((d): d is Date => !!d);
     return [{ kind, label: worst, at: ats.length ? new Date(Math.min(...ats.map((d) => d.getTime()))) : null }];
   });
-  const carriersLive = conns.filter((c) => (c.kind === "smsa" || c.kind === "geohaul") && c.mode === "live");
-  const smsaFlag = process.env.SMSA_ENDPOINT_VERIFIED === "true" || process.env.SMSA_ENDPOINT_VERIFIED === "1";
   return {
     demo: isDemoMode() || conns.some((c) => c.mode === "demo"),
-    trackingUnverified: carriersLive.some((c) => !c.endpointVerified || (c.kind === "smsa" && !smsaFlag)),
+    trackingUnverified: await smsaTrackingUnconfirmed(db, conns),
     staleStores: conns
       .filter((c) => c.kind === "shopify" && c.storeId && storeIds.includes(c.storeId))
       .filter((c) => {

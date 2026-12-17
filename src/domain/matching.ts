@@ -7,6 +7,7 @@
  * Never by customer name, date similarity, partial order number, or SKU alone.
  * Disagreement or multiplicity → review with full candidate details retained.
  */
+import { trackingKey } from "./awb";
 
 export interface OrderCandidate {
   orderId: string;
@@ -55,7 +56,7 @@ export function parseReference(ref: string, accountStoreIds: string[], prefixes:
 }
 
 export function matchParcel(input: MatchInput, index: MatchIndex): MatchResult {
-  const tracking = (index.byTracking.get(input.awb.trim().toUpperCase()) ?? []).filter((c) => input.accountStoreIds.includes(c.storeId));
+  const tracking = (index.byTracking.get(trackingKey(input.awb)) ?? []).filter((c) => input.accountStoreIds.includes(c.storeId));
   let refCandidates: OrderCandidate[] = [];
   if (input.reference && input.reference.trim()) {
     const { storeId, number } = parseReference(input.reference, input.accountStoreIds, input.referencePrefixes);
@@ -108,8 +109,10 @@ export function buildMatchIndex(
     const c = byId.get(f.orderId);
     if (!c) continue;
     for (const t of f.trackingNumbers) {
-      const k = t.trim().toUpperCase();
-      byTracking.set(k, [...(byTracking.get(k) ?? []), c]);
+      // The same cleaning as the parcel's AWB (src/domain/awb.ts), so "2312 3456 7890" matches.
+      const k = trackingKey(t);
+      const list = byTracking.get(k) ?? [];
+      if (!list.some((x) => x.orderId === c.orderId)) byTracking.set(k, [...list, c]);
     }
   }
   return { byNumber, byTracking };

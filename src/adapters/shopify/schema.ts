@@ -124,6 +124,12 @@ const costExtensions = z
   .partial()
   .optional();
 
+export const nodesResponse = z.object({
+  data: z.object({ nodes: z.array(z.unknown().nullable()) }).nullable().optional(),
+  errors: z.array(z.object({ message: z.string(), extensions: z.record(z.string(), z.unknown()).optional() })).optional(),
+  extensions: costExtensions,
+});
+
 export const orderResponse = z.object({
   data: z.object({ order: z.unknown().nullable() }).nullable().optional(),
   errors: z.array(z.object({ message: z.string(), extensions: z.record(z.string(), z.unknown()).optional() })).optional(),

@@ -18,7 +18,8 @@ import * as s from "@/db/schema";
 import { Badge, Card, Empty, FreshPill, Forbidden, PageHeader, Time, btn, cx, input, label, link, tbl } from "@/components/ui";
 import { hiddenOpenOrdersCount, requestNow } from "@/services/board";
 import { staticGate } from "@/services/tracking";
-import { MAPPABLE_STATUSES, STATUS_BOARD_EFFECT, STATUS_TEXT, unmappedStatusCodes } from "@/services/settings";
+import { MAPPABLE_STATUSES, STATUS_BOARD_EFFECT, STATUS_TEXT, statusCodeOverview, unmappedStatusCodes } from "@/services/settings";
+import { automaticSyncStatus, AUTOMATIC_TICK_OVERDUE_MIN, tickCallerLabel } from "@/services/scheduler";
 import { canOpenSettings } from "@/lib/nav";
 import { appVersion } from "@/lib/version";
 import { opsWindowDays, opsWindowNote, opsWindowText } from "@/domain/window";
@@ -66,6 +67,9 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
     db.select({ id: s.warehouses.id, name: s.warehouses.name }).from(s.warehouses),
     db.select({ id: s.carrierAccounts.id, label: s.carrierAccounts.label, warehouseId: s.carrierAccounts.warehouseId, storeIds: s.carrierAccounts.storeIds }).from(s.carrierAccounts),
   ]);
+  const [codes, autoSync] = await Promise.all([statusCodeOverview(db), automaticSyncStatus(db)]);
+  const codesUnmapped = codes.filter((c) => !c.mapping && c.events > 0).length;
+  const codesUnverified = codes.filter((c) => c.mapping && !c.mapping.verified && c.events > 0).length;
   const [users, cfg, unmapped, hiddenOld] = await Promise.all([
     perm("admin.users") || perm("admin.tokens") ? usersList(db) : Promise.resolve([]),
     perm("admin.tokens") || perm("admin.components") ? adminConfig(db) : Promise.resolve(null),
@@ -136,6 +140,24 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
       )}
 
       <Card title="Connections" id="connections" flush>
+        <div className="border-b border-line-2 px-5 py-3 text-sm" role="status" aria-label="Automatic sync">
+          {autoSync.overdue ? (
+            <p className={note}>
+              <strong className="font-semibold">No automatic sync has run in the last {AUTOMATIC_TICK_OVERDUE_MIN} minutes.</strong>{" "}
+              {autoSync.last ? <>The last one started <Time d={autoSync.last.at} /> ({tickCallerLabel(autoSync.last.via)}){autoSync.last.error ? " and failed" : ""}.</> : "None has ever been recorded."}{" "}
+              Orders and tracking only update when someone presses “Sync now” until the scheduler runs again (see docs/DEPLOY.md §3, “Automatic sync”).
+            </p>
+          ) : (
+            <p className="text-ink-3">
+              <span className="font-medium text-ink">Last automatic sync:</span> <Time d={autoSync.last!.at} /> via {tickCallerLabel(autoSync.last!.via)}
+              {autoSync.last!.error ? <span className="text-[#a1231f]"> — failed: {autoSync.last!.error}</span> : autoSync.last!.finished ? ` — ${autoSync.last!.jobsRun} job(s) in ${Math.round((autoSync.last!.ms ?? 0) / 1000)} s` : " — running"}
+              <span className="text-muted"> · {autoSync.lastHour} in the last hour, {autoSync.lastDay} in the last 24 h</span>
+            </p>
+          )}
+          {perm("admin.credentials") && autoSync.keys.length > 0 && (
+            <p className="mt-1 text-xs text-muted">Scheduler keys: {autoSync.keys.map((k) => `${k.label} (last used ${k.lastUsedAt ? formatInZone(k.lastUsedAt) : "never"})`).join(", ")}</p>
+          )}
+        </div>
         <div className="relative overflow-x-auto">
           <table className={cx(tbl.table, "min-w-[720px]")}>
             <caption className="sr-only">Store and carrier connections</caption>
@@ -162,7 +184,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
             </tbody>
           </table>
         </div>
-        <p className="border-t border-line-2 px-5 py-3 text-xs text-muted">“Not connected” means the source has not synced yet or has no credentials on the server. Each sync runs for up to about 35 seconds and saves its progress; a large first import continues on the next sync (every 15 minutes, or press “Continue sync”).</p>
+        <p className="border-t border-line-2 px-5 py-3 text-xs text-muted">“Not connected” means the source has not synced yet or has no credentials on the server. Each sync runs for up to about 35 seconds and saves its progress; a large first import continues on the next sync (the automatic sync runs every few minutes, or press “Continue sync”).</p>
         <details className="border-t border-line-2 px-5 py-3">
           <summary className={summaryCls}>Recent sync runs</summary>
           <div className="relative mt-3 overflow-x-auto">
@@ -251,22 +273,49 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
           </ul>
         )}
 
-        <details className="border-t border-line-2 px-5 py-3" open={!unmapped.length}>
-          <summary className={summaryCls}>All mapped codes ({d.mappings.length})</summary>
+        <details className="border-t border-line-2 px-5 py-3" open>
+          <summary className={summaryCls}>
+            All status codes ({codes.length}){codesUnmapped ? ` · ${codesUnmapped} not mapped` : ""}{codesUnverified ? ` · ${codesUnverified} not verified` : ""}
+          </summary>
+          <p className="mt-2 text-xs text-muted">Codes not mapped come first, then codes not verified yet. “Carrier says” is the carrier’s own wording from tracking.</p>
           <div className="relative mt-3 overflow-x-auto">
-            <table className={cx(tbl.table, "min-w-[600px]")}>
-              <caption className="sr-only">Carrier status code mappings</caption>
-              <thead><tr><th className={tbl.th}>Carrier</th><th className={tbl.th}>Code</th><th className={tbl.th}>Step</th><th className={tbl.th}>On the board</th><th className={tbl.th}>Verified</th></tr></thead>
+            <table className={cx(tbl.table, "min-w-[860px]")}>
+              <caption className="sr-only">Carrier status codes, their descriptions, scan counts and mappings</caption>
+              <thead><tr><th className={tbl.th}>Carrier</th><th className={tbl.th}>Code</th><th className={tbl.th}>Carrier says</th><th className={cx(tbl.th, "text-right")}>Scans</th><th className={tbl.th}>Step</th><th className={tbl.th}>On the board</th><th className={tbl.th}>Verified</th>{perm("admin.mappings") && <th className={tbl.th}><span className="sr-only">Edit</span></th>}</tr></thead>
               <tbody>
-                {d.mappings.map((m) => (
-                  <tr key={m.id} className="hover:bg-pane">
-                    <td className={tbl.td}>{carrierName(m.carrier)}</td>
-                    <td className={cx(tbl.td, "font-mono text-xs text-ink")}>{m.rawCode}</td>
-                    <td className={tbl.td}>{STATUS_TEXT[m.mappedStatus] ?? m.mappedStatus}</td>
-                    <td className={cx(tbl.td, "text-xs text-ink-3")}>{m.verified ? (STATUS_BOARD_EFFECT[m.mappedStatus] ?? "No change") : "No change until verified"}</td>
-                    <td className={tbl.td}>{m.verified ? <Badge tone="green">verified</Badge> : <Badge tone="amber">unverified</Badge>}</td>
-                  </tr>
-                ))}
+                {codes.map((m) => {
+                  const idp = `sc-${m.carrier}-${m.rawCode}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+                  return (
+                    <tr key={`${m.carrier}:${m.rawCode}`} className="align-top hover:bg-pane">
+                      <td className={tbl.td}>{carrierName(m.carrier)}</td>
+                      <td className={cx(tbl.td, "font-mono text-xs text-ink")}>{m.rawCode}</td>
+                      {/* Carrier wording: data from the carrier, shown as plain text. */}
+                      <td className={cx(tbl.td, "max-w-xs break-words text-xs text-ink-3")}>{m.description ?? <span className="text-muted">—</span>}</td>
+                      <td className={cx(tbl.td, "tabular whitespace-nowrap text-right text-xs")}>{m.events}<div className="text-muted">{m.parcels} parcel{m.parcels === 1 ? "" : "s"}</div></td>
+                      <td className={tbl.td}>{m.mapping ? (STATUS_TEXT[m.mapping.mappedStatus] ?? m.mapping.mappedStatus) : <Badge tone="red">not mapped</Badge>}</td>
+                      <td className={cx(tbl.td, "text-xs text-ink-3")}>{m.mapping?.verified ? (STATUS_BOARD_EFFECT[m.mapping.mappedStatus] ?? "No change") : m.mapping ? "No change until verified" : "No change until mapped"}</td>
+                      <td className={tbl.td}>{m.mapping ? (m.mapping.verified ? <Badge tone="green">verified</Badge> : <Badge tone="amber">unverified</Badge>) : <span className="text-muted">—</span>}</td>
+                      {perm("admin.mappings") && (
+                        <td className={tbl.td}>
+                          <details>
+                            <summary className={cx(btn.small, "cursor-pointer list-none [&::-webkit-details-marker]:hidden")}>{m.mapping ? (m.mapping.verified ? "Edit" : "Verify / edit") : "Map"}</summary>
+                            <ActionForm action={act.statusMappingAction} submit="Save mapping" submitClassName={btn.small} className="mt-2 w-72 space-y-2 rounded-lg border border-line bg-pane p-3 text-xs">
+                              <input type="hidden" name="carrier" value={m.carrier} />
+                              <input type="hidden" name="rawCode" value={m.rawCode} />
+                              <label className={label} htmlFor={`${idp}-m`}>Step</label>
+                              <select id={`${idp}-m`} name="mappedStatus" className={input} defaultValue={m.mapping?.mappedStatus ?? "unknown"}>
+                                {MAPPABLE_STATUSES.map((x) => <option key={x} value={x}>{STATUS_TEXT[x]} → board: {STATUS_BOARD_EFFECT[x]}</option>)}
+                              </select>
+                              <label className={label} htmlFor={`${idp}-s`}>Where this meaning comes from</label>
+                              <input id={`${idp}-s`} name="source" required minLength={5} maxLength={200} className={input} defaultValue={m.mapping?.source ?? ""} placeholder="SMSA status list, email of 12 Dec" />
+                              <label className="flex items-center gap-2 text-ink-3"><input type="checkbox" name="verified" value="1" defaultChecked={m.mapping?.verified ?? false} className="size-4 accent-accent" /> Verified</label>
+                            </ActionForm>
+                          </details>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

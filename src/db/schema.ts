@@ -123,6 +123,46 @@ export const apiTokens = pgTable("api_tokens", {
   createdAt: createdAt(),
 });
 
+/**
+ * Bearer keys a scheduler (Supabase pg_cron + pg_net) sends to GET /api/cron/tick, besides
+ * CRON_SECRET. Only the SHA-256 (hex) of a key is stored here; the key itself is generated
+ * inside Postgres and kept only in Supabase Vault (docs/DEPLOY.md §3), so it is never typed,
+ * pasted, logged or returned. A revoked key is refused at once.
+ */
+export const schedulerKeys = pgTable("scheduler_keys", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  label: text("label").notNull(),
+  keySha256: text("key_sha256").notNull().unique(),
+  /** Last accepted tick (written at most once a minute). */
+  lastUsedAt: ts("last_used_at"),
+  revokedAt: ts("revoked_at"),
+  createdAt: createdAt(),
+});
+
+/**
+ * One row per authorised automatic tick (src/app/api/cron/tick/route.ts): when it ran, which
+ * caller (pg_cron key label, Vercel cron, GitHub Actions …), what it did (job count, time) and
+ * whether it failed. Settings shows the latest one ("Last automatic sync"); no secrets, no
+ * customer data. Pruned to 14 days by the daily prune job.
+ */
+export const schedulerTicks = pgTable(
+  "scheduler_ticks",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    startedAt: ts("started_at").notNull().defaultNow(),
+    finishedAt: ts("finished_at"),
+    /** 'key:<label>' (scheduler key) or 'cron_secret:<caller>' (vercel-cron, github, other). */
+    via: text("via").notNull(),
+    daily: boolean("daily").notNull().default(false),
+    jobsRun: integer("jobs_run").notNull().default(0),
+    created: jsonb("created").$type<string[]>().notNull().default([]),
+    ms: integer("ms"),
+    /** Error class/message of a tick that failed (no secrets). */
+    error: text("error"),
+  },
+  (t) => [index("scheduler_ticks_started_idx").on(t.startedAt)],
+);
+
 // ---------------------------------------------------------------------------
 // Network: warehouses, carriers, lanes, calendars
 // ---------------------------------------------------------------------------
@@ -264,6 +304,11 @@ export const sourceConnections = pgTable("source_connections", {
   syncPassQuery: text("sync_pass_query"),
   /** Lower bound of the time-window step (updated_at:>=). */
   syncPassSince: ts("sync_pass_since"),
+  /**
+   * The created_at floor sent to Shopify for this pass, fixed when the pass starts so a pass that
+   * continues on a later day keeps its page position (the writer still applies today's window).
+   */
+  syncPassCreatedSince: ts("sync_pass_created_since"),
   syncPassStartedAt: ts("sync_pass_started_at"),
   /** Running max order updatedAt of the window step — becomes the watermark when the pass completes. */
   syncPassMaxUpdatedAt: ts("sync_pass_max_updated_at"),
@@ -382,6 +427,8 @@ export const orders = pgTable(
     tags: jsonb("tags").$type<string[]>().notNull().default([]),
     preorderMeta: jsonb("preorder_meta").$type<Record<string, string> | null>(),
     sourceHash: text("source_hash"),
+    /** Last time this order was read from Shopify by the periodic re-check of open orders (src/sync/engine.ts). */
+    shopifyCheckedAt: ts("shopify_checked_at"),
     importedVia: text("imported_via").$type<"api" | "csv_import" | "fixture">().notNull().default("api"),
     lastSyncRunId: uuid("last_sync_run_id"),
     createdAt: createdAt(),

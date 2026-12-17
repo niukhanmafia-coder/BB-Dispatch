@@ -164,7 +164,7 @@ Sign in as the bootstrap admin, create the team's users under **Settings → Use
 
 ## Vercel + Supabase
 
-See [docs/DEPLOY.md](docs/DEPLOY.md): Next.js on Vercel (bom1) with Supabase Postgres through the transaction pooler; the build applies migrations, `/api/cron/tick` runs scheduled jobs.
+See [docs/DEPLOY.md](docs/DEPLOY.md): Next.js on Vercel (bom1) with Supabase Postgres through the transaction pooler; the build applies migrations, `/api/cron/tick` runs scheduled jobs, called every 5 minutes by Supabase `pg_cron` + `pg_net` with a scheduler key kept in Supabase Vault (DEPLOY.md §3).
 
 Migrations of this version: `0010_ops_board_pivot` adds the task-card, document, pre-order SKU and chat tables (additive only, RLS on); `0011_reread_shopify_window` re-reads every Shopify order of the window once, so earlier orders get the KSA / GeoHaul rules. Nothing is dropped. After deploying, delete `ANTHROPIC_API_KEY`, `ALEX_ENABLED`, `ALEX_MODEL` and the other `ALEX_*` / `TDAI_*` variables from Vercel.
 

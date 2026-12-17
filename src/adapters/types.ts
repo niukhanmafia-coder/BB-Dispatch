@@ -103,11 +103,28 @@ export interface FetchOrdersArgs {
   pageSize: number;
   /** Epoch ms by which the call must be finished (run time budget); see SyncBudgetError. */
   deadline?: number;
+  /** Most recently changed first (first imports, full re-reads); default oldest first. */
+  newestFirst?: boolean;
+}
+
+/** Orders re-read by ID (src/sync/engine.ts recheckOpenOrders). */
+export interface OrdersByIdResult {
+  orders: NormalizedOrder[];
+  /** IDs the source answered with no order (deleted, or not an order). */
+  missing: string[];
+  /** The run's time ran out part-way: the IDs in neither list were not read. */
+  budgetExhausted?: boolean;
 }
 
 export interface CallOptions {
   /** Epoch ms by which the call must be over (run time budget); see SyncBudgetError. */
   deadline?: number;
+  /**
+   * Carrier checks only: the check runs before tracking (sync), not for the Settings
+   * credential check. Only a refused key fails it then; any other problem with the carrier's
+   * auxiliary endpoints is a coverage note, because the tracking call itself is the real test.
+   */
+  forTracking?: boolean;
 }
 
 export interface ShopifySource {
@@ -115,8 +132,10 @@ export interface ShopifySource {
   readonly mode: "live" | "demo";
   /** Throws SyncBudgetError (not a failed check) when the deadline leaves no time for it. */
   checkConnection(opts?: CallOptions): Promise<ConnectionCheck>;
-  /** Orders matching the filters, ascending by updatedAt. */
+  /** Orders matching the filters, by updatedAt (ascending, or descending with newestFirst). */
   fetchOrdersPage(args: FetchOrdersArgs): Promise<OrdersPage>;
+  /** Re-read several orders by their Shopify GIDs (list-query nested sizes; large orders re-read alone). */
+  fetchOrdersByIds?(ids: string[], opts?: CallOptions): Promise<OrdersByIdResult>;
   /**
    * Re-read one order by its Shopify GID with the largest nested page sizes (orders that
    * were rejected or incomplete in a list page). `order: null` = not found.

@@ -3,7 +3,7 @@
  * validation and normalizer as the live adapter, so demo data exercises the real path.
  */
 import { SourceHttpError } from "../http";
-import type { ConnectionCheck, FetchOrdersArgs, NormalizedOrder, OrdersPage, ShopifySource } from "../types";
+import type { CallOptions, ConnectionCheck, FetchOrdersArgs, NormalizedOrder, OrdersByIdResult, OrdersPage, ShopifySource } from "../types";
 import { normalizeShopifyOrder, type ShopifyNormalizeConfig } from "./normalize";
 import { rawOrder } from "./schema";
 
@@ -44,6 +44,17 @@ export class FixtureShopifySource implements ShopifySource {
     return { order: normalizeShopifyOrder(r.data, this.normalize) };
   }
 
+  async fetchOrdersByIds(ids: string[], _opts?: CallOptions): Promise<OrdersByIdResult> {
+    this.calls++;
+    const out: OrdersByIdResult = { orders: [], missing: [] };
+    for (const id of ids) {
+      const r = await this.fetchOrder(id);
+      if (r.order) out.orders.push(r.order);
+      else out.missing.push(id);
+    }
+    return out;
+  }
+
   async fetchOrdersPage(args: FetchOrdersArgs): Promise<OrdersPage> {
     this.calls++;
     if (this.failMode && this.calls > this.failAfterPages) {
@@ -59,7 +70,7 @@ export class FixtureShopifySource implements ShopifySource {
         if (this.coverage.oldestReadable && new Date((n as { createdAt: string }).createdAt) < this.coverage.oldestReadable) return false;
         return true;
       })
-      .sort((a, b) => (a as { updatedAt: string }).updatedAt.localeCompare((b as { updatedAt: string }).updatedAt));
+      .sort((a, b) => (args.newestFirst ? -1 : 1) * (a as { updatedAt: string }).updatedAt.localeCompare((b as { updatedAt: string }).updatedAt));
     const start = args.cursor ? Number(args.cursor) : 0;
     const slice = sorted.slice(start, start + args.pageSize);
     const orders: OrdersPage["orders"] = [];

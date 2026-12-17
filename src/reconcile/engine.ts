@@ -12,7 +12,7 @@
  * that would rewrite history). The screens hide them.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { and, eq, inArray, isNotNull, ne, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { DB, Executor } from "@/db/client";
 import * as s from "@/db/schema";
 import { assignRun, computeDueBy, cutoffAt, nextWorkingDay, pickCalendarVersion, type CalendarVersion } from "@/domain/calendar";
@@ -25,7 +25,7 @@ import { deriveStatus } from "@/domain/status";
 import { localDate, OPS_TZ } from "@/domain/time";
 import { opsWindowStart } from "@/domain/window";
 import { declaredValueCheck, shopifyFulfilledWasherCheck } from "@/domain/washers";
-import { audit } from "@/services/audit";
+import { audit, type AuditEntry } from "@/services/audit";
 import { CASE_DEFAULTS, upsertCase, type CaseInput } from "./cases";
 
 export interface ReconcileSummary {
@@ -61,6 +61,39 @@ export async function reconcile(db: DB, opts: { now?: Date; force?: boolean } = 
   return db.transaction(async (tx) => reconcileTx(tx, now));
 }
 
+/** Rows per batched write (parcel states, audit rows). */
+const WRITE_BATCH = 500;
+
+interface ParcelPatch {
+  physicalState: s.CanonicalStatus | "booked";
+  handoverAt: Date | null;
+  handoverBasis: "carrier_scan" | "lead_reviewed_proof" | null;
+  handoverEventId: string | null;
+  deliveredAt: Date | null;
+  exceptionOpen: boolean;
+  latestEventAt: Date | null;
+  latestEventCode: string | null;
+  latestEventDescription: string | null;
+}
+
+/** Write derived parcel states, WRITE_BATCH rows per statement (one UPDATE … FROM (VALUES …)). */
+async function writeParcelStates(db: Executor, changes: { id: string; patch: ParcelPatch }[], now: Date) {
+  const iso = (d: Date | null) => (d ? d.toISOString() : null);
+  for (let i = 0; i < changes.length; i += WRITE_BATCH) {
+    const rows = changes.slice(i, i + WRITE_BATCH).map(
+      ({ id, patch: x }) =>
+        sql`(${id}::uuid, ${x.physicalState}::text, ${iso(x.handoverAt)}::timestamptz, ${x.handoverBasis}::text, ${x.handoverEventId}::uuid, ${iso(x.deliveredAt)}::timestamptz, ${x.exceptionOpen}::boolean, ${iso(x.latestEventAt)}::timestamptz, ${x.latestEventCode}::text, ${x.latestEventDescription}::text)`,
+    );
+    await db.execute(sql`
+      update parcels p set
+        physical_state = v.ps, handover_at = v.ho, handover_basis = v.hb, handover_event_id = v.he,
+        delivered_at = v.da, exception_open = v.eo, latest_event_at = v.la, latest_event_code = v.lc,
+        latest_event_description = v.ld, updated_at = ${now.toISOString()}::timestamptz
+      from (values ${sql.join(rows, sql`, `)}) as v(id, ps, ho, hb, he, da, eo, la, lc, ld)
+      where p.id = v.id`);
+  }
+}
+
 async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
   const detected: CaseInput[] = [];
 
@@ -92,11 +125,15 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     eventsByParcel.set(e.parcelId, list);
   }
   const parcelRefs = new Map<string, ParcelRef>();
+  // Changed parcels are written in batches after the loop: a status-mapping change can move
+  // every parcel at once (thousands of rows), which must fit one tick.
+  const parcelChanges: { id: string; patch: ParcelPatch }[] = [];
+  const handoverAudits: AuditEntry[] = [];
   for (const p of parcelRows) {
     const proof = proofRows.find((x) => x.parcelId === p.id);
     const proofAt = proof ? new Date(String((proof.metadata as { handoverAt?: string }).handoverAt ?? proof.submittedAt.toISOString())) : null;
     const der = derivePhysical(eventsByParcel.get(p.id) ?? [], proof && proofAt ? { at: proofAt, evidenceId: proof.id } : null);
-    const patch = {
+    const patch: ParcelPatch = {
       physicalState: der.physicalState,
       handoverAt: der.handoverAt,
       handoverBasis: der.handoverBasis,
@@ -113,11 +150,13 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
       +(p.deliveredAt ?? 0) !== +(patch.deliveredAt ?? 0) ||
       p.exceptionOpen !== patch.exceptionOpen ||
       +(p.latestEventAt ?? 0) !== +(patch.latestEventAt ?? 0) ||
+      p.latestEventCode !== patch.latestEventCode ||
+      p.handoverEventId !== patch.handoverEventId ||
       p.handoverBasis !== patch.handoverBasis
     ) {
-      await db.update(s.parcels).set({ ...patch, updatedAt: now }).where(eq(s.parcels.id, p.id));
+      parcelChanges.push({ id: p.id, patch });
       if (+(p.handoverAt ?? 0) !== +(patch.handoverAt ?? 0) && patch.handoverAt) {
-        await audit(db, { actorLabel: "system:reconcile", action: "handover_established", entityType: "parcel", entityId: p.id, storeId: p.storeId, oldValue: null, newValue: { at: patch.handoverAt, basis: patch.handoverBasis } });
+        handoverAudits.push({ actorLabel: "system:reconcile", action: "handover_established", entityType: "parcel", entityId: p.id, storeId: p.storeId, oldValue: null, newValue: { at: patch.handoverAt, basis: patch.handoverBasis } });
       }
     }
     Object.assign(p, patch);
@@ -133,6 +172,9 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
       hasOwnEvents: (eventsByParcel.get(p.id)?.length ?? 0) > 0,
     });
   }
+
+  await writeParcelStates(db, parcelChanges, now);
+  for (let i = 0; i < handoverAudits.length; i += WRITE_BATCH) await audit(db, handoverAudits.slice(i, i + WRITE_BATCH));
 
   // ---------- parcels: matching ----------
   const orderRows = await db.select().from(s.orders);
@@ -224,6 +266,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
   const blockingTypes = (Object.keys(CASE_DEFAULTS) as s.ReviewCaseType[]).filter((t) => CASE_DEFAULTS[t].blocking);
   let statusChanges = 0;
 
+  const statusAudits: AuditEntry[] = [];
   for (const ob of obRows) {
     const order = ordersById.get(ob.orderId);
     const line = linesById.get(ob.lineId);
@@ -337,7 +380,7 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
       await db.update(s.obligations).set({ ...next, reconciledAt: now, updatedAt: now }).where(eq(s.obligations.id, ob.id));
       if (ob.status !== next.status && ob.reconciledAt) {
         statusChanges++;
-        await audit(db, { actorLabel: "system:reconcile", action: "status_change", entityType: "obligation", entityId: ob.id, storeId: ob.storeId, oldValue: { status: ob.status, stillOwed: ob.stillOwedQty }, newValue: { status: next.status, stillOwed: next.stillOwedQty } });
+        statusAudits.push({ actorLabel: "system:reconcile", action: "status_change", entityType: "obligation", entityId: ob.id, storeId: ob.storeId, oldValue: { status: ob.status, stillOwed: ob.stillOwedQty }, newValue: { status: next.status, stillOwed: next.stillOwedQty } });
       }
     }
 
@@ -368,6 +411,8 @@ async function reconcileTx(db: Executor, now: Date): Promise<ReconcileSummary> {
     if (elig.eligible && dueBy && now > dueBy && q.stillOwed > 0 && st.status !== "needs_review")
       detected.push({ ...base, type: "missed_handover", dedupeKey: `missed:${ob.id}`, title: `${ref}: ${q.stillOwed} unit(s) missed handover deadline`, details: { dueBy, firstEligibleAt, stillOwed: q.stillOwed, booked: q.booked }, cause: `missed_handover:${order.laneId ?? "no-lane"}` });
   }
+
+  for (let i = 0; i < statusAudits.length; i += WRITE_BATCH) await audit(db, statusAudits.slice(i, i + WRITE_BATCH));
 
   // ---------- FPA-only declared value ----------
   for (const sp of splitRows.filter((x) => x.policyApplied === "fpa_washer_split" && x.shipNowAwb)) {

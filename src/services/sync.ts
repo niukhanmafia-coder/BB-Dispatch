@@ -4,7 +4,7 @@
  * resumable (src/sync/engine.ts), so it fits a 60 s serverless function.
  */
 import { errorText } from "@/lib/errors";
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, notInArray, or } from "drizzle-orm";
 import type { DB } from "@/db/client";
 import * as s from "@/db/schema";
 import { carrierSourceFor, resolveShopifySource } from "@/adapters/registry";
@@ -32,6 +32,8 @@ export interface SyncCallOptions extends BudgetOptions {
   actor?: Actor | null;
   demo?: DemoData | null;
   skipReconcile?: boolean;
+  /** Scheduled runs: least minutes between the starts of two carrier rounds (see runCarrierSync). */
+  minRoundGapMinutes?: number;
 }
 
 export async function syncConnection(db: DB, connectionId: string, opts: SyncCallOptions = {}): Promise<SyncOutcome | null> {
@@ -44,7 +46,7 @@ export async function syncConnection(db: DB, connectionId: string, opts: SyncCal
   const outcome =
     conn.kind === "shopify"
       ? await runShopifySync(db, await resolveShopifySource(db, conn, demo), { connectionId: conn.id, kind, triggeredBy: opts.actor?.id ?? null, ...budget })
-      : await runCarrierSync(db, carrierSourceFor(conn, demo), { kind, triggeredBy: opts.actor?.id ?? null, ...budget });
+      : await runCarrierSync(db, carrierSourceFor(conn, demo), { kind, triggeredBy: opts.actor?.id ?? null, minRoundGapMinutes: opts.minRoundGapMinutes, ...budget });
   if (!opts.skipReconcile) await reconcile(db);
   return outcome;
 }
@@ -80,7 +82,7 @@ export function describeOutcome(o: SyncOutcome | null, button?: "Sync now" | "Co
   if (o.status === "failed") return `Sync failed: ${o.error ?? "unknown error"}.${o.passRecords ? ` ${o.passRecords} orders imported so far are kept; the next sync continues.` : ""}`;
   if (o.inProgress) {
     const progress = o.notes.find((n) => / — continuing on the next sync$/.test(n));
-    const press = button ? `Press “${button}” to carry on now, or leave it to the 15-minute schedule.` : "It carries on with the 15-minute schedule.";
+    const press = button ? `Press “${button}” to carry on now, or leave it to the automatic sync.` : "It carries on with the automatic sync.";
     return `${progress ?? "Part done — continuing on the next sync"}. ${press}`;
   }
   if (o.needsReread) return `Up to date: ${o.passRecords ?? o.recordsSeen} read, ${o.recordsUpserted} updated. ${o.needsReread} order(s) could not be read completely — they are re-read on their own and listed on Carriers & sources.`;
@@ -140,19 +142,30 @@ export const MIN_SOURCE_MS = 5_000;
  * left at the end goes to Shopify imports still in progress. Sources reached after the
  * budget is used are skipped with a note; their saved progress means the next tick continues.
  */
-export async function syncAll(db: DB, opts: BudgetOptions & { skipReconcile?: boolean } = {}) {
+export async function syncAll(db: DB, opts: BudgetOptions & { skipReconcile?: boolean; minRoundGapMinutes?: number } = {}) {
   const clock = opts.clock ?? Date.now;
   const deadline = opts.deadline ?? clock() + (opts.budgetMs ?? syncTimeBudgetMs());
   const conns = await db.select().from(s.sourceConnections).where(inArray(s.sourceConnections.mode, ["live", "demo"]));
   const storeOrder = new Map((await db.select({ id: s.stores.id, sortOrder: s.stores.sortOrder }).from(s.stores)).map((x) => [x.id, x.sortOrder]));
   const kindRank = (c: (typeof conns)[number]) => (c.kind === "shopify" ? 0 : c.kind === "smsa" ? 1 : 2);
   const storeRank = (c: (typeof conns)[number]) => (c.kind === "shopify" ? (storeOrder.get(c.storeId ?? "") ?? 1_000) : 0);
-  const order = conns.filter((c) => c.kind !== "warehouse").sort((a, b) => kindRank(a) - kindRank(b) || storeRank(a) - storeRank(b) || a.id.localeCompare(b.id));
+  // A live carrier with no tracking API here (GeoHaul: its progress comes from Shopify's
+  // fulfilment status) gets no share of the tick and records no failed run every time.
+  const trackable = (c: (typeof conns)[number]) => {
+    if (c.mode !== "live" || c.kind !== "geohaul") return true;
+    try {
+      const caps = carrierSourceFor(c, null).capabilities;
+      return caps.trackByAwb || caps.listByDate || caps.trackByReference;
+    } catch {
+      return true;
+    }
+  };
+  const order = conns.filter((c) => c.kind !== "warehouse" && trackable(c)).sort((a, b) => kindRank(a) - kindRank(b) || storeRank(a) - storeRank(b) || a.id.localeCompare(b.id));
   const results: Record<string, SyncOutcome | null> = {};
   const skipped: string[] = [];
   const run = async (id: string, share: number) => {
     try {
-      results[id] = await syncConnection(db, id, { skipReconcile: true, deadline: Math.min(deadline, clock() + share), clock });
+      results[id] = await syncConnection(db, id, { skipReconcile: true, deadline: Math.min(deadline, clock() + share), clock, minRoundGapMinutes: opts.minRoundGapMinutes });
     } catch (e) {
       results[id] = null;
       log.error("sync failed", { connection: id, error: errorText(e, 300) });
@@ -180,12 +193,26 @@ export async function syncAll(db: DB, opts: BudgetOptions & { skipReconcile?: bo
   return { results, summary, skipped, notes };
 }
 
-/** True when a Shopify import is part-way through (the scheduler then keeps ticking it along). */
+/**
+ * True when a Shopify import, or a carrier tracking round, is part-way through: the scheduler
+ * then keeps ticking it along instead of waiting for the next interval. A carrier round counts
+ * only while its connection works (status not error / not connected), so a carrier whose key is
+ * refused, or that has no API here, does not make every tick run a sync.
+ */
 export async function syncPassInProgress(db: DB): Promise<boolean> {
   const rows = await db
     .select({ id: s.sourceConnections.id })
     .from(s.sourceConnections)
-    .where(and(inArray(s.sourceConnections.mode, ["live", "demo"]), eq(s.sourceConnections.kind, "shopify"), isNotNull(s.sourceConnections.syncPassStep)))
+    .where(
+      and(
+        inArray(s.sourceConnections.mode, ["live", "demo"]),
+        isNotNull(s.sourceConnections.syncPassStep),
+        or(
+          eq(s.sourceConnections.kind, "shopify"),
+          and(eq(s.sourceConnections.syncPassStep, CARRIER_ROUND), inArray(s.sourceConnections.kind, ["smsa", "geohaul"]), notInArray(s.sourceConnections.status, ["error", "not_connected"])),
+        ),
+      ),
+    )
     .limit(1);
   return rows.length > 0;
 }

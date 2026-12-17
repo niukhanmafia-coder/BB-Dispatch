@@ -49,10 +49,32 @@ export interface PhysicalDerivation {
   hasAnyEvents: boolean;
 }
 
+/**
+ * Tie-break for scans with the same time (e.g. "Out for delivery" and "Delivered" stamped in
+ * the same minute): the further-along status is the later one, so the result depends neither
+ * on arrival order nor on the order rows come back from the database.
+ */
+const STATUS_RANK: Record<CanonicalStatus, number> = {
+  unknown: 0,
+  notification: 1,
+  label_created: 2,
+  picked_up: 3,
+  in_transit: 4,
+  out_for_delivery: 5,
+  exception: 6,
+  delivery_failed: 7,
+  returned: 8,
+  delivered: 9,
+};
+
 function byTime(a: EventFact, b: EventFact) {
   const d = a.occurredAt.getTime() - b.occurredAt.getTime();
   if (d !== 0) return d;
-  return (a.receivedAt?.getTime() ?? 0) - (b.receivedAt?.getTime() ?? 0);
+  const k = (STATUS_RANK[a.mappedStatus] ?? 0) - (STATUS_RANK[b.mappedStatus] ?? 0);
+  if (k !== 0) return k;
+  const r = (a.receivedAt?.getTime() ?? 0) - (b.receivedAt?.getTime() ?? 0);
+  if (r !== 0) return r;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 export function derivePhysical(events: EventFact[], manual?: ManualHandover | null): PhysicalDerivation {
@@ -72,7 +94,10 @@ export function derivePhysical(events: EventFact[], manual?: ManualHandover | nu
     handoverBasis = "lead_reviewed_proof";
   }
 
-  const latest = verified.length ? verified[verified.length - 1] : null;
+  // "Label created" never takes a parcel back once the carrier has had it: a blank-type SMSA scan
+  // (stored as BLANK → label_created) dated after a pickup, delivery or return is ignored for state.
+  const stateEvents = possession ? verified.filter((e) => e.mappedStatus !== "label_created") : verified;
+  const latest = stateEvents.length ? stateEvents[stateEvents.length - 1] : null;
   let physicalState: PhysicalDerivation["physicalState"] = latest ? latest.mappedStatus : "booked";
   if (physicalState === "label_created") physicalState = "booked";
   // Lead-reviewed proof without any carrier possession scan → treat as handed over.

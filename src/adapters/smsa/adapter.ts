@@ -116,7 +116,8 @@ export class SmsaSource implements CarrierSource {
         fetchImpl: this.cfg.fetchImpl,
         sleep: this.cfg.sleep,
         ...limits,
-        maxRetries: Math.min(2, limits.maxRetries ?? 2),
+        // Before tracking, the catalogue is only a key check: one short try, so it never eats the run.
+        ...(opts.forTracking ? { maxRetries: 0, timeoutMs: Math.min(8_000, limits.timeoutMs ?? 8_000) } : { maxRetries: Math.min(2, limits.maxRetries ?? 2) }),
       });
       // SMSA accepted the key (HTTP 2xx with JSON). The status-code list is only a catalogue:
       // an unrecognised format is noted (structure only, no values) but does not block tracking.
@@ -133,14 +134,27 @@ export class SmsaSource implements CarrierSource {
       // Out of time is not a failed check: the run stops and the next one continues.
       if (e instanceof SyncBudgetError) throw e;
       const msg = e instanceof SourceHttpError && e.status === 401 ? "Unauthorized — check the API key and that it belongs to this environment (sandbox vs production)" : e instanceof Error ? e.message : String(e);
+      // Before tracking, only a refused key (401/403) stops the run. A status-list call that
+      // failed otherwise (5xx, timeout, network, odd reply) must not block tracking: the bulk
+      // tracking call is the real test, and its own failures are reported per AWB.
+      const refused = e instanceof SourceHttpError && (e.status === 401 || e.status === 403);
+      if (opts.forTracking && !refused) {
+        notes.unshift(`Status code list could not be read (${msg.slice(0, 160)}); tracking was tried anyway.`);
+        return { ok: true, status: "coverage_incomplete", identity: { baseUrl: this.cfg.baseUrl, statusCodes: 0 }, coverageNotes: notes, endpointVerified: this.cfg.endpointVerified };
+      }
       return { ok: false, status: "error", coverageNotes: notes, endpointVerified: this.cfg.endpointVerified, error: msg };
     }
   }
 
   async fetchStatusCatalogue(): Promise<{ code: string; description: string }[]> {
     const res = await httpJson<unknown>({ url: `${this.cfg.baseUrl}/api/track/statuslookup`, headers: this.headers(), fetchImpl: this.cfg.fetchImpl, sleep: this.cfg.sleep });
-    const list = z.array(z.object({ Code: z.string(), ScanDescEN: z.string().nullable().optional() })).parse(unwrapList(res.data) ?? res.data);
-    return list.map((c) => ({ code: c.Code, description: c.ScanDescEN ?? "" }));
+    // Tolerant: entries without a code are skipped instead of failing the whole list.
+    const entry = z.object({ Code: z.string(), ScanDescEN: z.string().nullable().optional() });
+    const list = unwrapList(res.data) ?? (Array.isArray(res.data) ? res.data : []);
+    return list.flatMap((x) => {
+      const c = entry.safeParse(x);
+      return c.success ? [{ code: c.data.Code, description: c.data.ScanDescEN ?? "" }] : [];
+    });
   }
 
   /** A lower batch size SMSA showed in this run (it refused a larger batch, then took a smaller one). */

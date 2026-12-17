@@ -12,6 +12,7 @@ import type { Executor } from "@/db/client";
 import * as s from "@/db/schema";
 import type { NormalizedOrder, NormalizedShipment } from "@/adapters/types";
 import { mapCarrierStatus } from "@/domain/handover";
+import { cleanTrackingNumber } from "@/domain/awb";
 import { isWasherSku } from "@/domain/washers";
 import { SHOPIFY_STATUS_CARRIERS, shopifyEventDedupeKey, shopifyFulfillmentEvents } from "@/domain/shopify-fulfillment-status";
 
@@ -79,20 +80,33 @@ export function componentsFor(ctx: RoutingContext, sku: string | null, title: st
 
 export function carrierFromCompany(company: string | null): s.Carrier | null {
   if (!company) return null;
-  if (/smsa/i.test(company)) return "smsa";
+  // "SMSA", "SMSA Express", "SMSAExpress", Arabic "سمسا".
+  if (/smsa|سمسا/i.test(company)) return "smsa";
   if (/geo\s*haul/i.test(company)) return "geohaul";
   return null;
 }
 
 /**
+ * Tracking companies that are real carriers this app does not track (no account here). Their
+ * AWBs are not given to the store's default carrier: SMSA would never know them, and the parcel
+ * would sit at "AWB created" for ever.
+ */
+const OTHER_CARRIERS = /\b(aramex|dhl|fed\s*ex|ups|usps|emirates\s*post|imile|naqel|j\s*&\s*t|jnt|saudi\s*post|spl|zajil|fetchr|quiqup|jeebly|ajex|aymakan|shipa|tnt|dpd|smile\s*express|bosta|redbox)\b/i;
+export function isOtherCarrierCompany(company: string | null): boolean {
+  return !!company && !carrierFromCompany(company) && OTHER_CARRIERS.test(company);
+}
+
+/**
  * Carrier of a Shopify fulfilment's AWB(s): the one its tracking company names; when it names
  * no known carrier (empty, "Other", a custom name) and the fulfilment has tracking numbers, the
- * store's default carrier (KSA: GeoHaul, whose Shopify app makes the KSA fulfilments).
+ * store's default carrier (ME: SMSA UAE; KSA: GeoHaul, whose Shopify app makes the KSA
+ * fulfilments). A named carrier this app does not track (Aramex, DHL …) gets no parcel.
  */
 export function fulfillmentCarrier(ctx: RoutingContext, storeId: string, f: { trackingCompany: string | null; trackingNumbers: string[] }): s.Carrier | null {
   const named = carrierFromCompany(f.trackingCompany);
   if (named) return named;
-  if (!f.trackingNumbers.some((n) => n.trim())) return null;
+  if (isOtherCarrierCompany(f.trackingCompany)) return null;
+  if (!f.trackingNumbers.some((n) => cleanTrackingNumber(n))) return null;
   return ctx.storeDefaults?.get(storeId)?.carrier ?? null;
 }
 
@@ -112,6 +126,16 @@ export function fulfillmentAccount(ctx: RoutingContext, storeId: string, laneAcc
   return forStore.length === 1 ? forStore[0] : null;
 }
 
+/**
+ * Version of the rules upsertOrder applies to a Shopify order (parcels from tracking numbers,
+ * carrier routing, line quantities). Bump it whenever those rules change: every stored order is
+ * then rewritten the next time it is read (incremental, re-check of open orders, re-reads),
+ * instead of being skipped as unchanged.
+ *  2 — Dec 2026: tracking numbers cleaned (inner spaces, '#', dashes), any SMSA spelling and
+ *      'Other' to the store's default carrier, named untracked carriers get no parcel.
+ */
+export const WRITER_RULES_VERSION = 2;
+
 export async function upsertOrder(
   db: Executor,
   o: NormalizedOrder,
@@ -130,7 +154,9 @@ export async function upsertOrder(
     const [old] = await db.select({ id: s.orders.id }).from(s.orders).where(and(eq(s.orders.storeId, o.storeId), eq(s.orders.shopifyOrderId, o.shopifyOrderId)));
     return { orderId: old?.id ?? "", skipped: true, tooOld: true };
   }
-  const hash = createHash("sha256").update(JSON.stringify(o)).digest("hex").slice(0, 24);
+  // The writer's rules are part of the hash: when they change (e.g. how a tracking number becomes
+  // a parcel), an order read again is rewritten under the new rules even if Shopify's data did not change.
+  const hash = createHash("sha256").update(JSON.stringify({ v: WRITER_RULES_VERSION, o })).digest("hex").slice(0, 24);
   const existing = await db
     .select({ id: s.orders.id, sourceUpdatedAt: s.orders.sourceUpdatedAt, sourceHash: s.orders.sourceHash })
     .from(s.orders)
@@ -278,8 +304,10 @@ export async function upsertOrder(
     if (account) {
       // Carriers without an API here (GeoHaul): progress comes from the fulfilment's Shopify status.
       const statusEvents = SHOPIFY_STATUS_CARRIERS.includes(account.carrier) ? shopifyFulfillmentEvents({ ...f, observedAt: o.updatedAt }) : [];
-      for (const raw of f.trackingNumbers) {
-        const awb = raw.trim().toUpperCase();
+      // Every tracking number of the fulfilment is its own parcel (several boxes, one fulfilment).
+      for (const raw of new Set(f.trackingNumbers.map(cleanTrackingNumber))) {
+        // Spaces, a leading "#", dashes in a number are cleaned; a link or text is not an AWB.
+        const awb = raw;
         if (!awb) continue;
         await db
           .insert(s.parcels)
@@ -417,14 +445,87 @@ export async function upsertShipment(
   return { parcelId: parcel.id, newEvents, unmappedCodes: [...unmapped] };
 }
 
-/** Re-map stored events after an admin changes/verifies a status mapping. Never deletes events. */
-export async function remapEvents(db: Executor, carrier: s.Carrier, rawCode: string, mapped: s.CanonicalStatus, verified: boolean) {
-  const accountIds = (await db.select({ id: s.carrierAccounts.id }).from(s.carrierAccounts).where(eq(s.carrierAccounts.carrier, carrier))).map((a) => a.id);
-  if (!accountIds.length) return;
-  await db
-    .update(s.carrierEvents)
-    .set({ mappedStatus: mapped, mappingVerified: verified })
-    .where(and(inArray(s.carrierEvents.carrierAccountId, accountIds), sql`upper(${s.carrierEvents.rawCode}) = upper(${rawCode})`));
+/** Rows of a raw `execute` result (postgres-js returns an array, PGlite `{ rows }`). */
+function resultRows<T>(res: unknown): T[] {
+  return (Array.isArray(res) ? res : ((res as { rows?: unknown[] }).rows ?? [])) as T[];
+}
+
+export interface ApplyMappingsResult {
+  /** Stored events whose mapped status / verified flag changed. */
+  changed: number;
+  /** False when the deadline stopped it with events still to re-map (the next call continues). */
+  done: boolean;
+  /** Open "unmapped status" checks closed because their code now has a mapping. */
+  casesResolved: number;
+}
+
+/**
+ * Bring every stored carrier event in line with the CURRENT status mappings
+ * (status_mappings): mapped_status and mapping_verified are re-read from the mapping of the
+ * event's carrier and code (case-insensitive). Events are kept as they are when their code has
+ * no mapping row (including Shopify-status events of carriers without a row). Never deletes
+ * events. Idempotent and resumable: each batch updates only events that still differ, so a call
+ * stopped by its deadline is simply continued by the next one; a second call changes nothing.
+ * Parcels are re-derived from the events by the reconcile that follows (src/reconcile/engine.ts).
+ *
+ * Called by Settings → Status mappings (setStatusMapping), and at the start of every carrier
+ * sync (scheduled tick or "Sync now"), so a mapping changed any other way (migration, SQL)
+ * reaches the stored events and the board on the next sync.
+ */
+export async function applyStatusMappings(
+  db: Executor,
+  opts: { carrier?: s.Carrier; batchSize?: number; deadline?: number; clock?: () => number } = {},
+): Promise<ApplyMappingsResult> {
+  const clock = opts.clock ?? Date.now;
+  const batch = Math.max(1, opts.batchSize ?? 2000);
+  const carrierFilter = opts.carrier ? sql`and a.carrier = ${opts.carrier}` : sql``;
+  let changed = 0;
+  let done = false;
+  for (;;) {
+    if (opts.deadline != null && clock() >= opts.deadline) break;
+    // One mapping per event even if two rows differ only by letter case: DISTINCT ON chooses it
+    // first (an exact match wins, then the oldest row), and only THEN is the event compared with
+    // it. Comparing before choosing would let an event that matches its exact row be picked via
+    // the other row and flip back and forth on every call. Chosen this way the update is
+    // deterministic, an updated event is never picked again, and the loop always ends.
+    // The EXISTS pre-filter keeps the candidate set to events that differ from some mapping.
+    const res = await db.execute(sql`
+      with chosen as (
+        select distinct on (e.id) e.id, e.mapped_status as cur_ms, e.mapping_verified as cur_v, m.mapped_status as ms, m.verified as v
+        from carrier_events e
+        join carrier_accounts a on a.id = e.carrier_account_id
+        join status_mappings m on m.carrier = a.carrier and upper(m.raw_code) = upper(e.raw_code)
+        where exists (
+            select 1 from status_mappings m2
+            where m2.carrier = a.carrier and upper(m2.raw_code) = upper(e.raw_code)
+              and (e.mapped_status, e.mapping_verified) is distinct from (m2.mapped_status, m2.verified)
+          )
+          ${carrierFilter}
+        order by e.id, (m.raw_code = e.raw_code) desc, m.id
+      ), todo as (
+        select id, ms, v from chosen
+        where (cur_ms, cur_v) is distinct from (ms, v)
+        limit ${batch}
+      )
+      update carrier_events e set mapped_status = todo.ms, mapping_verified = todo.v
+      from todo where e.id = todo.id
+      returning e.id`);
+    const n = resultRows(res).length;
+    changed += n;
+    if (n < batch) {
+      done = true;
+      break;
+    }
+  }
+  // A code that has a mapping now no longer needs its "unmapped status" check.
+  const carrierCases = opts.carrier ? sql`and m.carrier = ${opts.carrier}` : sql``;
+  const resolved = await db.execute(sql`
+    update review_cases set status = 'resolved', resolved_at = now(),
+      resolution = 'Mapped in Settings → Status mappings (system)'
+    where type = 'unmapped_status' and status in ('open', 'in_progress')
+      and upper(dedupe_key) in (select upper('unmapped:' || m.carrier || ':' || m.raw_code) from status_mappings m where true ${carrierCases})
+    returning id`);
+  return { changed, done, casesResolved: resultRows(resolved).length };
 }
 
 /**

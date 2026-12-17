@@ -23,7 +23,7 @@ plan and Vercel cannot reach it.
 |---|---|---|
 | `DATABASE_URL` | the pooler URI above | **secret** — mark Sensitive |
 | `DEMO_PASSWORD` | 12+ characters | **secret**; password for the demo accounts |
-| `CRON_SECRET` | 16+ random characters | **secret**; Vercel Cron sends it to `/api/cron/tick`. Add the same value as a **GitHub Actions repository secret** for the 15-minute sync (§3) |
+| `CRON_SECRET` | 16+ random characters | **secret**; Vercel Cron sends it to `/api/cron/tick` (surrounding whitespace is ignored). Optionally the same value as a GitHub Actions repository secret (§3b). The 5-minute sync uses a scheduler key in Supabase Vault instead (§3a) |
 | `SYNC_TIME_BUDGET_MS` | default `40000` | optional; how long one sync run may work (clamped 5 000–50 000). Keeps every run inside Vercel's 60 s function limit; unfinished work continues on the next run |
 | `OPS_WINDOW_DAYS` | default `60` | optional; the operations window in days (clamped 30–90). The board, funnel and POD cover the last 60 days (docs/PIVOT.md); leave it unset or `60`. Dispatch imports, tracks and shows only orders placed in this many days (UAE time); older orders are kept but hidden and not tracked. (`SYNC_INITIAL_DAYS` is no longer read.) |
 | `SYNC_INTERVAL_MINUTES` | default `15` | optional; how often a full sync is queued (match the scheduler) |
@@ -123,29 +123,132 @@ off by default and the card says what to set. To run it:
 
 Outside demo mode only admins can run it and no flag is needed.
 
-## 3. Scheduled work
+## 3. Scheduled work (automatic sync)
 
-`vercel.json` runs `/api/cron/tick?daily=1` once a day (06:00 UTC, 10:00 GST): source
-sync, ALEX hand-off retries and housekeeping. Vercel Hobby allows only one cron
-run per day, so the **15-minute sync runs from GitHub Actions**:
-`.github/workflows/sync.yml` calls `GET https://bb-dispatch.vercel.app/api/cron/tick` with
-`Authorization: Bearer $CRON_SECRET` every 15 minutes (and on demand: Actions → "Sync
-(every 15 minutes)" → Run workflow).
+The app syncs Shopify and SMSA only when something calls **`GET /api/cron/tick`**. Each call
+("tick") works for at most ~50 s and saves its progress; the next tick continues. Three callers
+are set up; any mix of them is safe (see "Overlap" below):
 
-- **Setup:** GitHub → the repository → Settings → Secrets and variables → Actions → New
-  repository secret → name `CRON_SECRET`, value = the same `CRON_SECRET` as in Vercel
-  (Production). Without it the workflow does nothing and says so in a notice.
-- The workflow never prints the secret. A wrong secret fails the run with `401`.
-- GitHub can delay scheduled runs by some minutes at busy times; the next run catches up.
-- **GitHub turns off scheduled workflows in a public repository after 60 days without
-  any repository activity** (no commits). The 15-minute sync then quietly falls back to
-  Vercel's once-a-day cron and the stores show **Stale** on Settings → Connections. If
-  that happens: GitHub → Actions → "Sync (every 15 minutes)" → **Enable workflow** (GitHub
-  also emails the repository owner before it disables it). Making the repository private
-  avoids this. The run log shows the tick's reply, which only ever contains job names and
-  counts — never secrets or customer data.
-- Other schedulers work the same way (Vercel Pro cron, Supabase `pg_cron` + `pg_net`), or
-  run the long-lived worker (`npm run worker`) on a small server.
+| Caller | How often | Role |
+|---|---|---|
+| **Supabase `pg_cron` + `pg_net`** | every 5 minutes | **Primary.** Runs inside the database; authenticates with a scheduler key that is generated inside Postgres and kept in Supabase Vault — nobody copies or pastes it. |
+| Vercel Cron (`vercel.json`, `/api/cron/tick?daily=1`) | once a day, 06:00 UTC | Backstop (Vercel Hobby allows one run a day). Vercel sends `CRON_SECRET` by itself. |
+| GitHub Actions (`.github/workflows/sync.yml`) | "every 15 minutes", but GitHub often runs it late or skips it | Optional. Does nothing unless the repository secret `CRON_SECRET` is set. |
+
+Every authorised tick is recorded (table `scheduler_ticks`: when, which caller, jobs run, time,
+error — never secrets or customer data). **Settings → Connections** shows "Last automatic sync:
+… via …" and a warning when **no automatic sync ran in the last 30 minutes**.
+
+**Who may call the tick.** `Authorization: Bearer <CRON_SECRET>` (at least 16 characters;
+whitespace around the value in Vercel is ignored — a value saved with a trailing space or newline
+used to refuse every tick with 401), or `Authorization: Bearer bbdsk_<64 hex>` whose SHA-256 is
+in `scheduler_keys` and not revoked. The app stores only the hash. Anything else gets 401; if the
+database cannot be reached for the key check the tick answers 503.
+
+### 3a. Set up the 5-minute scheduler in Supabase (once, after the deploy that adds `scheduler_keys`)
+
+Run in **Supabase → SQL Editor** (as `postgres`). The statements never return or print the key.
+
+```sql
+-- 1. Extensions (or Dashboard → Database → Extensions: enable pg_cron and pg_net).
+create extension if not exists pg_cron with schema pg_catalog;
+create extension if not exists pg_net with schema extensions;
+
+-- 2. Create the scheduler key inside Postgres, keep it in Vault, store only its SHA-256 for the app.
+--    One statement; it returns the row id and label, never the key.
+WITH k AS MATERIALIZED (
+  SELECT 'bbdsk_' || encode(extensions.gen_random_bytes(32), 'hex') AS key
+), v AS MATERIALIZED (
+  SELECT vault.create_secret(k.key, 'bbd_scheduler_key', 'BB Dispatch: bearer key pg_cron sends to /api/cron/tick') AS id FROM k
+)
+INSERT INTO public.scheduler_keys (label, key_sha256)
+SELECT 'supabase-pg-cron', encode(sha256(convert_to(k.key, 'UTF8')), 'hex')
+FROM k, v
+RETURNING id, label, created_at;
+
+-- 3. Call the tick every 5 minutes. The job text holds no key: it reads Vault when it runs.
+--    75 s timeout: longer than the tick (60 s), so pg_net never gives up first.
+SELECT cron.schedule('bbd-sync-tick', '*/5 * * * *', $job$
+  SELECT net.http_get(
+    url := 'https://bb-dispatch.vercel.app/api/cron/tick',
+    headers := jsonb_build_object('Authorization', 'Bearer ' || (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = 'bbd_scheduler_key')),
+    timeout_milliseconds := 75000
+  );
+$job$);
+
+-- 4. Keep pg_cron's own run log small.
+SELECT cron.schedule('bbd-cron-log-cleanup', '17 3 * * *', $$DELETE FROM cron.job_run_details WHERE end_time < now() - interval '7 days'$$);
+```
+
+**Check that it works** (a few minutes later; counts and status codes only):
+
+```sql
+SELECT jobid, jobname, schedule, active FROM cron.job;
+SELECT status, return_message, start_time FROM cron.job_run_details
+  WHERE jobid = (SELECT jobid FROM cron.job WHERE jobname = 'bbd-sync-tick') ORDER BY start_time DESC LIMIT 10;
+-- pg_net is asynchronous: "succeeded" above only means "request queued". The HTTP result is here (kept ~6 h):
+SELECT created, status_code, timed_out, error_msg, left(content, 200) AS body FROM net._http_response ORDER BY created DESC LIMIT 10;
+-- Expect status_code 200 and a body like {"ok":true,"created":[…],"ran":1,"ms":…}. 401 = the key row is missing or revoked.
+SELECT via, started_at, jobs_run, ms, error FROM public.scheduler_ticks ORDER BY started_at DESC LIMIT 10;
+SELECT label, created_at, last_used_at, revoked_at FROM public.scheduler_keys;
+SELECT id, last_attempt_at, last_success_at, sync_pass_step, sync_pass_records FROM public.source_connections ORDER BY id;
+SELECT count(*) FROM net.http_request_queue;   -- stays near 0
+```
+
+**Stop, revoke, rotate:**
+
+```sql
+SELECT cron.unschedule('bbd-sync-tick');                                    -- stop the 5-minute tick
+UPDATE public.scheduler_keys SET revoked_at = now() WHERE label = 'supabase-pg-cron' AND revoked_at IS NULL;  -- refuse the key at once
+DELETE FROM vault.secrets WHERE name = 'bbd_scheduler_key';                 -- forget it
+-- Rotate: revoke + delete as above, then run step 2 again (the schedule reads the key by name; no change needed).
+```
+
+Notes:
+- Point the job at the production alias `https://bb-dispatch.vercel.app` (no trailing slash),
+  never at a deployment URL (those are behind Vercel deployment protection).
+- The key works only after the deploy that adds `scheduler_keys` (migration 0013, applied at build
+  with `MIGRATE_ON_BUILD=true`). Before that the tick answers 401 (visible in `net._http_response`).
+- While a request is queued, `net.http_request_queue` holds its Authorization header; only the
+  `postgres` / `service_role` roles can read it (they can read Vault anyway).
+- If `net.http_request_queue` keeps growing (pg_net worker stopped after a restart or upgrade),
+  run `SELECT net.worker_restart();`.
+- `scripts/seed.ts --reset` (demo only) wipes `scheduler_keys` but not the Vault secret. Re-create
+  the key like a rotation: first `DELETE FROM vault.secrets WHERE name = 'bbd_scheduler_key';`, then
+  the `WITH … INSERT` statement of step 2 (without the delete, `vault.create_secret` fails on the
+  existing name, nothing is created, and every pg_cron tick keeps getting 401).
+- Recommended in Vercel: `SYNC_INTERVAL_MINUTES=10` (Shopify changes are read every 10 minutes;
+  a new SMSA tracking round starts about every 10 to 20 minutes: the round gap is
+  max(15, `SYNC_INTERVAL_MINUTES`) minutes less one 5-minute tick of slack). Unfinished Shopify imports and SMSA
+  rounds continue on every tick whatever the interval. Most 5-minute ticks then finish in a few
+  seconds; check Vercel → Usage after a day (if function time is high, use `*/10` in step 3).
+
+### 3b. GitHub Actions (optional)
+
+`.github/workflows/sync.yml` calls the same URL with `Authorization: Bearer $CRON_SECRET`.
+**Setup:** GitHub → the repository → Settings → Secrets and variables → Actions → New
+repository secret → `CRON_SECRET` = the same value as `CRON_SECRET` in Vercel (Production).
+Without it the workflow does nothing and says so in a notice. GitHub runs scheduled workflows
+late or not at all at busy times, and turns them off in a public repository after 60 days
+without commits — which is why it is not the primary scheduler. Its run log shows only the
+tick's reply (job names and counts).
+
+### 3c. When the automatic sync stopped
+
+Settings → Connections says "No automatic sync has run in the last 30 minutes". Check in order:
+1. `SELECT … FROM net._http_response …` (above): no rows → the pg_cron job is not running
+   (`cron.job` / `cron.job_run_details`); 401 → key row missing or revoked (rotate); 5xx or
+   `timed_out` → the app failed (Vercel → Logs, `/api/cron/tick`).
+2. `SELECT type, status, attempts, last_error, run_at FROM jobs WHERE status IN ('queued','running','failed') ORDER BY run_at LIMIT 20;`
+   A `sync_all` stuck "running" is taken back automatically after 3 minutes.
+3. Vercel → Settings → Cron Jobs → **Run** the daily cron by hand, then read its status code in the logs.
+4. Meanwhile "Sync now" / "Continue sync" on Settings → Connections still works.
+
+**Overlap.** Two ticks at once (pg_cron and the Vercel cron at 06:00, a manual run, "Sync now")
+are safe without a tick-wide lock: jobs are claimed with `FOR UPDATE SKIP LOCKED`, the same job
+is never queued twice (dedupe index), and each source has at most one sync run at a time — a
+second caller skips a busy source. A tick killed by the platform leaves its job "running"; the
+next tick takes it back after 3 minutes.
 
 **Time limits.** One tick works for at most ~50 s (the function limit is 60 s): Shopify ME,
 then Shopify KSA, then the carriers, each with a fair share of the time, then one
@@ -172,7 +275,13 @@ not tracked. Opening an older order by its link shows "This order is older than 
 is no longer tracked here."
 
 **First import.** A store with no completed sync imports every order **placed** in the
-last 60 days, using the Shopify order search `created_at:>='<date>'`. Later syncs read
+last 60 days, using the Shopify order search `created_at:>='<date>'`, **most recently changed
+first** — new orders and orders that just got a fulfilment or tracking number arrive in the first
+pages, not at the end of a multi-day import. An import (or a full re-read) keeps its search for
+its whole life, so continuing it on a later day keeps its place (orders placed before that day's
+window are still not written); only an import more than 7 days old starts again. When it
+completes, the store's watermark is the time the import **started**, so the next sync re-reads
+anything that changed while it ran. Later syncs read
 orders updated since the last sync (`created_at:>='<window start>' updated_at:>='<date>'`)
 and skip any order placed before the window. Carrier tracking skips parcels whose order is
 older than the window, and pushing tracking to Shopify is refused for such orders. On a
@@ -180,6 +289,18 @@ large store the first import takes several ticks; Settings → Connections shows
 … N orders so far — continuing on the next sync" until the store shows **Live** with a
 recent "Last success". Coverage then reads "First Shopify import: orders placed since
 <date> (last 60 days)." The Orders CSV import also skips orders placed before the window.
+
+**Re-check of open orders.** Shopify does not promise that adding or editing the tracking
+number of an existing fulfilment (or a carrier app's delivery status) changes the order's
+"updated at", so a sync of "changed orders" alone could miss it. After each incremental sync,
+the app re-reads by ID the orders of the window that are still open for tracking (a fulfilment
+without a tracking number, not shown fulfilled in Shopify, no parcel linked, or a parcel not
+delivered yet) — each at most every 6 hours, least recently checked first, within the tick's
+time. Tracking numbers are cleaned the same way everywhere (spaces, a leading "#", dashes in a
+number removed; a link pasted as the number is not an AWB). A fulfilment whose tracking company
+is "SMSA" (any spelling, also Arabic), "Other" or empty is tracked on the store's default carrier
+(ME: SMSA UAE, KSA: GeoHaul); a named carrier the app does not track (Aramex, DHL, …) gets no
+parcel. Every tracking number of a fulfilment becomes its own parcel.
 
 **Migrations of the pivot.** `0010_ops_board_pivot` is additive only: new tables
 `ops_tasks` (task cards; recipient encrypted), `documents` (ALEX's files), `preorder_skus`,
@@ -214,15 +335,16 @@ Owner can add more stores there later). Then, in this order:
    `BOOTSTRAP_ADMIN_EMAIL` with `BOOTSTRAP_ADMIN_PASSWORD`. Change the password if asked.
 2. **Remove `BOOTSTRAP_ADMIN_PASSWORD`** from Vercel (Settings → Environment Variables)
    and redeploy. It is only needed for the very first sign-in.
-3. **Turn on the 15-minute sync.** Add `CRON_SECRET` (same value as in Vercel) as a GitHub
-   Actions repository secret (§3). Check Actions → "Sync (every 15 minutes)" → Run
-   workflow: it should finish green with `{"ok":true,…}`.
+3. **Turn on the automatic sync.** Run the Supabase SQL of §3a (pg_cron + pg_net every 5
+   minutes, key kept in Vault). A few minutes later Settings → Connections shows "Last
+   automatic sync: … via scheduler key". Optionally also add `CRON_SECRET` as a GitHub Actions
+   repository secret (§3b).
 4. **First sync.** Open **Settings → Connections**. Every source whose credentials are set
    on the server has a **Sync now** button (also while it still says "Not connected").
    Press **Sync now** for Shopify ME and Shopify KSA, then SMSA UAE and SMSA KSA. Each press
    works for about 35 seconds and reports what it did; only orders placed in the last 60
    days are imported. While a store's first import is still running the button says **Continue sync**
-   — press it again (or let the 15-minute sync carry on) until each source shows **Live**
+   — press it again (or let the automatic sync carry on) until each source shows **Live**
    with a recent "Last success" (the press itself reports "Up to date").
 5. **Create the team.** Settings → Users: create the **Logistics** user(s) and the
    **Operations Specialist** (stores ME + KSA). Give each their own sign-in; never share
@@ -321,9 +443,31 @@ One POST per click, 20-second timeout, an `Idempotency-Key` per request, task or
 - No live call to a real OpenClaw gateway was made while building this; the request shape
   follows the OpenClaw hooks documentation and is covered by tests with a fake gateway.
 - Tailscale Funnel / reverse-proxy routing to `/hooks/*` must be smoke-tested by the owner (step 4).
-- SMSA live tracking stays unverified until `SMSA_ENDPOINT_VERIFIED=true` and the status
-  mappings are verified. Until then live orders show "AWB created" with the carrier's own
-  words in quotes.
+- SMSA status codes: release 0012 maps every SMSA scan code seen in live tracking (Dec 2026)
+  from SMSA's own descriptions (`src/domain/smsa-status-codes.ts`; DL = delivered, PU = pickup,
+  DEX03-x / RTI = failed attempt, customs holds = exception, SMS / ADV = information only).
+  The migration re-maps the stored scans and queues a reconcile, which the next cron tick runs:
+  parcels then show picked up / in transit / delivered / exception. Only "RTOPS" (Collected
+  from Retail) is left unverified. An admin's earlier choice in Settings → Status mappings is
+  never overwritten. A new code SMSA sends later opens an "Unmapped carrier status" check.
+  The "Live tracking from SMSA isn't confirmed yet" banner goes away once every live SMSA
+  account has completed a tracking round with verified pickup and delivered codes (or with
+  `SMSA_ENDPOINT_VERIFIED=true`).
+- Checks after the deploy (counts only): `select count(*) from carrier_events where
+  mapped_status = 'unknown' and raw_code in ('DL','PU','OD')` → 0;
+  `select physical_state, count(*) from parcels where carrier = 'smsa' group by 1` → delivered
+  rows once the reconcile job ran (`select status from jobs where dedupe_key =
+  'reconcile:0012_smsa_status_mappings'` → done).
+- Orders already stored are rewritten under the current writer rules the next time they are
+  read (the rules version is part of each order's source hash, `WRITER_RULES_VERSION` in
+  `src/sync/writer.ts`): a tracking number saved earlier with inner spaces gets a clean,
+  trackable parcel next to the old one on the next read of its order (the re-check of open orders
+  reads every open order within about a day). The old, untrackable parcel row is not removed.
+- A blank-type SMSA scan (BLANK, "not received yet") never takes a picked-up, moving or delivered
+  parcel back to booked.
+- A job that a scheduled run was killed in (60 s limit) is taken back after 3 minutes, at most
+  `max_attempts` (3) times; then it is marked failed ("Stopped before it finished on every
+  attempt …") so it cannot hold the queue. The full reconcile also runs inside every sync job.
 
 ### Security checklist (reviewers)
 

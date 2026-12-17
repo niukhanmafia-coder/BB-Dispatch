@@ -7,6 +7,7 @@
 import type * as s from "@/db/schema";
 import { DEFAULT_GEOHAUL_CALENDAR, DEFAULT_SMSA_CALENDAR } from "@/domain/calendar";
 import { shopifyStatusMappings } from "@/domain/shopify-fulfillment-status";
+import { smsaStatusMappings } from "@/domain/smsa-status-codes";
 
 export const STORES: (typeof s.stores.$inferInsert)[] = [
   // Store business rules live in these columns (and in carrier_accounts / lanes), not in code:
@@ -68,18 +69,12 @@ export const BUNDLES: Omit<typeof s.bundleComponents.$inferInsert, "id">[] = [
 ];
 
 /**
- * SMSA mappings observed in third-party integrations — UNVERIFIED. The pickup/acceptance
- * code is not publicly documented and must come from SMSA's /api/track/statuslookup.
+ * Live status mappings. SMSA: the codes seen in live tracking with SMSA's own descriptions
+ * (src/domain/smsa-status-codes.ts; existing databases get the same rows from migration 0012).
+ * A code not listed here raises an "unmapped status" check when it first appears.
  */
 export const LIVE_STATUS_MAPPINGS: Omit<typeof s.statusMappings.$inferInsert, "id">[] = [
-  { carrier: "smsa", rawCode: "BLANK", mappedStatus: "label_created", verified: false, source: "Third-party SMSA client: blank ScanType = 'Shipment Is Not Received Yet From Shipper'" },
-  { carrier: "smsa", rawCode: "DEX09", mappedStatus: "delivered", verified: false, source: "Third-party SMSA client" },
-  { carrier: "smsa", rawCode: "POD", mappedStatus: "delivered", verified: false, source: "Third-party SMSA client" },
-  { carrier: "smsa", rawCode: "RTO", mappedStatus: "returned", verified: false, source: "Third-party SMSA client (return in progress)" },
-  { carrier: "smsa", rawCode: "DEX14", mappedStatus: "returned", verified: false, source: "Third-party SMSA client (return in progress)" },
-  { carrier: "smsa", rawCode: "RTS", mappedStatus: "returned", verified: false, source: "Third-party SMSA client (return completed)" },
-  { carrier: "smsa", rawCode: "SMS", mappedStatus: "notification", verified: false, source: "Third-party SMSA client" },
-  { carrier: "smsa", rawCode: "ADV", mappedStatus: "notification", verified: false, source: "Third-party SMSA client" },
+  ...smsaStatusMappings(),
   // GeoHaul has no API here: its progress is Shopify's fulfilment status (src/domain/shopify-fulfillment-status.ts).
   ...shopifyStatusMappings("geohaul"),
 ];

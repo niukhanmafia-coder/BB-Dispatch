@@ -1,6 +1,9 @@
 /**
- * Serverless worker tick (GitHub Actions every 15 min, Vercel Cron, Supabase pg_cron or any
- * scheduler).
+ * Serverless worker tick. Callers (any mix is safe, see "Overlap" below):
+ *   - Supabase pg_cron + pg_net every 5 minutes, with a scheduler key kept in Supabase Vault
+ *     (primary; docs/DEPLOY.md §3),
+ *   - Vercel Cron once a day (vercel.json, Hobby plan) — a backstop,
+ *   - GitHub Actions (.github/workflows/sync.yml) — optional, unreliable timing.
  *   GET /api/cron/tick            schedule due jobs, then run queued jobs within ~50 s
  *   GET /api/cron/tick?daily=1    also enqueue today's sync and housekeeping (for schedulers that only run once a day)
  * One tick never runs past TICK_BUDGET_MS: the sync job gets that deadline (minus time for
@@ -8,19 +11,26 @@
  * tick continues where it stopped.
  * A job only starts when the time left fits its type (src/worker/jobs.ts JOB_MIN_START_MS):
  * e.g. the sync waits for the next tick rather than start in the last seconds.
- * Requires `Authorization: Bearer $CRON_SECRET` (Vercel Cron sends it automatically).
+ * Requires `Authorization: Bearer $CRON_SECRET` (Vercel Cron sends it automatically) or
+ * `Authorization: Bearer <scheduler key>` (src/services/scheduler.ts).
  *
+ * Overlap: two ticks at once (pg_cron and the Vercel daily cron at 06:00, a manual run) are
+ * safe without a tick-wide lock: jobs are claimed with FOR UPDATE SKIP LOCKED, a dedupe index
+ * stops the same job being queued twice, and each source has at most one sync run at a time
+ * (sync_runs_one_running_uq) — the second caller simply skips a busy source. A tick that the
+ * platform kills mid-job is taken back by the next tick after 3 minutes (claim() in jobs.ts).
+ *
+ * Every authorised tick is recorded in scheduler_ticks (Settings → "Last automatic sync").
  * The JSON reply is printed in the GitHub Actions log of .github/workflows/sync.yml, which
  * is public for a public repository: it must never contain secrets, customer data (PII) or
  * order details — only job names and counts.
- * Jobs are the same as the long-running worker's; claims are row-locked, so a tick and a
- * worker can safely overlap.
  */
-import { timingSafeEqual } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
-import { getDb } from "@/db/client";
+import { getDb, type DB } from "@/db/client";
 import { localDate, OPS_TZ } from "@/domain/time";
+import { errorText } from "@/lib/errors";
 import { log } from "@/lib/log";
+import { authorizeTick, finishTick, startTick } from "@/services/scheduler";
 import { enqueue, schedule, workOnce } from "@/worker/jobs";
 
 export const dynamic = "force-dynamic";
@@ -30,32 +40,48 @@ const TICK_BUDGET_MS = 50_000;
 /** Do not start another job with less than this left. */
 const MIN_JOB_START_MS = 5_000;
 
-function authorized(req: NextRequest) {
-  const secret = process.env.CRON_SECRET;
-  if (!secret || secret.length < 16) return false;
-  const got = Buffer.from(req.headers.get("authorization") ?? "");
-  const want = Buffer.from(`Bearer ${secret}`);
-  return got.length === want.length && timingSafeEqual(got, want);
-}
-
 export async function GET(req: NextRequest) {
-  if (!authorized(req)) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-  const db = getDb();
-  const now = new Date();
   const started = Date.now();
+  let db: DB;
+  let auth: Awaited<ReturnType<typeof authorizeTick>>;
+  try {
+    db = getDb();
+    auth = await authorizeTick(db, req.headers.get("authorization"), req.headers.get("user-agent"));
+  } catch (e) {
+    log.error("cron tick: authorisation lookup failed", { error: errorText(e, 200) });
+    return NextResponse.json({ error: "unavailable" }, { status: 503 });
+  }
+  if (!auth.ok) {
+    // The reason is a fixed word (never the header): it tells "CRON_SECRET not set" from "wrong value".
+    log.warn("cron tick refused", { reason: auth.reason });
+    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  }
+  const daily = req.nextUrl.searchParams.get("daily") === "1";
+  const tickId = await startTick(db, auth.via, daily);
   const deadline = started + TICK_BUDGET_MS;
-  const created = await schedule(db, now, Number(process.env.SYNC_INTERVAL_MINUTES ?? 15));
-  if (req.nextUrl.searchParams.get("daily") === "1") {
-    const date = localDate(now, OPS_TZ);
-    if (await enqueue(db, "sync_all", {}, { dedupeKey: `sync_all:daily:${date}` })) created.push("sync_all");
-    if (await enqueue(db, "prune", {}, { dedupeKey: `prune:${date}` })) created.push("prune");
-  }
+  const created: string[] = [];
   let ran = 0;
-  const workerId = `cron:${process.env.VERCEL_REGION ?? "local"}:${started}`;
-  while (deadline - Date.now() > MIN_JOB_START_MS && ran < 25) {
-    if (!(await workOnce(db, workerId, { deadline }))) break;
-    ran++;
+  try {
+    const now = new Date();
+    created.push(...(await schedule(db, now, Number(process.env.SYNC_INTERVAL_MINUTES ?? 15) || 15)));
+    if (daily) {
+      const date = localDate(now, OPS_TZ);
+      if (await enqueue(db, "sync_all", {}, { dedupeKey: `sync_all:daily:${date}` })) created.push("sync_all");
+      if (await enqueue(db, "prune", {}, { dedupeKey: `prune:${date}` })) created.push("prune");
+    }
+    const workerId = `cron:${process.env.VERCEL_REGION ?? "local"}:${started}`;
+    while (deadline - Date.now() > MIN_JOB_START_MS && ran < 25) {
+      if (!(await workOnce(db, workerId, { deadline }))) break;
+      ran++;
+    }
+  } catch (e) {
+    const error = errorText(e, 300);
+    await finishTick(db, tickId, { jobsRun: ran, created, ms: Date.now() - started, error });
+    log.error("cron tick failed", { created, ran, error });
+    return NextResponse.json({ ok: false, created, ran, ms: Date.now() - started }, { status: 500 });
   }
-  log.info("cron tick", { created, ran, ms: Date.now() - started });
-  return NextResponse.json({ ok: true, created, ran, ms: Date.now() - started });
+  const ms = Date.now() - started;
+  await finishTick(db, tickId, { jobsRun: ran, created, ms });
+  log.info("cron tick", { via: auth.via.startsWith("key:") ? "scheduler_key" : auth.via, created, ran, ms });
+  return NextResponse.json({ ok: true, created, ran, ms });
 }
