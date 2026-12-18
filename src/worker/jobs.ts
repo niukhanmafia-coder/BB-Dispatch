@@ -72,11 +72,11 @@ async function pendingJob(db: DB, type: JobType) {
 
 /**
  * A job left "running" by a serverless tick (locked_by 'cron:…') is taken back after this:
- * a tick function is killed by the platform after 60 s (maxDuration), so its job can no
- * longer be running. Without this, a killed tick's sync job blocked the schedule (dedupe index,
+ * a tick function is killed by the platform after 300 s (maxDuration in the tick route), so
+ * after 6 minutes its job can no longer be running. Without this, a killed tick's sync job blocked the schedule (dedupe index,
  * pendingJob) for 30 minutes.
  */
-export const CRON_LOCK_STALE_MINUTES = 3; // keep in step with the SQL in claim()
+export const CRON_LOCK_STALE_MINUTES = 6; // keep in step with the SQL in claim()
 
 /**
  * Claim one due job (optionally only of the given types). Stale locks are reclaimed: after
@@ -93,7 +93,7 @@ export async function claim(db: DB, workerId: string, opts: { types?: readonly (
       last_error = 'Stopped before it finished on every attempt (time limit of the scheduled run, or the worker stopped)'
     where status = 'running' and attempts >= max_attempts
       and (locked_at < now() - interval '30 minutes'
-        or (locked_by like 'cron:%' and locked_at < now() - interval '3 minutes'))`);
+        or (locked_by like 'cron:%' and locked_at < now() - interval '6 minutes'))`);
   const typeFilter = opts.types ? sql`and type in (${sql.join(opts.types.map((t) => sql`${t}`), sql`, `)})` : sql``;
   const res = await db.execute(sql`
     update jobs set status = 'running', locked_at = now(), locked_by = ${workerId}, attempts = attempts + 1
@@ -101,7 +101,7 @@ export async function claim(db: DB, workerId: string, opts: { types?: readonly (
       select id from jobs
       where ((status = 'queued' and run_at <= now())
          or (status = 'running' and attempts < max_attempts and locked_at < now() - interval '30 minutes')
-         or (status = 'running' and attempts < max_attempts and locked_by like 'cron:%' and locked_at < now() - interval '3 minutes'))
+         or (status = 'running' and attempts < max_attempts and locked_by like 'cron:%' and locked_at < now() - interval '6 minutes'))
         ${typeFilter}
       order by run_at asc
       for update skip locked

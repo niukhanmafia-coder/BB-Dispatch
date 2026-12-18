@@ -165,13 +165,13 @@ describe("Settings: last automatic sync", () => {
 });
 
 describe("a tick killed by the platform does not block the schedule", () => {
-  it("its running job is taken back after 3 minutes; a live one is not; a worker's lock waits 30 minutes", async () => {
+  it("its running job is taken back after 6 minutes; a live one (even 5 minutes in) is not; a worker's lock waits 30 minutes", async () => {
     const { claim } = await vi.importActual<typeof import("@/worker/jobs")>("@/worker/jobs");
     const ago = (min: number) => new Date(Date.now() - min * 60000);
     await db.insert(s.jobs).values([
-      { type: "sync_all", status: "running", dedupeKey: "sync_all:1", lockedBy: "cron:bom1:1", lockedAt: ago(1), runAt: ago(10) },
+      { type: "sync_all", status: "running", dedupeKey: "sync_all:1", lockedBy: "cron:bom1:1", lockedAt: ago(5), runAt: ago(10) },
       { type: "sync_all", status: "running", dedupeKey: "sync_all:2", lockedBy: "worker:1", lockedAt: ago(10), runAt: ago(9) },
-      { type: "sync_all", status: "running", dedupeKey: "sync_all:3", lockedBy: "cron:bom1:2", lockedAt: ago(4), runAt: ago(8) },
+      { type: "sync_all", status: "running", dedupeKey: "sync_all:3", lockedBy: "cron:bom1:2", lockedAt: ago(7), runAt: ago(8) },
     ]);
     const got = await claim(db, "cron:bom1:3");
     expect(got).not.toBeNull();
@@ -185,7 +185,7 @@ describe("a tick killed by the platform does not block the schedule", () => {
     const { claim } = await vi.importActual<typeof import("@/worker/jobs")>("@/worker/jobs");
     const ago = (min: number) => new Date(Date.now() - min * 60000);
     await db.insert(s.jobs).values([
-      { type: "reconcile", status: "running", dedupeKey: "reconcile:0012_smsa_status_mappings", lockedBy: "cron:bom1:1", lockedAt: ago(4), runAt: ago(60), attempts: 3, maxAttempts: 3 },
+      { type: "reconcile", status: "running", dedupeKey: "reconcile:0012_smsa_status_mappings", lockedBy: "cron:bom1:1", lockedAt: ago(7), runAt: ago(60), attempts: 3, maxAttempts: 3 },
       { type: "sync_all", status: "queued", dedupeKey: "sync_all:b", runAt: ago(5) },
     ]);
     const got = await claim(db, "cron:bom1:2");
@@ -196,7 +196,7 @@ describe("a tick killed by the platform does not block the schedule", () => {
     expect(dead.lastError).toMatch(/Stopped before it finished/);
     expect(dead.finishedAt).not.toBeNull();
     // With attempts left, a killed job is still taken back.
-    await db.insert(s.jobs).values({ type: "reconcile", status: "running", dedupeKey: "reconcile:x", lockedBy: "cron:bom1:1", lockedAt: ago(4), runAt: ago(60), attempts: 2, maxAttempts: 3 });
+    await db.insert(s.jobs).values({ type: "reconcile", status: "running", dedupeKey: "reconcile:x", lockedBy: "cron:bom1:1", lockedAt: ago(7), runAt: ago(60), attempts: 2, maxAttempts: 3 });
     const again = await claim(db, "cron:bom1:3");
     expect(again?.type).toBe("reconcile");
   });

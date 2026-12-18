@@ -52,8 +52,8 @@ export async function syncConnection(db: DB, connectionId: string, opts: SyncCal
 }
 
 /**
- * Time a "Sync now" click may spend syncing. The page function has 60 s (maxDuration); the
- * rest is left for the reconcile and the audit row.
+ * Time a "Sync now" click may spend syncing. The Settings page function may run 300 s
+ * (maxDuration); the rest is left for the reconcile (20–30 s on live data) and the audit row.
  */
 export const INTERACTIVE_SYNC_MAX_MS = 35_000;
 

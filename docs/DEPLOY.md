@@ -166,13 +166,15 @@ SELECT 'supabase-pg-cron', encode(sha256(convert_to(k.key, 'UTF8')), 'hex')
 FROM k, v
 RETURNING id, label, created_at;
 
--- 3. Call the tick every 5 minutes. The job text holds no key: it reads Vault when it runs.
---    75 s timeout: longer than the tick (60 s), so pg_net never gives up first.
-SELECT cron.schedule('bbd-sync-tick', '*/5 * * * *', $job$
+-- 3. Call the tick every 10 minutes. The job text holds no key: it reads Vault when it runs.
+--    310 s timeout: longer than the tick function may run (300 s), so pg_net never gives up first.
+--    Every 10 minutes keeps a Hobby plan inside its monthly function allowance (a tick runs about
+--    a minute); on Pro, '*/5 * * * *' is fine.
+SELECT cron.schedule('bbd-sync-tick', '*/10 * * * *', $job$
   SELECT net.http_get(
     url := 'https://bb-dispatch.vercel.app/api/cron/tick',
     headers := jsonb_build_object('Authorization', 'Bearer ' || (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = 'bbd_scheduler_key')),
-    timeout_milliseconds := 75000
+    timeout_milliseconds := 310000
   );
 $job$);
 
@@ -240,7 +242,7 @@ Settings → Connections says "No automatic sync has run in the last 30 minutes"
    (`cron.job` / `cron.job_run_details`); 401 → key row missing or revoked (rotate); 5xx or
    `timed_out` → the app failed (Vercel → Logs, `/api/cron/tick`).
 2. `SELECT type, status, attempts, last_error, run_at FROM jobs WHERE status IN ('queued','running','failed') ORDER BY run_at LIMIT 20;`
-   A `sync_all` stuck "running" is taken back automatically after 3 minutes.
+   A `sync_all` stuck "running" is taken back automatically after 6 minutes.
 3. Vercel → Settings → Cron Jobs → **Run** the daily cron by hand, then read its status code in the logs.
 4. Meanwhile "Sync now" / "Continue sync" on Settings → Connections still works.
 
@@ -248,9 +250,10 @@ Settings → Connections says "No automatic sync has run in the last 30 minutes"
 are safe without a tick-wide lock: jobs are claimed with `FOR UPDATE SKIP LOCKED`, the same job
 is never queued twice (dedupe index), and each source has at most one sync run at a time — a
 second caller skips a busy source. A tick killed by the platform leaves its job "running"; the
-next tick takes it back after 3 minutes.
+next tick after 6 minutes takes it back.
 
-**Time limits.** One tick works for at most ~50 s (the function limit is 60 s): Shopify ME,
+**Time limits.** One tick plans about 50 s of sync work (the function may run 300 s; the headroom
+is for the reconcile, which can take 20–30 s on live data): Shopify ME,
 then Shopify KSA, then the carriers, each with a fair share of the time, then one
 reconcile. Every call to Shopify or SMSA (including the token and connection check) is cut
 to the time left, and no retry starts that could not finish in time. A source that runs
@@ -465,7 +468,7 @@ One POST per click, 20-second timeout, an `Idempotency-Key` per request, task or
   reads every open order within about a day). The old, untrackable parcel row is not removed.
 - A blank-type SMSA scan (BLANK, "not received yet") never takes a picked-up, moving or delivered
   parcel back to booked.
-- A job that a scheduled run was killed in (60 s limit) is taken back after 3 minutes, at most
+- A job that a scheduled run was killed in (300 s limit) is taken back after 6 minutes, at most
   `max_attempts` (3) times; then it is marked failed ("Stopped before it finished on every
   attempt …") so it cannot hold the queue. The full reconcile also runs inside every sync job.
 

@@ -27,8 +27,9 @@ import { opsWindowDays, opsWindowNote, opsWindowText } from "@/domain/window";
 export const metadata = { title: "Settings" };
 // "Check live credentials" runs in this page's function (four parallel checks, each capped at
 // ~20 s), and so does "Sync now" (time-budgeted to ~35 s, then a reconcile; an unfinished
-// import continues on the next sync).
-export const maxDuration = 60;
+// import continues on the next sync). The reconcile after "Sync now" rebuilds every parcel's
+// state and can take 20–30 s on live data, so the limit leaves room for it (see the tick route).
+export const maxDuration = 300;
 
 const summaryCls = "cursor-pointer text-sm font-medium text-link hover:underline";
 const note = "rounded-lg border border-[#f1d58c] bg-[#fdf3dc] px-3 py-2 text-sm text-[#6b4100]";

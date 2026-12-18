@@ -18,7 +18,7 @@
  * safe without a tick-wide lock: jobs are claimed with FOR UPDATE SKIP LOCKED, a dedupe index
  * stops the same job being queued twice, and each source has at most one sync run at a time
  * (sync_runs_one_running_uq) — the second caller simply skips a busy source. A tick that the
- * platform kills mid-job is taken back by the next tick after 3 minutes (claim() in jobs.ts).
+ * platform kills mid-job is taken back by a later tick after 6 minutes (claim() in jobs.ts).
  *
  * Every authorised tick is recorded in scheduler_ticks (Settings → "Last automatic sync").
  * The JSON reply is printed in the GitHub Actions log of .github/workflows/sync.yml, which
@@ -34,8 +34,14 @@ import { authorizeTick, finishTick, startTick } from "@/services/scheduler";
 import { enqueue, schedule, workOnce } from "@/worker/jobs";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
-/** Total work time of one tick, under the 60 s function limit. */
+/**
+ * The function may run for 300 s (the most this project's plan allows), but the tick only plans
+ * TICK_BUDGET_MS of work. The headroom is for the reconcile after the sync, which rebuilds the
+ * state of every parcel and can take 20–30 s on live data: at a 60 s limit the platform killed
+ * the tick mid-reconcile, its transaction rolled back, and new scans never reached the board.
+ */
+export const maxDuration = 300;
+/** Work planned for one tick; the rest of maxDuration is headroom (see above). */
 const TICK_BUDGET_MS = 50_000;
 /** Do not start another job with less than this left. */
 const MIN_JOB_START_MS = 5_000;
